@@ -2,6 +2,17 @@ import Foundation
 import Observation
 import PencilKit
 
+private enum NoteFile {
+    static func read(_ url: URL) throws -> Data? {
+        do {
+            return try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return nil
+        }
+    }
+
+}
+
 /// What a finger or the Pencil does on a handwritten page, besides writing with the picked tool.
 public enum InkMode: Equatable, Sendable {
     /// Write, erase, etc. with the tool chosen in the tool picker.
@@ -20,9 +31,14 @@ public enum InkMode: Equatable, Sendable {
 @Observable
 public final class InkNoteModel {
     public let url: URL
-    public var paper: PaperStyle = .lined {
-        didSet {
-            guard paper != oldValue, !isLoading else { return }
+    public private(set) var isReadOnly = false
+    public private(set) var isFromNewerVersion = false
+    private var loadedPaper: PaperStyle = .lined
+    public var paper: PaperStyle {
+        get { loadedPaper }
+        set {
+            guard !isReadOnly, newValue != loadedPaper else { return }
+            loadedPaper = newValue
             dirty = true
             saveNow()
         }
@@ -85,31 +101,44 @@ public final class InkNoteModel {
     /// `reconcileTextDraft()`): with the new draft, or nil when the text was deleted on another device,
     /// so the editor shows it (or closes without putting it back) before anything else can save or close it.
     @ObservationIgnored public var textDraftReloaded: (_ draft: InkText?) -> Void = { _ in }
+    @ObservationIgnored var drawingReloaded: () -> Void = {}
     @ObservationIgnored public var onWrite: () -> Void = {}
 
     @ObservationIgnored private var lastSaved: Data?
     @ObservationIgnored private var dirty = false
-    @ObservationIgnored private var isLoading = false
     @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored var isUsingCanvasTool = false
+    @ObservationIgnored private var reloadDeferred = false
 
     public init(url: URL) {
         self.url = url
-        load()
+        reloadFromDisk(force: true)
     }
 
-    private func load() {
-        let data = try? Data(contentsOf: url)
-        let document = InkDocument.decode(data ?? Data()) ?? InkDocument()
-        isLoading = true
-        paper = document.paper
-        isLoading = false
-        drawing = document.pkDrawing
-        images = document.images ?? []
-        texts = document.texts ?? []
+    private func reloadFromDisk(force: Bool = false) {
+        let data: Data?
+        do {
+            data = try NoteFile.read(url)
+        } catch {
+            isReadOnly = true
+            reconcileTextDraft()
+            drawingReloaded()
+            return
+        }
+        guard force || isReadOnly || data != lastSaved else { return }
+        let document = InkDocument.decodeRecoveringElements(data ?? Data())
+        let loadedDrawing = document?.decodedDrawing
+        isFromNewerVersion = document?.isNewerVersion == true
+        isReadOnly = isFromNewerVersion || document?.skippedElements != false || loadedDrawing == nil
+        loadedPaper = document?.paper ?? .lined
+        drawing = loadedDrawing ?? PKDrawing()
+        images = document?.images ?? []
+        texts = document?.texts ?? []
         lastSaved = data
         dirty = false
         generation += 1
         reconcileTextDraft()
+        drawingReloaded()
     }
 
     /// After a reload, the file is the truth for the open editor's text too: a reload only happens
@@ -121,7 +150,9 @@ public final class InkNoteModel {
     private func reconcileTextDraft() {
         guard let draft = textDraft else { return }
         let reloaded: InkText?
-        if let onPage = texts.first(where: { $0.id == draft.id }) {
+        if isReadOnly {
+            reloaded = nil
+        } else if let onPage = texts.first(where: { $0.id == draft.id }) {
             reloaded = onPage
         } else {
             reloaded = draft.isBlank ? draft : nil
@@ -133,20 +164,21 @@ public final class InkNoteModel {
     }
 
     public func drawingChanged(_ newDrawing: PKDrawing) {
-        guard newDrawing != drawing else { return }
+        guard !isReadOnly, newDrawing != drawing else { return }
         drawing = newDrawing
         revision += 1
         scheduleSave()
     }
 
     public func imagesChanged(_ newImages: [InkImage]) {
-        guard newImages != images else { return }
+        guard !isReadOnly, newImages != images else { return }
         images = newImages
         scheduleSave()
     }
 
     /// Replaces the page's typed text as is (undo and redo, live dragging). Blank entries are dropped.
     public func textsChanged(_ newTexts: [InkText]) {
+        guard !isReadOnly else { return }
         let kept = newTexts.filter { !$0.isBlank }
         guard kept != texts else { return }
         texts = kept
@@ -157,6 +189,7 @@ public final class InkNoteModel {
     /// Returns nil, adding nothing, when the text is blank.
     @discardableResult
     public func addText(_ string: String, at point: CGPoint, id: String = UUID().uuidString) -> InkText? {
+        guard !isReadOnly else { return nil }
         let placement = InkText.placement(at: point)
         let text = InkText(id: id, text: string, origin: placement.origin, width: placement.width)
         guard !text.isBlank else { return nil }
@@ -201,7 +234,7 @@ public final class InkNoteModel {
     /// Sets the open editor's text as typed so far (nil when the editor closes). The draft is saved
     /// with the note after the usual pause, so what is being typed survives a crash or a sync.
     public func updateTextDraft(_ draft: InkText?) {
-        guard draft != textDraft else { return }
+        guard !isReadOnly, draft != textDraft else { return }
         textDraft = draft
         // Also when it closes, so a draft saved earlier never outlives an editor that was emptied.
         scheduleSave()
@@ -253,23 +286,33 @@ public final class InkNoteModel {
 
     public func saveNow() {
         saveTask?.cancel()
-        guard dirty || textDraft != nil else { return }
-        dirty = false
+        guard !isReadOnly, dirty else { return }
         let data = InkDocument(paper: paper, drawing: drawing.dataRepresentation(), images: images,
                                texts: textsForSaving).encoded()
-        guard data != lastSaved else { return }
+        guard !data.isEmpty else { return }
+        guard data != lastSaved else { dirty = false; return }
         do {
             try data.write(to: url, options: .atomic)
             lastSaved = data
+            dirty = false
             onWrite()
-        } catch {
-            dirty = true
-        }
+        } catch { /* Keep the edit pending. */ }
     }
 
     public func reloadIfChangedOnDisk() {
-        guard !dirty, let disk = try? Data(contentsOf: url), disk != lastSaved else { return }
-        load()
+        guard !dirty else { return }
+        if isUsingCanvasTool {
+            reloadDeferred = true
+            return
+        }
+        reloadFromDisk()
+    }
+
+    func finishUsingCanvasTool() {
+        isUsingCanvasTool = false
+        guard reloadDeferred else { return }
+        reloadDeferred = false
+        reloadIfChangedOnDisk()
     }
 }
 
@@ -278,9 +321,13 @@ public final class InkNoteModel {
 @Observable
 public final class MarkdownNoteModel {
     public let url: URL
-    public var text = "" {
-        didSet {
-            guard text != oldValue, !isLoading else { return }
+    public private(set) var isReadOnly = false
+    private var loadedText = ""
+    public var text: String {
+        get { loadedText }
+        set {
+            guard !isReadOnly, newValue != loadedText else { return }
+            loadedText = newValue
             dirty = true
             saveTask?.cancel()
             saveTask = Task { [weak self] in
@@ -292,42 +339,70 @@ public final class MarkdownNoteModel {
     }
 
     @ObservationIgnored public var onWrite: () -> Void = {}
-    @ObservationIgnored private var lastSaved = ""
+    @ObservationIgnored private var lastSaved: Data?
+    @ObservationIgnored private var lastSavedText = ""
     @ObservationIgnored private var dirty = false
-    @ObservationIgnored private var isLoading = false
     @ObservationIgnored private var saveTask: Task<Void, Never>?
 
     public init(url: URL) {
         self.url = url
-        load()
+        reloadFromDisk(force: true)
     }
 
-    private func load() {
-        let disk = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        isLoading = true
-        text = disk
-        isLoading = false
-        lastSaved = disk
+    private func reloadFromDisk(force: Bool = false) {
+        let data: Data?
+        do {
+            data = try NoteFile.read(url)
+        } catch {
+            isReadOnly = true
+            return
+        }
+        guard force || isReadOnly || data != lastSaved else { return }
+        let disk = Self.decodeText(data ?? Data())
+        isReadOnly = disk == nil
+        loadedText = disk ?? ""
+        lastSaved = data
+        lastSavedText = text
         dirty = false
+    }
+
+    private static func decodeText(_ data: Data) -> String? {
+        // A BOM identifies UTF-16 even when the bytes would otherwise be valid in a legacy encoding.
+        let hasUTF16BOM = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF])
+        if hasUTF16BOM && data.count % 2 != 0 { return nil }
+        let encodings: [String.Encoding] = hasUTF16BOM ? [.utf16] : [.utf8, .windowsCP1252, .isoLatin1]
+        for encoding in encodings {
+            guard let text = String(data: data, encoding: encoding) else { continue }
+            // Single-byte encodings can decode binary data. Reject it when it contains non-text controls.
+            guard text.unicodeScalars.allSatisfy({ scalar in
+                switch scalar.value {
+                case 9...13: true
+                case 0...31, 127...159: false
+                default: true
+                }
+            }) else { continue }
+            return text
+        }
+        return nil
     }
 
     public func saveNow() {
         saveTask?.cancel()
-        guard dirty else { return }
-        dirty = false
-        guard text != lastSaved else { return }
+        guard !isReadOnly, dirty else { return }
+        guard text != lastSavedText else { dirty = false; return }
+        let data = Data(text.utf8)
         do {
-            try text.write(to: url, atomically: true, encoding: .utf8)
-            lastSaved = text
+            try data.write(to: url, options: .atomic)
+            lastSaved = data
+            lastSavedText = text
+            dirty = false
             onWrite()
-        } catch {
-            dirty = true
-        }
+        } catch { /* Keep the edit pending. */ }
     }
 
     public func reloadIfChangedOnDisk() {
-        guard !dirty, let disk = try? String(contentsOf: url, encoding: .utf8), disk != lastSaved else { return }
-        load()
+        guard !dirty else { return }
+        reloadFromDisk()
     }
 
     /// Flips the `- [ ]` checkbox on the given source line.

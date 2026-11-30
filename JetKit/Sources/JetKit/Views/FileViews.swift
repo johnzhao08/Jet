@@ -18,6 +18,7 @@ struct PlainTextView: View {
     var body: some View {
         @Bindable var model = model
         TextEditor(text: $model.text)
+            .disabled(model.isReadOnly)
             .font(.system(.body, design: .monospaced))
             .autocorrectionDisabled()
             #if os(iOS)
@@ -26,6 +27,9 @@ struct PlainTextView: View {
             .scrollContentBackground(.hidden)
             .padding(.horizontal, 12)
             .padding(.top, 8)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if model.isReadOnly { NoteReadOnlyBanner() }
+            }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     ShareLink(item: session.url(for: path)) {
@@ -42,6 +46,18 @@ struct PlainTextView: View {
                 session.unregisterEditor(editorID)
             }
             .onChange(of: session.contentVersion) { model.reloadIfChangedOnDisk() }
+    }
+}
+
+struct NoteReadOnlyBanner: View {
+    static let message = "This note couldn’t be fully read. Editing is disabled to protect it."
+
+    var body: some View {
+        Label(Self.message, systemImage: "exclamationmark.triangle")
+            .font(.callout)
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.bar)
     }
 }
 

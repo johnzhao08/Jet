@@ -15,6 +15,7 @@ struct InkNoteView: View {
     @State private var editorID: UUID?
     @State private var showTools = false
     @State private var imageSource: ImageSource?
+    @State private var annotationsNotice: String?
     @AppStorage(InkPickerTool.storageKey) private var storedTools = InkPickerTool.encode(InkPickerTool.defaults)
 
     init(session: VaultSession, path: String, pdf: PDFPages? = nil) {
@@ -28,6 +29,9 @@ struct InkNoteView: View {
     var body: some View {
         @Bindable var model = model
         content
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if model.isReadOnly { NoteReadOnlyBanner() }
+            }
             .toolbar {
                 #if os(iOS)
                 ToolbarItemGroup(placement: .primaryAction) {
@@ -83,10 +87,17 @@ struct InkNoteView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
                         if let pdf {
-                            ShareLink(item: AnnotatedPDF(pages: pdf, notes: model.url, root: session.root,
-                                                         name: (path as NSString).lastPathComponent),
-                                      preview: SharePreview((path as NSString).lastPathComponent)) {
-                                Label("Share with Annotations…", systemImage: "square.and.arrow.up")
+                            if model.isFromNewerVersion {
+                                // Never export a stand-in empty page: say why, and leave Share Original.
+                                Button { annotationsNotice = AnnotationExport.newerVersionMessage } label: {
+                                    Label("Share with Annotations…", systemImage: "square.and.arrow.up")
+                                }
+                            } else {
+                                ShareLink(item: AnnotatedPDF(pages: pdf, notes: model.url, root: session.root,
+                                                             name: (path as NSString).lastPathComponent),
+                                          preview: SharePreview((path as NSString).lastPathComponent)) {
+                                    Label("Share with Annotations…", systemImage: "square.and.arrow.up")
+                                }
                             }
                             ShareLink(item: session.url(for: path)) {
                                 Label(FileKind(path: path) == .pdf ? "Share Original PDF…" : "Share Original…",
@@ -120,6 +131,10 @@ struct InkNoteView: View {
                 session.unregisterEditor(editorID)
             }
             .onChange(of: session.contentVersion) { model.reloadIfChangedOnDisk() }
+            .alert("Share with Annotations", isPresented: Binding(get: { annotationsNotice != nil },
+                                                                  set: { if !$0 { annotationsNotice = nil } })) {
+                Button("OK") { annotationsNotice = nil }
+            } message: { Text(annotationsNotice ?? "") }
             #if os(iOS)
             .sheet(isPresented: $showTools) { InkToolsView() }
             .imageInsertion($imageSource, session: session) { path, pixels in model.insertImage(path, pixels) }
@@ -636,6 +651,38 @@ private struct PictureDropTarget: ViewModifier {
 }
 #endif
 
+/// Whether a PDF's annotation file can be drawn into a shared copy: an empty or missing file is a PDF
+/// with no annotations, but a file this Jet can't fully read is never replaced by an empty page.
+enum AnnotationExport {
+    case document(InkDocument)
+    case newerVersion
+    case unreadable
+
+    static let newerVersionMessage = "These annotations were made by a newer version of Jet and can’t be exported. Share Original still works."
+    static let unreadableMessage = "These annotations couldn’t be fully read, so they can’t be exported. Share Original still works."
+
+    static func evaluate(_ data: Data) -> AnnotationExport {
+        if data.isEmpty { return .document(InkDocument()) }
+        if let document = InkDocument.decode(data) {
+            // Drawing bytes that PencilKit can't decode would export as a blank page.
+            return document.decodedDrawing == nil ? .unreadable : .document(document)
+        }
+        if InkDocument.decodeRecoveringElements(data)?.isNewerVersion == true { return .newerVersion }
+        return .unreadable
+    }
+
+    /// Only a missing annotation file means "no annotations"; any other read failure is unreadable.
+    static func evaluate(contentsOf url: URL) -> AnnotationExport {
+        do {
+            return evaluate(try Data(contentsOf: url))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            return .document(InkDocument())
+        } catch {
+            return .unreadable
+        }
+    }
+}
+
 /// A PDF with its annotations drawn in, made when it's shared.
 struct AnnotatedPDF: Transferable {
     let pages: PDFPages
@@ -645,7 +692,12 @@ struct AnnotatedPDF: Transferable {
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .pdf) { item in
-            let document = InkDocument.decode((try? Data(contentsOf: item.notes)) ?? Data()) ?? InkDocument()
+            let document: InkDocument
+            switch AnnotationExport.evaluate(contentsOf: item.notes) {
+            case .document(let found): document = found
+            case .newerVersion: throw JetError(AnnotationExport.newerVersionMessage)
+            case .unreadable: throw JetError(AnnotationExport.unreadableMessage)
+            }
             guard let data = item.pages.annotatedPDF(drawing: document.pkDrawing, images: document.images ?? [], root: item.root)
             else { throw CocoaError(.fileWriteUnknown) }
             let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
