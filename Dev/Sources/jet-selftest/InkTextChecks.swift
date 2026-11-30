@@ -20,7 +20,7 @@ private func textsOf(_ data: Data?) -> [InkText] { decoded(data)?.texts ?? [] }
 
 private func texts(at url: URL) -> [InkText] { textsOf(try? Data(contentsOf: url)) }
 
-func checkInkText(work: URL) {
+func checkInkText(work: URL, gitHTTP: GitHTTPFixture) {
     let fm = FileManager.default
     let t0 = Date(timeIntervalSinceReferenceDate: 810_000_000)
     let photo = InkImage(id: "p1", path: "Attachments/a.png", frame: CGRect(x: 10, y: 20, width: 300, height: 200))
@@ -593,17 +593,16 @@ func checkInkText(work: URL) {
 
     print("12f. Text on a note, synced between two devices through git")
     do {
-        let remote = work.appendingPathComponent("inktext-remote.git")
+        let remote = try gitHTTP.makeRemote(work.appendingPathComponent("inktext-remote.git"))
         let ipad = work.appendingPathComponent("inktext-ipad")
         let mac = work.appendingPathComponent("inktext-mac")
         let author = GitAuthor(name: "Self Test", email: "selftest@jet.local")
         func sync(_ dir: URL, _ device: String) throws -> SyncReport {
-            try SyncEngine.sync(vaultPath: dir.path, credentials: nil, author: author, deviceName: device)
+            try SyncEngine.sync(vaultPath: dir.path, credentials: nil, author: author, deviceName: device, approvedRemote: remote)
         }
-        shell("init", "--bare", "--initial-branch=main", remote.path)
         try fm.createDirectory(at: ipad, withIntermediateDirectories: true)
         let repo = try GitRepository.create(at: ipad.path)
-        try repo.setRemoteURL(remote.path)
+        try repo.setRemoteURL(remote.fetch.value, approvedRemote: remote)
 
         let milk = InkText(id: "t1", text: "Buy milk", origin: CGPoint(x: 40, y: 64), width: 500)
         let sam = InkText(id: "t2", text: "Call Sam", origin: CGPoint(x: 40, y: 160), width: 500)
@@ -615,7 +614,7 @@ func checkInkText(work: URL) {
         try textDoc([baseStroke], images: [photo], texts: [milk]).write(to: ipad.appendingPathComponent("Plan.ink"))
         var report = try sync(ipad, "iPad")
         expect(report.committed && report.pushed, "iPad pushes a note with text")
-        _ = try GitRepository.clone(from: remote.path, to: mac.path, credentials: nil)
+        _ = try GitRepository.clone(from: remote.fetch.value, to: mac.path, credentials: nil, allowHTTP: true)
         expect(texts(at: mac.appendingPathComponent("Plan.ink")) == [milk], "the Mac clones the typed text")
         expect((texts(at: mac.appendingPathComponent("Old.ink"))).isEmpty
                && decoded(try? Data(contentsOf: mac.appendingPathComponent("Old.ink")))?.pkDrawing.strokes.count == 1,

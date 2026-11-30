@@ -130,7 +130,8 @@ public final class VaultSession {
     public var lastSyncSummary = ""
     public private(set) var lastConflictPaths: [String] = []
     public var pendingChanges = 0
-    public var remoteURL = ""
+    public private(set) var remoteURL = ""
+    public private(set) var syncSetupError: String?
     public var username: String { didSet { defaults.set(username, forKey: key("username")) } }
     public var autoSync: Bool { didSet { defaults.set(autoSync, forKey: key("autoSync")) } }
     /// How the sidebar orders each folder. Manual follows the order you dragged things into.
@@ -180,9 +181,8 @@ public final class VaultSession {
         self.recentNotes = UserDefaults.standard.stringArray(forKey: "vault.\(ref.id.uuidString).recentNotes") ?? []
         self.lastConflictPaths = UserDefaults.standard.stringArray(forKey: "vault.\(ref.id.uuidString).lastConflicts") ?? []
         self.manualOrder = Self.loadOrder(root: ref.url)
-        if GitRepository.isRepository(at: root.path), let repo = try? GitRepository.open(at: root.path) {
-            remoteURL = repo.remoteURL ?? ""
-        }
+        migrateRemoteApproval()
+        _ = try? checkSyncSetup()
         refreshTree()
         refreshStatus()
         #if os(macOS)
@@ -833,11 +833,47 @@ public final class VaultSession {
         set { Keychain.set(newValue, for: ref.id.uuidString) }
     }
 
-    public func setRemote(_ url: String) throws {
-        let url = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !url.isEmpty else { return }
-        try GitRepository.openOrCreate(at: root.path).setRemoteURL(url)
-        remoteURL = url
+    /// Vaults from before remote approval existed get no approval. Jet never stored the remote outside
+    /// `.git/config` (the keychain item and defaults hold only the token, username and flags), so nothing
+    /// independent says the current origin is the one the user chose. One confirmation in Sync settings
+    /// binds the stored token to the exact URLs.
+    private func migrateRemoteApproval() {
+        guard defaults.stringArray(forKey: key("approvedRemotes")) == nil else { return }
+        defaults.set([String](), forKey: key("approvedRemotes"))
+    }
+
+    private func checkSyncSetup() throws -> GitRemoteEndpoints? {
+        do {
+            let repo = GitRepository.isRepository(at: root.path) ? try GitRepository.open(at: root.path) : nil
+            remoteURL = repo?.remoteURL ?? ""
+            let endpoints = try repo?.remoteEndpoints()
+            if let endpoints {
+                try endpoints.requireApproval(defaults.stringArray(forKey: key("approvedRemotes")) == endpoints.urls)
+            }
+            syncSetupError = nil
+            return endpoints
+        } catch {
+            syncSetupError = error.localizedDescription
+            syncState = .failed(error.localizedDescription)
+            throw error
+        }
+    }
+
+    func proposedRemote(_ url: String) throws -> GitRemoteEndpoints {
+        let endpoint = try GitRemoteURL(url)
+        return try GitRepository.openOrCreate(at: root.path).proposedRemote(endpoint)
+    }
+
+    func isApproved(_ endpoints: GitRemoteEndpoints) -> Bool {
+        defaults.stringArray(forKey: key("approvedRemotes")) == endpoints.urls
+    }
+
+    func setRemote(_ url: String, approvedRemote: GitRemoteEndpoints) throws {
+        guard syncState != .syncing else { throw JetError("Wait for the current sync to finish.") }
+        try GitRepository.openOrCreate(at: root.path).setRemoteURL(url, approvedRemote: approvedRemote)
+        defaults.set(approvedRemote.urls, forKey: key("approvedRemotes"))
+        _ = try checkSyncSetup()
+        syncState = .idle
     }
 
     public func refreshStatus() {
@@ -850,6 +886,8 @@ public final class VaultSession {
 
     public func sync(author: GitAuthor) async {
         guard syncState != .syncing else { return }
+        let approvedRemote: GitRemoteEndpoints?
+        do { approvedRemote = try checkSyncSetup() } catch { return }
         flushEditors()
         syncState = .syncing
 
@@ -859,7 +897,8 @@ public final class VaultSession {
         let device = AppModel.deviceName
         do {
             let report = try await Task.detached(priority: .userInitiated) {
-                try SyncEngine.sync(vaultPath: path, credentials: credentials, author: author, deviceName: device)
+                try SyncEngine.sync(vaultPath: path, credentials: credentials, author: author, deviceName: device,
+                                    approvedRemote: approvedRemote)
             }.value
             lastSync = Date()
             lastSyncSummary = report.summary
@@ -883,7 +922,7 @@ public final class VaultSession {
         if hasRemote, autoSync { await sync(author: author()) }
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(20))
-            guard !Task.isCancelled, autoSync, hasRemote, syncState != .syncing else { continue }
+            guard !Task.isCancelled, autoSync, hasRemote, syncSetupError == nil, syncState != .syncing else { continue }
             let editsSettled = Date().timeIntervalSince(lastLocalWrite) > 45
             let stale = lastSync.map { Date().timeIntervalSince($0) > 300 } ?? true
             if (pendingChanges > 0 && editsSettled) || (stale && syncState == .idle) {
