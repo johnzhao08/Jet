@@ -106,10 +106,12 @@ extension GitRepository {
 
 extension URL {
     /// Git history and MCP paths can come from outside Jet. Never traverse symlinks or hidden folders.
-    func vaultFile(_ relative: String) throws -> URL {
+    func vaultFile(_ relative: String, allowHidden: Bool = false) throws -> URL {
         let root = standardizedFileURL.resolvingSymlinksInPath()
         let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
-        guard !parts.contains(where: { $0.isEmpty || $0.hasPrefix(".") }),
+        guard !parts.contains(where: {
+            $0.isEmpty || $0 == "." || $0 == ".." || $0.lowercased() == ".git" || (!allowHidden && $0.hasPrefix("."))
+        }),
               !relative.utf8.contains(0) else { throw CocoaError(.fileReadInvalidFileName) }
         var url = root
         for part in parts {
