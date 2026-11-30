@@ -1111,7 +1111,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         var bounds = images.reduce(canvas.drawing.bounds) { $0.union($1.frame) }
         bounds = model.texts.reduce(bounds) { $0.union($1.frame) }
         if let draft = model.textDraft { bounds = bounds.union(draft.frame) }
-        var inkBottom = bounds.isNull ? 0 : bounds.maxY
+        var inkBottom = bounds.isNull ? 0 : InkCanvasGeometry.finite(bounds.maxY)
         // The open editor, which can be a line or two taller than its text on the page.
         if textEditor != nil, let editorBottom = model.textEditorBottom { inkBottom = max(inkBottom, editorBottom) }
         if let pdf {
@@ -1123,8 +1123,11 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         // As wide as the view at this zoom (the plain page extends sideways into it), and wide enough for
         // whatever is already there.
         let visibleWidth = pdf == nil ? canvas.bounds.width / max(zoom, 0.01) : 0
-        pageWidth = max(InkDocument.pageWidth, visibleWidth, bounds.isNull || pdf != nil ? 0 : bounds.maxX)
-        let size = CGSize(width: pageWidth * zoom, height: pageHeight * zoom)
+        pageWidth = max(InkDocument.pageWidth, visibleWidth, bounds.isNull || pdf != nil ? 0 : InkCanvasGeometry.finite(bounds.maxX))
+        // Far-flung or non-finite coordinates must not make an enormous canvas: bound the page.
+        pageHeight = InkCanvasGeometry.clampedPageHeight(pageHeight)
+        pageWidth = max(InkDocument.pageWidth, InkCanvasGeometry.clampedPageWidth(pageWidth))
+        let size = InkCanvasGeometry.contentSize(pageWidth: pageWidth, pageHeight: pageHeight, zoom: zoom)
         if abs(canvas.contentSize.width - size.width) > 0.5 || abs(canvas.contentSize.height - size.height) > 0.5 {
             canvas.contentSize = size
         }
@@ -1420,7 +1423,7 @@ final class PaperLinesView: UIView {
         var usedVertical = 0
 
         if style != .blank, step > 4 {
-            var k = max(1, Int((offset.y / step).rounded(.up)))
+            var k = InkCanvasGeometry.firstLineIndex(offset: offset.y, step: step)
             while CGFloat(k) * step - offset.y <= bounds.height, usedHorizontal < 400 {
                 let layer = dequeue(&horizontal, at: usedHorizontal)
                 layer.backgroundColor = color
@@ -1429,7 +1432,7 @@ final class PaperLinesView: UIView {
                 k += 1
             }
             if style == .grid {
-                var j = max(1, Int((offset.x / step).rounded(.up)))
+                var j = InkCanvasGeometry.firstLineIndex(offset: offset.x, step: step)
                 while CGFloat(j) * step - offset.x <= bounds.width, usedVertical < 400 {
                     let layer = dequeue(&vertical, at: usedVertical)
                     layer.backgroundColor = color

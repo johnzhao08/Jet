@@ -177,8 +177,24 @@ typealias PicturePlacement = (_ path: String, _ pixelSize: CGSize, _ at: CGPoint
 // MARK: - Rendering (shared)
 
 enum InkRenderer {
+    /// The most pixels one rendered bitmap may have (4096 x 4096), and its longest side.
+    static let maxBitmapPixels: CGFloat = 4096 * 4096
+    static let maxBitmapSide: CGFloat = 8192
+
+    /// `scale`, lowered if `size` at that scale would pass the pixel budget. Normal sizes keep their scale.
+    static func budgetedScale(for size: CGSize, scale: CGFloat) -> CGFloat {
+        guard scale.isFinite, scale > 0, size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return scale }
+        var result = scale
+        let area = size.width * size.height * scale * scale
+        if area > maxBitmapPixels { result = scale * (maxBitmapPixels / area).squareRoot() }
+        let side = max(size.width, size.height) * result
+        if side > maxBitmapSide { result *= maxBitmapSide / side }
+        return result
+    }
+
     /// Renders part of a drawing with ink colours adapted to light or dark mode, the way the canvas shows them.
-    static func image(_ drawing: PKDrawing, rect: CGRect, scale: CGFloat, dark: Bool) -> PlatformImage {
+    static func image(_ drawing: PKDrawing, rect: CGRect, scale requested: CGFloat, dark: Bool) -> PlatformImage {
+        let scale = budgetedScale(for: rect.size, scale: requested)
         var result = PlatformImage()
         #if os(macOS)
         let appearance = NSAppearance(named: dark ? .darkAqua : .aqua) ?? NSAppearance.currentDrawing()
@@ -196,12 +212,16 @@ enum InkRenderer {
     /// The page area `rect` with its pictures under the ink, as a bitmap `scale` pixels per point.
     /// `background` fills it first (nil leaves it transparent).
     static func compose(_ drawing: PKDrawing, images: [InkImage], texts: [InkText] = [], root: URL, rect: CGRect,
-                        scale: CGFloat, dark: Bool, background: CGColor? = nil) -> CGImage? {
-        let width = max(1, Int((rect.width * scale).rounded())), height = max(1, Int((rect.height * scale).rounded()))
-        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                        scale requested: CGFloat, dark: Bool, background: CGColor? = nil) -> CGImage? {
+        let scale = budgetedScale(for: rect.size, scale: requested)
+        guard scale.isFinite, scale > 0, rect.minX.isFinite, rect.minY.isFinite,
+              let pixelWidth = Int(exactly: (rect.width * scale).rounded()),
+              let pixelHeight = Int(exactly: (rect.height * scale).rounded()),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: max(1, pixelWidth), height: max(1, pixelHeight), bitsPerComponent: 8, bytesPerRow: 0,
                                       space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
+        let width = context.width, height = context.height
         context.interpolationQuality = .high
         if let background {
             context.setFillColor(background)
@@ -219,8 +239,9 @@ enum InkRenderer {
             context.restoreGState()
         }
         for image in images where image.frame.intersects(rect) {
-            let pixels = Int(max(image.frame.width, image.frame.height) * scale)
-            if let picture = ImageFiles.cgImage(at: root.appendingPathComponent(image.path), maxPixels: min(max(pixels, 64), 4096)) {
+            let pixels = min(4096, max(64, max(image.frame.width, image.frame.height) * scale))
+            if let url = try? root.vaultFile(image.path, allowInternalSymlinks: true),
+               let picture = ImageFiles.cgImage(at: url, maxPixels: Int(pixels)) {
                 let frame = image.frame
                 let fill = max(frame.width / CGFloat(picture.width), frame.height / CGFloat(picture.height))
                 let size = CGSize(width: CGFloat(picture.width) * fill, height: CGFloat(picture.height) * fill)
@@ -331,6 +352,9 @@ struct InkPagesView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     private let tile = InkDocument.pageWidth
+    /// The most tile columns and rows one page lays out.
+    static let maxColumns = 32
+    static let maxRows = 2048
 
     private var zoomModel: InkNoteModel? {
         #if os(macOS)
@@ -349,18 +373,24 @@ struct InkPagesView: View {
             let bottom = max(content.isNull ? 0 : content.maxY, editorBottom ?? 0)
             let inkBottom = bottom > 0 ? bottom + 200 : 0
             let pageHeight = max(inkBottom, geometry.size.height / scale)
-            let count = max(1, Int((pageHeight / tile).rounded(.up)))
+            let count = min(Self.maxRows, InkDocument.pageCount(through: pageHeight, pageHeight: tile)
+                ?? InkDocument.pageCount(through: geometry.size.height / scale, pageHeight: tile) ?? 1)
             // The page extends sideways to fill the window, and to whatever is already written there.
-            let pageWidth = max(InkDocument.pageWidth, geometry.size.width / scale, content.isNull ? 0 : content.maxX)
+            let visibleWidth = max(InkDocument.pageWidth, geometry.size.width / scale)
+            let contentWidth = max(visibleWidth, content.isNull ? 0 : content.maxX)
+            let contentColumns = InkDocument.pageCount(through: contentWidth, pageHeight: tile)
+            let wanted = contentColumns ?? InkDocument.pageCount(through: visibleWidth, pageHeight: tile) ?? 1
+            // Far-flung elements must not make millions of tiles: the page stops at a fixed number of each.
+            let columns = min(wanted, Self.maxColumns)
+            let pageWidth = wanted > columns ? CGFloat(columns) * tile : (contentColumns == nil ? visibleWidth : contentWidth)
             let width = pageWidth * scale
-            let columns = max(1, Int((pageWidth / tile).rounded(.up)))
             ScrollView(width > geometry.size.width + 0.5 ? [.vertical, .horizontal] : .vertical) {
                 ZStack(alignment: .topLeading) {
                     // Square tiles of a fixed size on the page, so zooming or a wider window only adds
                     // columns on the right; a tile's drawing is never stretched to a new shape.
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(0..<count, id: \.self) { row in
-                            HStack(spacing: 0) {
+                            LazyHStack(spacing: 0) {
                                 ForEach(0..<columns, id: \.self) { column in
                                     let rect = CGRect(x: CGFloat(column) * tile, y: CGFloat(row) * tile,
                                                       width: tile, height: tile)
@@ -467,9 +497,11 @@ struct InkEmbedView: View {
             }
             let rect = bounds.insetBy(dx: -16, dy: -16)
             aspect = rect.width / rect.height
+            // About 2x the 640pt display, never more than the bitmap budget.
+            let scale = InkRenderer.budgetedScale(for: rect.size, scale: min(2, 4096 / rect.width))
             image = InkRenderer.compose(document.pkDrawing, images: document.images ?? [], texts: document.texts ?? [],
-                                        root: root, rect: rect, scale: 2, dark: colorScheme == .dark)
-                .map { InkRenderer.platformImage($0, scale: 2) }
+                                        root: root, rect: rect, scale: scale, dark: colorScheme == .dark)
+                .map { InkRenderer.platformImage($0, scale: scale) }
         }
     }
 }

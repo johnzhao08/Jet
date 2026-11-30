@@ -286,6 +286,7 @@ if CommandLine.arguments.contains("--https") {
 }
 
 checkGitSafety(work: work, remote: remote, author: author)
+try MainActor.assumeIsolated { try checkVaultWriteSafety(work: work) }
 
 print("10. Links, tags and properties")
 do {
@@ -411,6 +412,63 @@ do {
            && (try? String(contentsOf: vault.appendingPathComponent("Ideas.md"), encoding: .utf8)) == "Best idea",
            "edit_note replaces exact text")
     expect(call("edit_note", ["path": "Sketch", "old_text": "a", "new_text": "b"]).error, "handwritten notes can't be edited")
+    expect(!call("append_to_note", ["path": "Logs/Today", "text": "first"]).error
+           && !call("append_to_note", ["path": "Logs/Today", "text": "second"]).error
+           && (try? String(contentsOf: vault.appendingPathComponent("Logs/Today.md"), encoding: .utf8)) == "first\nsecond\n",
+           "append creates a Markdown note and adds to it on later calls")
+    expect(!call("create_note", ["path": "Logs/Weekly.markdown", "content": "first"]).error
+           && !call("append_to_note", ["path": "Logs/Weekly", "text": "second"]).error
+           && (try? String(contentsOf: vault.appendingPathComponent("Logs/Weekly.markdown"), encoding: .utf8)) == "first\nsecond\n",
+           "append finds an existing .markdown note by its path without the extension")
+    let invalidUTF8 = Data([0xff, 0xfe, 0xc3])
+    let binary = [("Handout.pdf", Data("%PDF-test".utf8)), ("Picture.png", Data([0x89, 0x50, 0x4e, 0x47])),
+                  ("Broken.md", invalidUTF8)]
+    for (path, original) in binary {
+        let url = vault.appendingPathComponent(path)
+        try original.write(to: url)
+        let explanation = path.hasSuffix(".md") ? "UTF-8" : "only Markdown"
+        let append = call("append_to_note", ["path": path, "text": "added text"])
+        expect(append.error && append.text.contains(explanation) && (try? Data(contentsOf: url)) == original,
+               "append refuses \(path) and preserves its bytes")
+        let edit = call("edit_note", ["path": path, "old_text": "old", "new_text": "new"])
+        expect(edit.error && edit.text.contains(explanation) && (try? Data(contentsOf: url)) == original,
+               "edit refuses \(path) and preserves its bytes")
+    }
+    for (old, explanation) in [("", "is empty"), ("missing", "wasn't found"), ("e", "appears 2 times")] {
+        let edit = call("edit_note", ["path": "Ideas", "old_text": old, "new_text": "new"])
+        expect(edit.error && edit.text.contains(explanation)
+               && (try? String(contentsOf: vault.appendingPathComponent("Ideas.md"), encoding: .utf8)) == "Best idea",
+               "edit preserves the note when old_text \(explanation)")
+    }
+    expect(call("create_note", ["path": "New.pdf", "content": "text"]).text.contains("only Markdown")
+           && !fm.fileExists(atPath: vault.appendingPathComponent("New.pdf.md").path),
+           "create refuses an explicit non-Markdown extension")
+    expect(call("move_note", ["path": "Sketch", "destination": "Moved.ink"]).text.contains("only Markdown")
+           && call("move_note", ["path": "Ideas", "destination": "Ideas.pdf"]).text.contains("only Markdown"),
+           "move refuses a non-Markdown source or destination")
+    expect(call("set_properties", ["path": "Handout.pdf", "properties": []]).text.contains("only Markdown"),
+           "set_properties refuses a non-Markdown file")
+    let outside = work.appendingPathComponent("Outside.md")
+    let privateText = Data("private".utf8)
+    try privateText.write(to: outside)
+    try fm.createSymbolicLink(at: vault.appendingPathComponent("Linked.md"), withDestinationURL: outside)
+    expect(call("append_to_note", ["path": "../Outside.md", "text": "added"]).error
+           && call("append_to_note", ["path": "Linked.md", "text": "added"]).error
+           && (try? Data(contentsOf: outside)) == privateText,
+           "append refuses traversal and symlink paths outside the vault")
+    let listing = server.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/list"])
+    let definitions = (listing?["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
+    let destructive: Set<String> = ["edit_note", "move_note", "set_properties"]
+    let additive: Set<String> = ["create_note", "append_to_note"]
+    let nonIdempotent: Set<String> = ["edit_note", "move_note", "append_to_note"]
+    expect(!definitions.isEmpty, "tools/list exposes tool definitions")
+    for definition in definitions {
+        let name = definition["name"] as? String ?? ""
+        let annotations = definition["annotations"] as? [String: Bool] ?? [:]
+        expect(annotations["destructiveHint"] == destructive.contains(name)
+               && annotations["readOnlyHint"] == !(destructive.contains(name) || additive.contains(name))
+               && annotations["idempotentHint"] == !nonIdempotent.contains(name), "\(name) declares its write and retry behavior")
+    }
     expect(call("note_links", ["path": "Plan"]).text.contains("Ideas.md"), "note_links resolves links")
     expect(call("search_notes", ["query": "#project"]).text.contains("Plan.md"), "search_notes finds tags")
     expect(call("read_note", ["path": "../outside"]).error && call("read_note", ["path": ".git/config"]).error,
@@ -462,10 +520,30 @@ do {
     try fm.createDirectory(at: vault.appendingPathComponent("Attachments"), withIntermediateDirectories: true)
     try png(width: 200, height: 100, alpha: false).write(to: vault.appendingPathComponent("Attachments/a.png"))
     try withPhoto.write(to: vault.appendingPathComponent("Photo.ink"))
-    let reply = MCPServer(vault: vault).handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                                                 "params": ["name": "read_note", "arguments": ["path": "Photo"]]])
-    let content = ((reply?["result"] as? [String: Any])?["content"] as? [[String: Any]]) ?? []
+    let server = MCPServer(vault: vault)
+    func readPhoto() -> [[String: Any]] {
+        let reply = server.handle(["jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                   "params": ["name": "read_note", "arguments": ["path": "Photo"]]])
+        return ((reply?["result"] as? [String: Any])?["content"] as? [[String: Any]]) ?? []
+    }
+    let content = readPhoto()
     expect(content.contains { $0["type"] as? String == "image" }, "read_note renders a page that only has a picture")
+    let outside = work.appendingPathComponent("Private.png")
+    try small.write(to: outside)
+    try fm.createSymbolicLink(at: vault.appendingPathComponent("Inside"), withDestinationURL: vault.appendingPathComponent("Attachments"))
+    try fm.createSymbolicLink(at: vault.appendingPathComponent("Outside"), withDestinationURL: work)
+    for path in ["../Private.png", outside.path, "Outside/Private.png"] {
+        let escaped = InkImage(path: path, frame: photo.frame)
+        try doc([escaped]).write(to: vault.appendingPathComponent("Photo.ink"))
+        expect(readPhoto().first?["text"] as? String == "Handwritten note “Photo.ink” is empty.",
+               "read_note skips a picture at \(path)")
+    }
+    try doc([InkImage(path: "Inside/a.png", frame: photo.frame)]).write(to: vault.appendingPathComponent("Photo.ink"))
+    expect(readPhoto().contains { $0["type"] as? String == "image" }, "read_note renders a picture via an in-vault symlink")
+    try doc([InkImage(path: photo.path, frame: CGRect(x: 10, y: 1e297, width: 300, height: 200))])
+        .write(to: vault.appendingPathComponent("Photo.ink"))
+    expect((readPhoto().first?["text"] as? String)?.contains("outside the supported page range") == true,
+           "read_note handles a picture with unrepresentable page coordinates")
 } catch {
     failures += 1
     print("  FAIL  threw: \(error.localizedDescription)")

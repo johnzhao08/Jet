@@ -105,8 +105,8 @@ extension GitRepository {
 }
 
 extension URL {
-    /// Git history and MCP paths can come from outside Jet. Never traverse symlinks or hidden folders.
-    func vaultFile(_ relative: String, allowHidden: Bool = false) throws -> URL {
+    /// Paths from outside Jet must stay in the vault. Only attachment readers opt into internal symlinks.
+    func vaultFile(_ relative: String, allowHidden: Bool = false, allowInternalSymlinks: Bool = false) throws -> URL {
         let root = standardizedFileURL.resolvingSymlinksInPath()
         let parts = relative.split(separator: "/", omittingEmptySubsequences: false)
         guard !parts.contains(where: {
@@ -116,9 +116,20 @@ extension URL {
         var url = root
         for part in parts {
             url.appendPathComponent(String(part))
-            if (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil {
+            guard (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil else { continue }
+            guard allowInternalSymlinks, let rootPath = realpath(root.path, nil) else {
                 throw CocoaError(.fileReadNoPermission)
             }
+            defer { free(rootPath) }
+            guard let resolvedPath = realpath(url.path, nil) else { throw CocoaError(.fileReadNoPermission) }
+            defer { free(resolvedPath) }
+            let prefix = String(cString: rootPath) + "/"
+            let resolved = String(cString: resolvedPath)
+            guard resolved.hasPrefix(prefix),
+                  !resolved.dropFirst(prefix.count).split(separator: "/").contains(where: { $0.hasPrefix(".") }) else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            url = URL(fileURLWithPath: resolved)
         }
         return url
     }

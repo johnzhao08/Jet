@@ -31,6 +31,27 @@ final class InkZoomTests: XCTestCase {
         XCTAssertEqual(ink.currentZoom, 2, accuracy: 0.0001)
     }
 
+    func testBitmapBudgetBoundsWideDocumentsAndKeepsNormalScales() throws {
+        // Normal tile and page sizes keep their requested scale.
+        XCTAssertEqual(InkRenderer.budgetedScale(for: CGSize(width: 1024, height: 1024), scale: 2), 2)
+        XCTAssertEqual(InkRenderer.budgetedScale(for: CGSize(width: 1024, height: 1400), scale: 2560 / 1024), 2.5)
+        // Elements at x = 0 and x = 1e7 are bounded in pixels, quickly.
+        let start = Date()
+        let wide = CGRect(x: 0, y: 0, width: 1e7, height: 600)
+        let scale = InkRenderer.budgetedScale(for: wide.size, scale: 2)
+        let image = try XCTUnwrap(InkRenderer.compose(PKDrawing(), images: [], root: FileManager.default.temporaryDirectory,
+                                                      rect: wide, scale: 2, dark: false))
+        XCTAssertLessThanOrEqual(CGFloat(image.width * image.height), InkRenderer.maxBitmapPixels)
+        XCTAssertLessThanOrEqual(CGFloat(max(image.width, image.height)), InkRenderer.maxBitmapSide)
+        XCTAssertGreaterThan(scale, 0)
+        let square = CGRect(x: 0, y: 0, width: 1e7, height: 1e7)
+        let squareScale = InkRenderer.budgetedScale(for: square.size, scale: 2)
+        XCTAssertLessThanOrEqual(square.width * squareScale * square.height * squareScale, InkRenderer.maxBitmapPixels * 1.001)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+        // The page lays out a bounded number of tiles however far the content reaches.
+        XCTAssertLessThanOrEqual(InkPagesView.maxColumns * InkPagesView.maxRows, 1 << 17)
+    }
+
     func testStepsAndLimits() {
         let ink = model()
         ink.viewFits(1.0)
@@ -63,6 +84,39 @@ final class InkZoomTests: XCTestCase {
     }
 
     #if os(macOS)
+    func testInkRendererSkipsEscapedAttachmentsAndHandlesOversizedPictures() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = folder.appendingPathComponent("vault")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let rect = CGRect(x: 0, y: 0, width: 32, height: 32)
+        let context = try XCTUnwrap(CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+                                              space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+        context.fill(rect)
+        let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(context.makeImage()))
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let outside = folder.appendingPathComponent("private.png")
+        try png.write(to: outside)
+        try png.write(to: root.appendingPathComponent("inside.png"))
+
+        func render(_ images: [InkImage]) throws -> Data {
+            let image = try XCTUnwrap(InkRenderer.compose(PKDrawing(), images: images, root: root, rect: rect,
+                                                          scale: 1, dark: false))
+            return try XCTUnwrap(NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]))
+        }
+
+        let blank = try render([])
+        for path in ["../private.png", outside.path] {
+            XCTAssertEqual(try render([InkImage(path: path, frame: rect)]), blank)
+        }
+        XCTAssertNotEqual(try render([InkImage(path: "inside.png", frame: rect)]), blank)
+        let huge = InkImage(path: "inside.png", frame: CGRect(x: 0, y: 0, width: 1e297, height: 32))
+        _ = try render([huge])
+        XCTAssertNil(InkDocument.pageCount(through: huge.frame.maxX, pageHeight: InkDocument.pageWidth))
+    }
+
     func testMacTextEditorKeepsItsLayoutWhenZooming() throws {
         let surface = InkSurfaceView(model: model())
         let text = InkText(text: "Zoom keeps the editor's line breaks.", origin: CGPoint(x: 40, y: 32), width: 160)
@@ -81,4 +135,33 @@ final class InkZoomTests: XCTestCase {
         XCTAssertEqual((editor.typingAttributes[.font] as? NSFont)?.pointSize, InkText.fontSize)
     }
     #endif
+}
+
+final class InkCanvasGeometryTests: XCTestCase {
+    func testHostileCoordinatesGiveBoundedContentSize() {
+        for value in [1e7, 1e15, Double.infinity, Double.nan] {
+            let size = InkCanvasGeometry.contentSize(pageWidth: CGFloat(value), pageHeight: CGFloat(value), zoom: 2)
+            XCTAssertTrue(size.width.isFinite && size.height.isFinite)
+            XCTAssertLessThanOrEqual(size.width, InkCanvasGeometry.maxPageWidth * 2)
+            XCTAssertLessThanOrEqual(size.height, InkCanvasGeometry.maxPageHeight * 2)
+        }
+    }
+
+    func testNormalSizesAreUnchanged() {
+        let size = InkCanvasGeometry.contentSize(pageWidth: 1024, pageHeight: 5000, zoom: 0.75)
+        XCTAssertEqual(size.width, 768, accuracy: 0.001)
+        XCTAssertEqual(size.height, 3750, accuracy: 0.001)
+        XCTAssertEqual(InkCanvasGeometry.clampedPageHeight(5000), 5000)
+    }
+
+    func testLineIndexDoesNotTrap() {
+        for value in [1e7, 1e15, 1e300, -1e15, Double.infinity, -Double.infinity, Double.nan] {
+            let index = InkCanvasGeometry.firstLineIndex(offset: CGFloat(value), step: 28)
+            XCTAssertGreaterThanOrEqual(index, 1)
+        }
+        XCTAssertEqual(InkCanvasGeometry.firstLineIndex(offset: 0, step: 28), 1)
+        XCTAssertEqual(InkCanvasGeometry.firstLineIndex(offset: 280, step: 28), 10)
+        XCTAssertEqual(InkCanvasGeometry.firstLineIndex(offset: 281, step: 28), 11)
+        XCTAssertEqual(InkCanvasGeometry.firstLineIndex(offset: 10, step: .nan), 1)
+    }
 }

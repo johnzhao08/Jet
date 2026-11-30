@@ -288,13 +288,19 @@ public final class VaultSession {
         }
     }
 
+    /// True for any directory entry, including a dangling symlink, which `fileExists` reports as absent.
+    private func entryExists(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(url(for: path).path, &info) == 0
+    }
+
     func uniquePath(folder: String, base: String, ext: String) -> String {
         var candidate = base
         var counter = 2
         while true {
             let name = ext.isEmpty ? candidate : "\(candidate).\(ext)"
             let path = folder.isEmpty ? name : "\(folder)/\(name)"
-            if !exists(path) { return path }
+            if !entryExists(path) { return path }
             candidate = "\(base) \(counter)"
             counter += 1
         }
@@ -313,8 +319,9 @@ public final class VaultSession {
         let path = uniquePath(folder: folder, base: name, ext: kind.fileExtension)
         let data = kind == .ink ? InkDocument().encoded() : Data()
         do {
-            try FileManager.default.createDirectory(at: url(for: folder), withIntermediateDirectories: true)
-            try data.write(to: url(for: path))
+            let destination = try root.vaultFile(path, allowInternalSymlinks: true)
+            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: destination, options: .withoutOverwriting)
         } catch { return nil }
         didWriteFile()
         refreshTree()
@@ -466,8 +473,9 @@ public final class VaultSession {
         if base.isEmpty { base = "Image \(formatter.string(from: Date()))" }
         let path = uniquePath(folder: Self.attachmentsFolder, base: base, ext: prepared.ext)
         do {
-            try FileManager.default.createDirectory(at: url(for: Self.attachmentsFolder), withIntermediateDirectories: true)
-            try prepared.data.write(to: url(for: path))
+            let destination = try root.vaultFile(path, allowInternalSymlinks: true)
+            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try prepared.data.write(to: destination, options: .withoutOverwriting)
         } catch { return nil }
         didWriteFile()
         refreshTree()
