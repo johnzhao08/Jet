@@ -1,0 +1,196 @@
+import SwiftUI
+import XCTest
+@testable import JetKit
+
+#if os(macOS)
+import AppKit
+
+final class MarkdownEditorIMETests: XCTestCase {
+    @MainActor
+    func testMarkedTextSurvivesRefreshAndCommitReachesBinding() {
+        let (view, editor, coordinator) = makeEditor()
+        view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: implicitRange)
+
+        coordinator.update(editor)
+        XCTAssertTrue(view.hasMarkedText())
+        XCTAssertEqual(view.string, "# ni")
+        XCTAssertEqual(editor.text, "# ")
+
+        view.insertText("你", replacementRange: implicitRange)
+        XCTAssertFalse(view.hasMarkedText())
+        XCTAssertEqual(editor.text, "# 你")
+        let font = view.textStorage?.attribute(.font, at: 2, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(font, MarkdownTheme.headingFont(1))
+    }
+
+    @MainActor
+    func testExternalUpdateKeepsBothEditsWhenSeparate() {
+        let (view, editor, coordinator) = makeEditor(text: "# \n\ntail")
+        view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: implicitRange)
+        editor.text = "# \n\ntail more"
+        coordinator.update(editor)
+
+        XCTAssertTrue(view.hasMarkedText())
+        XCTAssertEqual(view.string, "# ni\n\ntail")
+        XCTAssertEqual(editor.text, "# \n\ntail more")
+
+        view.insertText("你", replacementRange: implicitRange)
+        XCTAssertEqual(view.string, "# 你\n\ntail more")
+        XCTAssertEqual(editor.text, "# 你\n\ntail more")
+        XCTAssertEqual(view.selectedRange(), NSRange(location: 3, length: 0))
+    }
+
+    @MainActor
+    func testOverlappingExternalUpdateKeepsBothSides() {
+        let (view, editor, coordinator) = makeEditor(text: "# \n\ntail")
+        view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: implicitRange)
+        editor.text = "# X\n\ntail"
+        coordinator.update(editor)
+
+        view.insertText("你", replacementRange: implicitRange)
+        XCTAssertEqual(view.string, editor.text)
+        XCTAssertTrue(editor.text.hasPrefix("# X\n\ntail"))
+        XCTAssertTrue(editor.text.contains("你"))
+    }
+
+    private let implicitRange = NSRange(location: NSNotFound, length: 0)
+
+    @MainActor
+    private func makeEditor(text initial: String = "# ") -> (MarkdownNSTextView, MarkdownTextView, MarkdownTextView.Coordinator) {
+        _ = NSApplication.shared
+        var text = initial
+        let editor = MarkdownTextView(text: Binding(get: { text }, set: { text = $0 }), insertion: .constant(nil)) { _ in [] }
+        let coordinator = editor.makeCoordinator()
+        let view = MarkdownNSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
+        view.string = text
+        view.setSelectedRange(NSRange(location: 2, length: 0))
+        view.delegate = coordinator
+        coordinator.textView = view
+        return (view, editor, coordinator)
+    }
+}
+#elseif os(iOS)
+import UIKit
+
+final class MarkdownEditorIMETests: XCTestCase {
+    @MainActor
+    func testMarkedTextSurvivesRefreshAndCommitReachesBinding() {
+        let (view, editor, coordinator) = makeEditor()
+        view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0))
+        coordinator.update(editor, view: view)
+
+        XCTAssertNotNil(view.markedTextRange)
+        XCTAssertEqual(view.text, "# ni")
+        XCTAssertEqual(editor.text, "# ")
+
+        view.insertText("你")
+        XCTAssertNil(view.markedTextRange)
+        XCTAssertEqual(editor.text, "# 你")
+        let font = view.textStorage.attribute(.font, at: 2, effectiveRange: nil) as? UIFont
+        XCTAssertEqual(font, UIFont.boldSystemFont(ofSize: 15 * CGFloat(1.85 - 0.14)))
+    }
+
+    @MainActor
+    func testExternalUpdateKeepsBothEditsWhenSeparate() async {
+        let (view, editor, coordinator) = makeEditor(text: "# \n\ntail")
+        view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0))
+        editor.text = "# \n\ntail more"
+        coordinator.update(editor, view: view)
+
+        XCTAssertNotNil(view.markedTextRange)
+        XCTAssertEqual(view.text, "# ni\n\ntail")
+        XCTAssertEqual(editor.text, "# \n\ntail more")
+
+        view.unmarkText()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertEqual(view.text, "# ni\n\ntail more")
+        XCTAssertEqual(editor.text, "# ni\n\ntail more")
+    }
+
+    @MainActor
+    func testOverlappingExternalUpdateKeepsBothSides() async {
+        let (view, editor, coordinator) = makeEditor(text: "# \n\ntail")
+        view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0))
+        editor.text = "# X\n\ntail"
+        coordinator.update(editor, view: view)
+
+        view.unmarkText()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertEqual(view.text, editor.text)
+        XCTAssertTrue(editor.text.hasPrefix("# X\n\ntail"))
+        XCTAssertTrue(editor.text.contains("ni"))
+    }
+
+    @MainActor
+    private func makeEditor(text initial: String = "# ") -> (MarkdownUITextView, MarkdownPadEditor, MarkdownPadEditor.Coordinator) {
+        var text = initial
+        let editor = MarkdownPadEditor(text: Binding(get: { text }, set: { text = $0 }), insertion: .constant(nil),
+                                       action: nil, fontSize: 15, completion: { _ in })
+        let coordinator = editor.makeCoordinator()
+        let view = MarkdownUITextView()
+        view.text = text
+        view.selectedRange = NSRange(location: 2, length: 0)
+        view.delegate = coordinator
+        return (view, editor, coordinator)
+    }
+}
+#endif
+
+final class CompositionMergeTests: XCTestCase {
+    func testSeparateEditsAreBothKept() {
+        let r = CompositionMerge.merge(base: "# \n\ntail", local: "# 你\n\ntail", external: "# \n\ntail more")
+        XCTAssertEqual(r.text, "# 你\n\ntail more")
+        XCTAssertEqual(r.cursor, 3)
+        XCTAssertFalse(r.conflicted)
+    }
+
+    func testExternalChangeBeforeUserEditShiftsIt() {
+        let r = CompositionMerge.merge(base: "a\n\nb", local: "a\n\nb你", external: "Hello a\n\nb")
+        XCTAssertEqual(r.text, "Hello a\n\nb你")
+        XCTAssertFalse(r.conflicted)
+    }
+
+    func testOverlapKeepsExternalAndAppendsUserText() {
+        let r = CompositionMerge.merge(base: "# \n\ntail", local: "# 你\n\ntail", external: "# X\n\ntail")
+        XCTAssertEqual(r.text, "# X\n\ntail\n你")
+        XCTAssertTrue(r.conflicted)
+    }
+
+    func testUnchangedExternalReturnsLocalAndNoEditReturnsExternal() {
+        XCTAssertEqual(CompositionMerge.merge(base: "a", local: "ab", external: "a").text, "ab")
+        XCTAssertEqual(CompositionMerge.merge(base: "a", local: "a", external: "new").text, "new")
+    }
+
+    func testSurrogatePairsStayIntact() {
+        let r = CompositionMerge.merge(base: "😀\n\nx", local: "😀\n\nx你", external: "😁\n\nx")
+        XCTAssertEqual(r.text, "😁\n\nx你")
+    }
+
+    func testCombiningAccentStaysAttachedOnConflict() {
+        let r = CompositionMerge.merge(base: "e", local: "e\u{0301}", external: "x")
+        XCTAssertEqual(r.text, "x\ne\u{0301}")
+        XCTAssertTrue(r.conflicted)
+    }
+
+    func testGraphemeClustersAreNeverSplit() {
+        for cluster in ["👨‍👩‍👧", "🇨🇦", "\u{1112}\u{1161}\u{11AB}", "你", "👍🏽"] {
+            let r = CompositionMerge.merge(base: "a", local: "a" + cluster, external: "b")
+            XCTAssertEqual(r.text, "b\n" + cluster)
+            XCTAssertTrue(r.conflicted)
+        }
+        // Jamo composing in place: the syllable replaces the lone jamo whole.
+        let h = CompositionMerge.merge(base: "x\n\n\u{1112}", local: "x\n\n\u{1112}\u{1161}", external: "y\n\n\u{1112}")
+        XCTAssertEqual(h.text, "y\n\n\u{1112}\u{1161}")
+        XCTAssertFalse(h.conflicted)
+    }
+
+    func testAccentAfterSeparatedEditMergesInPlace() {
+        let r = CompositionMerge.merge(base: "e\n\nz", local: "e\u{0301}\n\nz", external: "e\n\nz more")
+        XCTAssertEqual(r.text, "e\u{0301}\n\nz more")
+        XCTAssertFalse(r.conflicted)
+    }
+}

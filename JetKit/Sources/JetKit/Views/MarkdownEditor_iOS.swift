@@ -12,7 +12,7 @@ struct MarkdownPadEditor: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIView(context: Context) -> UITextView {
-        let view = UITextView()
+        let view = MarkdownUITextView()
         view.accessibilityIdentifier = "markdown-editor"
         view.backgroundColor = .clear
         view.textContainerInset = UIEdgeInsets(top: 20, left: 16, bottom: 20, right: 16)
@@ -25,61 +25,125 @@ struct MarkdownPadEditor: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
-        let coordinator = context.coordinator
-        let resized = coordinator.parent.fontSize != fontSize
-        coordinator.parent = self
-        if view.text != text {
-            let caret = min(view.selectedRange.location, text.utf16.count)
-            view.text = text
-            view.selectedRange = NSRange(location: caret, length: 0)
-            coordinator.style(view)
-        } else if resized { coordinator.style(view) }
-        if let action, coordinator.lastAction != action.id {
-            coordinator.lastAction = action.id
-            DispatchQueue.main.async {
-                if case .reveal(let range) = action.kind {
-                    guard NSMaxRange(range) <= view.text.utf16.count else { return }
-                    view.selectedRange = range
-                    view.scrollRangeToVisible(range)
-                } else if let (range, replacement, selection) = action.replacement(in: view.text, selection: view.selectedRange) {
-                    view.selectedRange = range
-                    view.insertText(replacement)
-                    view.selectedRange = selection
-                    view.becomeFirstResponder()
-                }
-            }
-        }
-        if let snippet = insertion {
-            DispatchQueue.main.async {
-                guard insertion == snippet else { return }
-                insertion = nil
-                let source = view.text as NSString
-                let range = view.selectedRange
-                let before = range.location == 0 || source.character(at: range.location - 1) == 10 ? "" : "\n"
-                let after = NSMaxRange(range) >= source.length || source.character(at: NSMaxRange(range)) == 10 ? "" : "\n"
-                view.insertText(before + snippet + after)
-            }
-        }
+        context.coordinator.update(self, view: view)
     }
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: MarkdownPadEditor
-        var lastAction: UUID?
-        init(_ parent: MarkdownPadEditor) { self.parent = parent }
+        private var lastAction: UUID?
+        private var synchronizedText: String
+        private var composing = false
+        /// The text as it was when composition began.
+        private var compositionBase: String?
+        /// Called when a composed edit overlapped a reload and was appended to the end of the note.
+        /// The UI hook is pending; nothing sets this yet.
+        var onCompositionConflict: (() -> Void)?
+
+        init(_ parent: MarkdownPadEditor) {
+            self.parent = parent
+            synchronizedText = parent.text
+        }
+
+        func update(_ parent: MarkdownPadEditor, view: UITextView) {
+            let resized = self.parent.fontSize != parent.fontSize
+            self.parent = parent
+            if view.markedTextRange != nil { beginComposition() }
+            guard !composing else { return }
+            if applyExternalText(to: view) || resized { style(view) }
+            scheduleActions(in: view)
+        }
+
+        private func beginComposition() {
+            if !composing { compositionBase = synchronizedText }
+            composing = true
+        }
+
+        @discardableResult
+        private func applyExternalText(to view: UITextView) -> Bool {
+            let text = parent.text
+            synchronizedText = text
+            guard view.text != text else { return false }
+            let selection = view.selectedRange
+            let length = text.utf16.count
+            let start = min(selection.location, length)
+            view.text = text
+            view.selectedRange = NSRange(location: start, length: min(selection.length, length - start))
+            return true
+        }
+
+        private func scheduleActions(in view: UITextView) {
+            if let action = parent.action, lastAction != action.id {
+                DispatchQueue.main.async {
+                    guard view.markedTextRange == nil, !self.composing, self.lastAction != action.id else { return }
+                    self.lastAction = action.id
+                    if case .reveal(let range) = action.kind {
+                        guard NSMaxRange(range) <= view.text.utf16.count else { return }
+                        view.selectedRange = range
+                        view.scrollRangeToVisible(range)
+                    } else if let (range, replacement, selection) = action.replacement(in: view.text, selection: view.selectedRange) {
+                        view.selectedRange = range
+                        view.insertText(replacement)
+                        view.selectedRange = selection
+                        view.becomeFirstResponder()
+                    }
+                }
+            }
+            if let snippet = parent.insertion {
+                DispatchQueue.main.async {
+                    guard view.markedTextRange == nil, !self.composing, self.parent.insertion == snippet else { return }
+                    self.parent.insertion = nil
+                    let source = view.text as NSString
+                    let range = view.selectedRange
+                    let before = range.location == 0 || source.character(at: range.location - 1) == 10 ? "" : "\n"
+                    let after = NSMaxRange(range) >= source.length || source.character(at: NSMaxRange(range)) == 10 ? "" : "\n"
+                    view.insertText(before + snippet + after)
+                }
+            }
+        }
+
+        func finishComposition(in view: UITextView) {
+            guard view.markedTextRange == nil, composing || view.text != synchronizedText else { return }
+            beginComposition()
+            textViewDidChange(view)
+        }
 
         func textViewDidChange(_ view: UITextView) {
-            guard view.markedTextRange == nil else { return }
-            parent.text = view.text
+            guard view.markedTextRange == nil else {
+                beginComposition()
+                return
+            }
+            let finishedComposition = composing
+            composing = false
+            let base = compositionBase ?? synchronizedText
+            compositionBase = nil
+            // A redraw repeats the last committed value. A newer binding value is a deferred reload:
+            // replay what the user composed onto it rather than discarding either side.
+            if finishedComposition, parent.text != synchronizedText {
+                let merged = CompositionMerge.merge(base: base, local: view.text, external: parent.text)
+                if view.text != merged.text {
+                    view.text = merged.text
+                    view.selectedRange = NSRange(location: min(merged.cursor, merged.text.utf16.count), length: 0)
+                }
+                if merged.conflicted { onCompositionConflict?() }
+                synchronizedText = merged.text
+                parent.text = merged.text
+            } else {
+                synchronizedText = view.text
+                parent.text = view.text
+            }
             style(view)
             textViewDidChangeSelection(view)
+            if finishedComposition { scheduleActions(in: view) }
         }
 
         func textViewDidChangeSelection(_ view: UITextView) {
+            guard view.markedTextRange == nil else { return }
             let token = MarkdownCompletion.at(view.selectedRange, in: view.text)
             DispatchQueue.main.async { self.parent.completion(token) }
         }
 
         func style(_ view: UITextView) {
+            guard view.markedTextRange == nil else { return }
             let storage = view.textStorage
             let size = parent.fontSize
             let base: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: size), .foregroundColor: UIColor.label]
@@ -102,6 +166,20 @@ struct MarkdownPadEditor: UIViewRepresentable {
             }
             storage.endEditing()
             view.typingAttributes = base
+        }
+    }
+}
+
+final class MarkdownUITextView: UITextView {
+    override func unmarkText() {
+        let wasMarked = markedTextRange != nil
+        super.unmarkText()
+        // UIKit can clear the marked range without another delegate change.
+        if wasMarked {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                (delegate as? MarkdownPadEditor.Coordinator)?.finishComposition(in: self)
+            }
         }
     }
 }
