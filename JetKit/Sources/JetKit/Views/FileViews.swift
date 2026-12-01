@@ -1,5 +1,6 @@
 import SwiftUI
 import QuickLook
+import UniformTypeIdentifiers
 
 /// Text files that aren't Markdown (.txt, .csv, .json, code…): edited as they are, saved like notes.
 struct PlainTextView: View {
@@ -28,7 +29,10 @@ struct PlainTextView: View {
             .padding(.horizontal, 12)
             .padding(.top, 8)
             .safeAreaInset(edge: .top, spacing: 0) {
-                if model.isReadOnly { NoteReadOnlyBanner() }
+                VStack(spacing: 0) {
+                    if model.isReadOnly { NoteReadOnlyBanner() }
+                    NoteBanners(editor: model, claimed: { [] })
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
@@ -50,8 +54,72 @@ struct PlainTextView: View {
     }
 }
 
+/// A note's unsaved edit as a file, for Save a Copy.
+struct NoteCopyDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.data] }
+    var data: Data
+
+    init(data: Data) { self.data = data }
+    init(configuration: ReadConfiguration) throws { data = configuration.file.regularFileContents ?? Data() }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
+}
+
+/// What a note shows when its last save failed, its file is gone, or earlier unsaved edits were found.
+struct NoteBanners<Editor: NoteEditor>: View {
+    let editor: Editor
+    let claimed: () -> Set<UUID>
+    @State private var copying = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let problem = editor.problem { problemBanner(problem) }
+            if let offer = editor.recoveryOffer { offerBanner(offer) }
+        }
+        .fileExporter(isPresented: $copying, document: NoteCopyDocument(data: editor.copyData ?? Data()),
+                      contentType: .data, defaultFilename: editor.url.lastPathComponent) { result in
+            if case .success = result { editor.discardChanges() }
+        }
+    }
+
+    private func problemBanner(_ problem: SaveProblem) -> some View {
+        let safety = problem.backedUp ? "Your changes are kept." : "Your changes are only in memory and are not backed up."
+        let headline = problem.isGone ? "This note was moved or deleted." : "Jet couldn’t save this note."
+        return HStack(spacing: 8) {
+            Label("\(headline) \(safety) \(problem.isGone ? "" : problem.message)", systemImage: "exclamationmark.triangle")
+                .font(.callout)
+            Spacer(minLength: 8)
+            if problem.isGone {
+                Button("Recreate") { editor.saveNow(allowCreate: true) }
+            } else {
+                Button("Retry") { editor.saveNow(allowCreate: false) }
+            }
+            Button("Save a Copy…") { copying = true }
+            Button("Discard", role: .destructive) { editor.discardChanges() }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.bar)
+    }
+
+    private func offerBanner(_ offer: RecoveryOffer) -> some View {
+        let count = editor.recoveryOfferCount
+        let more = count > 1 ? " (1 of \(count))" : ""
+        return HStack(spacing: 8) {
+            Label("Unsaved changes from \(offer.date.formatted(date: .abbreviated, time: .shortened)) were recovered\(more)",
+                  systemImage: "arrow.counterclockwise")
+                .font(.callout)
+            Spacer(minLength: 8)
+            Button("Restore") { editor.restoreRecovery(claimed: claimed()) }
+            Button("Discard", role: .destructive) { editor.discardRecovery() }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.bar)
+    }
+}
+
 struct NoteReadOnlyBanner: View {
-    static let message = "This note couldn’t be fully read. Editing is disabled to protect it."
+    static let message = "This note couldn’t be fully read, or was made by a newer version of Jet. Editing is disabled to protect it."
 
     var body: some View {
         Label(Self.message, systemImage: "exclamationmark.triangle")

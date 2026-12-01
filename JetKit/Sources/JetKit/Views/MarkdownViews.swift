@@ -74,7 +74,10 @@ struct MarkdownNoteView: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if model.isReadOnly { NoteReadOnlyBanner() }
+            VStack(spacing: 0) {
+                if model.isReadOnly { NoteReadOnlyBanner() }
+                NoteBanners(editor: model, claimed: { [] })
+            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !reading, model.isEditable, let completion, !suggestions(for: completion).isEmpty {
