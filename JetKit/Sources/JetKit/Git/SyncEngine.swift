@@ -18,6 +18,12 @@ public struct SyncReport: Sendable {
 
 /// The whole sync cycle: commit local work, fetch, merge, push.
 public enum SyncEngine {
+    /// Keeps an editor's disk check and replacement together with respect to Git checkout, per vault
+    /// (keyed by its root path), so a long sync in one vault never holds up saving in another.
+    static func workingTreeLock(for vaultPath: String) -> NSLock {
+        VaultIO.forVault(path: vaultPath).lock
+    }
+
     public static func sync(
         vaultPath: String,
         credentials: GitCredentials?,
@@ -43,12 +49,14 @@ public enum SyncEngine {
         var lastError: Error?
         for _ in 0..<3 {
             try repo.fetch(credentials: credentials, approvedRemote: endpoint)
-            let outcome = try repo.integrateRemote(
-                author: author,
-                message: "Jet: merge on \(deviceName) \(stamp)",
-                conflictSuffix: "conflict \(stamp.replacingOccurrences(of: ":", with: "."))",
-                resolver: resolve
-            )
+            let outcome = try workingTreeLock(for: vaultPath).withLock {
+                try repo.integrateRemote(
+                    author: author,
+                    message: "Jet: merge on \(deviceName) \(stamp)",
+                    conflictSuffix: conflictSuffix(stamp),
+                    resolver: resolve
+                )
+            }
             if outcome.changedWorkingTree { report.workingTreeChanged = true }
             if case .merged(let conflicts) = outcome { report.conflicts += conflicts }
 
@@ -83,5 +91,31 @@ public enum SyncEngine {
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         return formatter.string(from: Date())
+    }
+
+    static func conflictSuffix(_ stamp: String? = nil) -> String {
+        "conflict \((stamp ?? timestamp()).replacingOccurrences(of: ":", with: "."))"
+    }
+}
+
+/// The lock shared by one vault (keyed by its root path) that keeps note saves and Git checkout apart.
+final class VaultIO: @unchecked Sendable {
+    let lock = NSLock()
+
+    private static let registry = NSLock()
+    nonisolated(unsafe) private static var all: [String: VaultIO] = [:]
+
+    private static func key(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    static func forVault(path: String) -> VaultIO {
+        let key = key(path)
+        return registry.withLock {
+            if let io = all[key] { return io }
+            let io = VaultIO()
+            all[key] = io
+            return io
+        }
     }
 }

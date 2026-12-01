@@ -3,6 +3,22 @@ import XCTest
 @testable import JetKit
 
 final class NoteSafetyTests: XCTestCase {
+    private var recoveryBase: URL!
+    private var savedRecoveryBase: URL!
+
+    override func setUp() {
+        savedRecoveryBase = NoteRecovery.baseDirectory
+        recoveryBase = FileManager.default.temporaryDirectory.appendingPathComponent("recovery-\(UUID().uuidString)")
+        NoteRecovery.baseDirectory = recoveryBase
+    }
+
+    override func tearDown() {
+        NoteRecovery.baseDirectory = savedRecoveryBase
+        try? FileManager.default.removeItem(at: recoveryBase)
+    }
+
+    private let testVault = UUID()
+
     private func withDirectory(_ body: (URL) throws -> Void) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -142,6 +158,113 @@ final class NoteSafetyTests: XCTestCase {
         }
     }
 
+    func testLinkedRecoveryFolderIsNeitherReadNorCleaned() throws {
+        let vault = UUID()
+        let target = FileManager.default.temporaryDirectory.appendingPathComponent("elsewhere-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: target) }
+        let stray = target.appendingPathComponent(".foo.tmp")
+        let leftover = target.appendingPathComponent(".\(UUID().uuidString).\(UUID().uuidString).tmp")
+        try Data("x".utf8).write(to: stray)
+        try Data("x".utf8).write(to: leftover)
+        try FileManager.default.createDirectory(at: recoveryBase, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: recoveryBase.appendingPathComponent(vault.uuidString),
+                                                   withDestinationURL: target)
+        XCTAssertTrue(NoteRecovery.records(vaultID: vault).isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stray.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: leftover.path))
+    }
+
+    func testLoadAndRemoveNeverEnterASymlinkedVaultFolder() throws {
+        let vault = UUID()
+        let record = RecoveryRecord(id: UUID(), vaultID: vault, relativePath: "A.md", base: .absent,
+                                    content: Data("x".utf8), reason: "test")
+        try NoteRecovery.store(record)
+        let folder = recoveryBase.appendingPathComponent(vault.uuidString)
+        let target = FileManager.default.temporaryDirectory.appendingPathComponent("elsewhere-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: target) }
+        try FileManager.default.moveItem(at: folder, to: target)
+        try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: target)
+        let file = target.appendingPathComponent("\(record.id.uuidString).jetrecovery")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertNil(NoteRecovery.load(id: record.id, vaultID: vault))
+        NoteRecovery.remove(id: record.id, vaultID: vault)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testStoreTightensPermissionsAndRefusesLinkedFolders() throws {
+        let vault = UUID()
+        let folder = recoveryBase.appendingPathComponent(vault.uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o755])
+        chmod(recoveryBase.path, 0o755)
+        let record = RecoveryRecord(id: UUID(), vaultID: vault, relativePath: "A.md", base: .absent,
+                                    content: Data("x".utf8), reason: "test")
+        try NoteRecovery.store(record)
+        var info = stat()
+        XCTAssertEqual(lstat(folder.path, &info), 0)
+        XCTAssertEqual(info.st_mode & 0o777, 0o700)
+        XCTAssertEqual(lstat(recoveryBase.path, &info), 0)
+        XCTAssertEqual(info.st_mode & 0o777, 0o700)
+        let file = folder.appendingPathComponent("\(record.id.uuidString).jetrecovery")
+        XCTAssertEqual(lstat(file.path, &info), 0)
+        XCTAssertEqual(info.st_mode & 0o777, 0o600)
+        XCTAssertEqual(info.st_uid, getuid())
+
+        let linked = UUID()
+        let elsewhere = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: elsewhere) }
+        try FileManager.default.createSymbolicLink(at: recoveryBase.appendingPathComponent(linked.uuidString),
+                                                   withDestinationURL: elsewhere)
+        let other = RecoveryRecord(id: UUID(), vaultID: linked, relativePath: "A.md", base: .absent,
+                                   content: Data("x".utf8), reason: "test")
+        XCTAssertThrowsError(try NoteRecovery.store(other))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path).isEmpty)
+    }
+
+    func testLoadNeverFollowsASymlinkAtARecordPath() throws {
+        let vault = UUID()
+        let record = RecoveryRecord(id: UUID(), vaultID: vault, relativePath: "A.md", base: .absent,
+                                    content: Data("x".utf8), reason: "test")
+        try NoteRecovery.store(record)
+        XCTAssertEqual(NoteRecovery.load(id: record.id, vaultID: vault)?.id, record.id)
+        let folder = recoveryBase.appendingPathComponent(vault.uuidString)
+        let real = folder.appendingPathComponent("\(record.id.uuidString).jetrecovery")
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.moveItem(at: real, to: copy)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        try FileManager.default.createSymbolicLink(at: real, withDestinationURL: copy)
+        XCTAssertNil(NoteRecovery.load(id: record.id, vaultID: vault))
+        XCTAssertTrue(NoteRecovery.records(vaultID: vault).isEmpty)
+    }
+
+    func testRecordsListsRegularRecordsAndSkipsADirectoryNamedLikeOne() throws {
+        let vault = UUID()
+        let record = RecoveryRecord(id: UUID(), vaultID: vault, relativePath: "A.md", base: .absent,
+                                    content: Data("x".utf8), reason: "test")
+        try NoteRecovery.store(record)
+        let folder = recoveryBase.appendingPathComponent(vault.uuidString)
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("\(UUID().uuidString).jetrecovery"),
+                                                withIntermediateDirectories: false)
+        XCTAssertEqual(NoteRecovery.records(vaultID: vault).map(\.id), [record.id])
+    }
+
+    func testOldFormatRecoveryFilesAreIgnored() throws {
+        let hashDirectory = recoveryBase.appendingPathComponent(String(repeating: "ab", count: 16))
+        try FileManager.default.createDirectory(at: hashDirectory, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: hashDirectory.appendingPathComponent("a.recovery.json"))
+        try Data("kept".utf8).write(to: hashDirectory.appendingPathComponent("a.md"))
+        XCTAssertTrue(NoteRecovery.records(vaultID: testVault).isEmpty)
+        let vaultFolder = recoveryBase.appendingPathComponent(testVault.uuidString)
+        try FileManager.default.createDirectory(at: vaultFolder, withIntermediateDirectories: true)
+        try Data("garbage".utf8).write(to: vaultFolder.appendingPathComponent("\(UUID().uuidString).jetrecovery"))
+        XCTAssertTrue(NoteRecovery.records(vaultID: testVault).isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: vaultFolder.path).count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: hashDirectory.appendingPathComponent("a.md").path))
+    }
+
+    // MARK: Annotation export
 
     func testAnnotationExportRefusesNewerVersionInsteadOfEmptyPage() throws {
         let text = InkText(id: "t", text: "Kept", origin: .zero, width: 160)
