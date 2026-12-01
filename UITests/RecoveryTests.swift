@@ -6,6 +6,10 @@ import XCTest
 final class RecoveryTests: XCTestCase {
     private var app: XCUIApplication!
     private let vault = UUID()
+    #if os(macOS)
+    /// A folder this test creates and removes; the app writes the vault and recovery record inside it.
+    private let dir = FileManager.default.temporaryDirectory.appendingPathComponent("JetUITestRun-\(UUID().uuidString)")
+    #endif
     private let recovered = "# Recovered by test\n"
 
     override func setUpWithError() throws {
@@ -13,9 +17,11 @@ final class RecoveryTests: XCTestCase {
         app = XCUIApplication()
         app.launchEnvironment["JET_UI_TEST_VAULT"] = vault.uuidString
         #if os(macOS)
-        app.launchEnvironment["JET_UI_TEST_DIR"] = FileManager.default.temporaryDirectory.path
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        app.launchEnvironment["JET_UI_TEST_DIR"] = dir.path
         #endif
         app.launchEnvironment["JET_UI_TEST_RECOVERY"] = recovered
+        app.launchArguments += ["-jet.markdown.reading", "NO"]
         #if os(iOS)
         XCUIDevice.shared.orientation = .portrait
         #endif
@@ -41,6 +47,9 @@ final class RecoveryTests: XCTestCase {
             add(hierarchy)
         }
         app.terminate()
+        #if os(macOS)
+        try? FileManager.default.removeItem(at: dir)
+        #endif
     }
 
     private func element(_ identifier: String) -> XCUIElement {
@@ -57,13 +66,17 @@ final class RecoveryTests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 10), .completed, app.debugDescription)
     }
 
+    private func waitForValue(_ editor: XCUIElement, _ expected: String) {
+        let match = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in editor.value as? String == expected }, object: nil)
+        _ = XCTWaiter.wait(for: [match], timeout: 10)
+    }
+
     #if os(macOS)
     private var note: URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("JetUITest-\(vault.uuidString)/Root.md")
+        dir.appendingPathComponent("JetUITest-\(vault.uuidString)/Root.md")
     }
     private var record: URL {
-        FileManager.default.temporaryDirectory
-            .appendingPathComponent("JetUITestRecovery-\(vault.uuidString)/\(vault.uuidString)/\(vault.uuidString).jetrecovery")
+        dir.appendingPathComponent("JetUITest-\(vault.uuidString)-Recovery/\(vault.uuidString)/\(vault.uuidString).jetrecovery")
     }
     #endif
 
@@ -74,6 +87,7 @@ final class RecoveryTests: XCTestCase {
         press("recovery-restore")
         let editor = element("markdown-editor")
         XCTAssertTrue(editor.waitForExistence(timeout: 5), app.debugDescription)
+        waitForValue(editor, recovered)
         XCTAssertEqual(editor.value as? String, recovered, "The editor shows the recovered text")
         #if os(macOS)
         let saved = XCTNSPredicateExpectation(
@@ -90,6 +104,7 @@ final class RecoveryTests: XCTestCase {
         press("recovery-discard")
         let editor = element("markdown-editor")
         XCTAssertTrue(editor.waitForExistence(timeout: 5), app.debugDescription)
+        waitForValue(editor, "# Root\n")
         XCTAssertEqual(editor.value as? String, "# Root\n", "The editor still shows the saved note")
         #if os(macOS)
         XCTAssertEqual(try String(contentsOf: note, encoding: .utf8), "# Root\n")

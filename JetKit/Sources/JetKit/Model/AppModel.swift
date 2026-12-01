@@ -42,7 +42,7 @@ public final class AppModel {
         if let value = ProcessInfo.processInfo.environment["JET_UI_TEST_VAULT"], let id = UUID(uuidString: value) {
             let name = "JetUITest-\(id.uuidString)"
             #if os(macOS)
-            // The sandboxed UI test runner passes its own temp folder so it can read the files back.
+            // The UI test passes a folder it created and removes itself; the app never deletes anything there.
             let parent = ProcessInfo.processInfo.environment["JET_UI_TEST_DIR"].map { URL(fileURLWithPath: $0) }
                 ?? FileManager.default.temporaryDirectory
             let root = parent.appendingPathComponent(name)
@@ -52,12 +52,6 @@ public final class AppModel {
             let root = ref.url
             #endif
             do {
-                // Earlier runs' vaults are just clutter.
-                let parent = root.deletingLastPathComponent()
-                for old in (try? FileManager.default.contentsOfDirectory(atPath: parent.path)) ?? []
-                where old.hasPrefix("JetUITest-") && old != name {
-                    try? FileManager.default.removeItem(at: parent.appendingPathComponent(old))
-                }
                 if !FileManager.default.fileExists(atPath: root.path) {
                     try FileManager.default.createDirectory(at: root.appendingPathComponent("Folder"), withIntermediateDirectories: true)
                     try "# Root\n".write(to: root.appendingPathComponent("Root.md"), atomically: true, encoding: .utf8)
@@ -67,7 +61,7 @@ public final class AppModel {
                 // A failed save left unsaved text for Root.md: it is offered for Restore when the note opens.
                 // Recovery storage moves to a throwaway folder; only this Debug-only vault does that.
                 if let text = ProcessInfo.processInfo.environment["JET_UI_TEST_RECOVERY"] {
-                    NoteRecovery.baseDirectory = root.deletingLastPathComponent().appendingPathComponent("JetUITestRecovery-\(id.uuidString)")
+                    NoteRecovery.baseDirectory = root.deletingLastPathComponent().appendingPathComponent("\(name)-Recovery")
                     try? FileManager.default.removeItem(at: NoteRecovery.baseDirectory)
                     let base = try Data(contentsOf: root.appendingPathComponent("Root.md"))
                     try NoteRecovery.store(RecoveryRecord(
