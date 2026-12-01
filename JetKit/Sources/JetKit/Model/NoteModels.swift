@@ -477,6 +477,9 @@ public final class InkNoteModel: NoteEditor {
         texts = textsForSaving
         textDraft = nil
         editingTextID = nil
+        // Close the canvas's text editor now, without committing: if the file returns with other
+        // wording before the canvas refreshes, a stale editor must not write its old text back.
+        textDraftReloaded(nil)
     }
 
     /// After a reload, the file is the truth for the open editor's text too: a reload only happens

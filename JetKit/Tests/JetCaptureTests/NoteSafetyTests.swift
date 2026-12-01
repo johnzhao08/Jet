@@ -756,6 +756,40 @@ final class NoteSafetyTests: XCTestCase {
     }
 
     @MainActor
+    func testFoldingASavedDraftClosesTheCanvasEditorBeforeChangedBytesReturn() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.ink")
+            let moved = root.appendingPathComponent("Moved.ink")
+            let boxA = InkText(id: "a", text: "A old", origin: .zero, width: 160)
+            try InkDocument(paper: .grid, texts: [boxA]).encoded().write(to: url)
+            let note = InkNoteModel(url: url, location: loc(root, "Note.ink"))
+            var closes: [InkText?] = []
+            note.textDraftReloaded = { closes.append($0) }
+            var typed = boxA
+            typed.text = "A new"
+            note.updateTextDraft(typed)
+            XCTAssertEqual(note.saveNow(), .clean)
+            try FileManager.default.moveItem(at: url, to: moved)
+            note.reloadIfChangedOnDisk()
+            // The canvas is told to close its editor at once, before any refresh.
+            XCTAssertEqual(closes.count, 1)
+            XCTAssertNil(closes.first ?? InkText(id: "x", text: "", origin: .zero, width: 1))
+            // Another device rewords box A while the file is away; it comes back changed.
+            var remote = boxA
+            remote.text = "A remote"
+            try FileManager.default.removeItem(at: moved)
+            try InkDocument(paper: .grid, texts: [remote]).encoded().write(to: url)
+            note.reloadIfChangedOnDisk()
+            XCTAssertTrue(note.isEditable)
+            note.updateTextDraft(InkText(id: "b", text: "B new", origin: CGPoint(x: 0, y: 80), width: 160))
+            XCTAssertEqual(note.saveNow(), .clean)
+            let onDisk = try XCTUnwrap(InkDocument.decodeRecoveringElements(try Data(contentsOf: url)))
+            XCTAssertEqual((onDisk.texts ?? []).first { $0.id == "a" }?.text, "A remote")
+            XCTAssertEqual((onDisk.texts ?? []).first { $0.id == "b" }?.text, "B new")
+        }
+    }
+
+    @MainActor
     func testSavedTextDraftSurvivesFileMovedAwayAndBackWithSameBytes() throws {
         try withDirectory { root in
             let url = root.appendingPathComponent("Note.ink")
