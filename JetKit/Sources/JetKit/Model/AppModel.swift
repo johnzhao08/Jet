@@ -51,6 +51,12 @@ public final class AppModel {
             let ref = VaultRef(id: id, name: name, location: name)
             let root = ref.url
             #endif
+            // The UI test's final relaunch: delete exactly this run's vault and recovery folders, open nothing.
+            if ProcessInfo.processInfo.environment["JET_UI_TEST_CLEANUP"] == "1" {
+                try? FileManager.default.removeItem(at: root)
+                try? FileManager.default.removeItem(at: root.deletingLastPathComponent().appendingPathComponent("\(name)-Recovery"))
+                return
+            }
             do {
                 if !FileManager.default.fileExists(atPath: root.path) {
                     try FileManager.default.createDirectory(at: root.appendingPathComponent("Folder"), withIntermediateDirectories: true)

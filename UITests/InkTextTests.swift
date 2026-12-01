@@ -7,13 +7,14 @@ import XCTest
 /// after the toolbar's Add Text, with Done and Delete on the keyboard's accessory bar.
 final class InkTextTests: XCTestCase {
     private var app: XCUIApplication!
+    private let vault = UUID()
     private let typed = "Typed on the page"
     private let reworded = "Reworded for the exam"
 
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
-        app.launchEnvironment["JET_UI_TEST_VAULT"] = UUID().uuidString
+        app.launchEnvironment["JET_UI_TEST_VAULT"] = vault.uuidString
         #if os(iOS)
         XCUIDevice.shared.orientation = .portrait
         #endif
@@ -30,6 +31,7 @@ final class InkTextTests: XCTestCase {
             add(hierarchy)
         }
         app.terminate()
+        removeUITestVault(vault)
     }
 
     // MARK: Helpers shared by both platforms

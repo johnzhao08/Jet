@@ -48,7 +48,10 @@ final class RecoveryTests: XCTestCase {
         }
         app.terminate()
         #if os(macOS)
+        removeUITestVault(vault, dir: dir.path)
         try? FileManager.default.removeItem(at: dir)
+        #else
+        removeUITestVault(vault)
         #endif
     }
 
