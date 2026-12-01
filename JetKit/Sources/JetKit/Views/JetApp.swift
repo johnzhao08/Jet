@@ -132,9 +132,20 @@ final class JetAppDelegate: NSObject, NSApplicationDelegate {
 struct RootView: View {
     @Environment(AppModel.self) private var app
 
+    private var cleanupStatus: String? {
+        #if DEBUG
+        app.uiTestCleanupStatus
+        #else
+        nil
+        #endif
+    }
+
     var body: some View {
         Group {
-            if let session = app.session {
+            if let status = cleanupStatus {
+                // A UI test's cleanup launch reports its result here, since the app is a separate process.
+                Text(status).accessibilityLabel(status).accessibilityIdentifier("ui-test-cleanup")
+            } else if let session = app.session {
                 VaultView(session: session)
                     .id(session.ref.id)
                     .task { app.importPending() }

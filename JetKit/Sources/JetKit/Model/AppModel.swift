@@ -34,6 +34,11 @@ public final class AppModel {
     /// Files handed to Jet by another app before a vault was open; imported once one is.
     public var pendingImports: [URL] = []
 
+    #if DEBUG
+    /// Result of a UI test's cleanup launch ("ok" or "failed: ..."), shown for the test runner to read.
+    public var uiTestCleanupStatus: String?
+    #endif
+
     private static let vaultsKey = "jet.vaults"
     private static let lastVaultKey = "jet.lastVault"
 
@@ -42,7 +47,8 @@ public final class AppModel {
         if let value = ProcessInfo.processInfo.environment["JET_UI_TEST_VAULT"], let id = UUID(uuidString: value) {
             let name = "JetUITest-\(id.uuidString)"
             #if os(macOS)
-            // The UI test passes a folder it created and removes itself; the app never deletes anything there.
+            // The UI test passes a folder it created and removes itself. The app removes only the two
+            // UUID-scoped children there (vault and recovery); the test runner owns the parent.
             let parent = ProcessInfo.processInfo.environment["JET_UI_TEST_DIR"].map { URL(fileURLWithPath: $0) }
                 ?? FileManager.default.temporaryDirectory
             let root = parent.appendingPathComponent(name)
@@ -53,8 +59,15 @@ public final class AppModel {
             #endif
             // The UI test's final relaunch: delete exactly this run's vault and recovery folders, open nothing.
             if ProcessInfo.processInfo.environment["JET_UI_TEST_CLEANUP"] == "1" {
-                try? FileManager.default.removeItem(at: root)
-                try? FileManager.default.removeItem(at: root.deletingLastPathComponent().appendingPathComponent("\(name)-Recovery"))
+                var failures: [String] = []
+                for url in [root, root.deletingLastPathComponent().appendingPathComponent("\(name)-Recovery")] {
+                    do { try FileManager.default.removeItem(at: url) } catch let error as NSError {
+                        let missing = error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError
+                            || error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError
+                        if !missing { failures.append("\(url.lastPathComponent): \(error.localizedDescription)") }
+                    }
+                }
+                uiTestCleanupStatus = failures.isEmpty ? "ok" : "failed: " + failures.joined(separator: "; ")
                 return
             }
             do {
