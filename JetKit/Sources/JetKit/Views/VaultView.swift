@@ -955,7 +955,7 @@ private struct SyncBar: View {
     var body: some View {
         HStack(spacing: 10) {
             Button {
-                if session.hasRemote {
+                if session.hasRemote, session.syncSetupError == nil {
                     Task { await session.sync(author: GitAuthor(name: app.authorName, email: app.authorEmail)) }
                 } else {
                     showSyncSettings = true
@@ -1010,7 +1010,7 @@ private struct SyncBar: View {
     private var title: String {
         switch session.syncState {
         case .syncing: return "Syncing…"
-        case .failed: return "Sync failed"
+        case .failed: return session.syncSetupError == nil ? "Sync failed" : "Sync paused"
         case .idle:
             guard session.hasRemote else { return "Set up git sync" }
             if session.pendingChanges > 0 { return "Sync now" }

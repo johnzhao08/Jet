@@ -1,5 +1,6 @@
 import Foundation
 import libgit2
+import JetGitSupport
 
 public struct GitError: LocalizedError {
     public let code: Int32
@@ -72,19 +73,56 @@ func gitCheck(_ code: Int32, _ context: String = "") throws -> Int32 {
 
 private final class CallbackBox {
     let credentials: GitCredentials?
+    let endpoint: GitRemoteURL
     var attempts = 0
     var pushError: String?
-    init(_ credentials: GitCredentials?) { self.credentials = credentials }
+
+    init(_ credentials: GitCredentials?, endpoint: GitRemoteURL) {
+        self.credentials = credentials
+        self.endpoint = endpoint
+    }
+
+    var redirects: git_remote_redirect_t {
+        // Plain HTTP has no certificate callback. libgit2's NONE still permits same-host redirects.
+        endpoint.isHTTP ? GIT_REMOTE_REDIRECT_NONE : GIT_REMOTE_REDIRECT_INITIAL
+    }
+
+    var callbacks: git_remote_callbacks {
+        var callbacks = git_remote_callbacks()
+        git_remote_init_callbacks(&callbacks, UInt32(GIT_REMOTE_CALLBACKS_VERSION))
+        callbacks.credentials = credentialsCallback
+        callbacks.certificate_check = certificateCallback
+        callbacks.payload = Unmanaged.passUnretained(self).toOpaque()
+        return callbacks
+    }
 }
 
-private let credentialsCallback: git_credential_acquire_cb = { out, _, _, allowedTypes, payload in
+private func refuseRedirect() -> Int32 {
+    git_error_set_str(Int32(GIT_ERROR_NET.rawValue), "Git remote redirected to a different host. Update the remote URL in Sync settings.")
+    return GIT_EUSER.rawValue
+}
+
+private let credentialsCallback: git_credential_acquire_cb = { out, url, _, allowedTypes, payload in
     guard let payload else { return GIT_EAUTH.rawValue }
     let box = Unmanaged<CallbackBox>.fromOpaque(payload).takeUnretainedValue()
+    guard let url, let requested = try? GitRemoteURL(String(cString: url)),
+          requested.host == box.endpoint.host, !requested.isHTTP || box.endpoint.isHTTP else {
+        return refuseRedirect()
+    }
     box.attempts += 1
     // libgit2 re-asks after a rejected credential; stop instead of looping forever.
     guard box.attempts <= 2, let creds = box.credentials else { return GIT_EAUTH.rawValue }
     guard allowedTypes & GIT_CREDENTIAL_USERPASS_PLAINTEXT.rawValue != 0 else { return GIT_EAUTH.rawValue }
     return git_credential_userpass_plaintext_new(out, creds.username, creds.password)
+}
+
+private let certificateCallback: git_transport_certificate_check_cb = { _, _, host, payload in
+    guard let payload, let host else { return GIT_ECERTIFICATE.rawValue }
+    let box = Unmanaged<CallbackBox>.fromOpaque(payload).takeUnretainedValue()
+    // The HTTP credential callback receives the original URL, even after libgit2 redirects.
+    // Enforce the host on the new TLS connection before libgit2 can send any HTTP headers.
+    guard String(cString: host).lowercased() == box.endpoint.host else { return refuseRedirect() }
+    return GIT_PASSTHROUGH.rawValue
 }
 
 private let pushUpdateCallback: git_push_update_reference_cb = { _, status, payload in
@@ -100,7 +138,7 @@ public final class GitRepository {
     let repo: OpaquePointer
     public let path: String
 
-    private static let initialize: Void = { _ = git_libgit2_init() }()
+    private static let initialize = jet_git_init()
 
     private init(repo: OpaquePointer, path: String) {
         self.repo = repo
@@ -116,14 +154,39 @@ public final class GitRepository {
     }
 
     public static func open(at path: String) throws -> GitRepository {
-        _ = initialize
+        try gitCheck(initialize, "Could not initialize Git")
         var repo: OpaquePointer?
         try gitCheck(git_repository_open(&repo, path), "Could not open repository")
-        return GitRepository(repo: repo!, path: path)
+        return try validated(GitRepository(repo: repo!, path: path))
+    }
+
+    /// Refuses repositories whose Git setup reaches outside the vault (core.worktree, gitfiles, linked
+    /// worktrees), so sync never commits or checks out files elsewhere on disk.
+    private static func validated(_ result: GitRepository) throws -> GitRepository {
+        func resolved(_ path: String) -> String? {
+            guard let real = realpath(path, nil) else { return nil }
+            defer { free(real) }
+            var value = String(cString: real)
+            if !value.hasSuffix("/") { value += "/" }
+            return value
+        }
+        let refusal = JetError("This folder's Git setup points outside the vault, so Jet won't sync it.")
+        let repo = result.repo
+        var info = stat()
+        let gitDir = (result.path as NSString).appendingPathComponent(".git")
+        guard git_repository_is_bare(repo) == 0, git_repository_is_worktree(repo) == 0,
+              lstat(gitDir, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR,
+              let root = resolved(result.path), let expectedGit = resolved(gitDir),
+              let workdir = git_repository_workdir(repo).flatMap({ resolved(String(cString: $0)) }),
+              let gitPath = git_repository_path(repo).flatMap({ resolved(String(cString: $0)) }),
+              let common = git_repository_commondir(repo).flatMap({ resolved(String(cString: $0)) }),
+              workdir == root, gitPath == expectedGit, common == expectedGit
+        else { throw refusal }
+        return result
     }
 
     public static func create(at path: String, branch: String = "main") throws -> GitRepository {
-        _ = initialize
+        try gitCheck(initialize, "Could not initialize Git")
         var repo: OpaquePointer?
         try gitCheck(git_repository_init(&repo, path, 0), "Could not create repository")
         let result = GitRepository(repo: repo!, path: path)
@@ -132,39 +195,140 @@ public final class GitRepository {
     }
 
     public static func openOrCreate(at path: String) throws -> GitRepository {
-        isRepository(at: path) ? try open(at: path) : try create(at: path)
+        if isRepository(at: path) { return try open(at: path) }
+        try refuseBareRepository(at: path)
+        return try create(at: path)
     }
 
-    public static func clone(from url: String, to path: String, credentials: GitCredentials?) throws -> GitRepository {
-        _ = initialize
+    /// A folder that is itself a Git directory (bare repository: HEAD, objects, refs at the root, no `.git`)
+    /// must not get a nested `.git` that would stage the repository's internals. A vault inside another
+    /// repository's worktree is unaffected: `git_repository_init` makes an independent nested repository.
+    private static func refuseBareRepository(at path: String) throws {
+        try gitCheck(initialize, "Could not initialize Git")
+        var found: OpaquePointer?
+        let opened = git_repository_open_ext(&found, path, UInt32(GIT_REPOSITORY_OPEN_NO_SEARCH.rawValue), nil)
+        if opened == 0 { git_repository_free(found) }
+        let fm = FileManager.default
+        let looksBare = ["HEAD", "objects", "refs"].allSatisfy {
+            fm.fileExists(atPath: (path as NSString).appendingPathComponent($0))
+        }
+        if opened == 0 || looksBare {
+            throw JetError("This folder's Git setup points outside the vault, so Jet won't sync it.")
+        }
+    }
+
+    public static func clone(
+        from url: String, to path: String, credentials: GitCredentials?, allowHTTP: Bool = false
+    ) throws -> GitRepository {
+        let endpoint = try GitRemoteURL(url)
+        try GitRemoteEndpoints(fetch: endpoint, push: endpoint).requireApproval(!endpoint.isHTTP || allowHTTP)
+        try gitCheck(initialize, "Could not initialize Git")
         var options = git_clone_options()
         git_clone_options_init(&options, UInt32(GIT_CLONE_OPTIONS_VERSION))
-        let box = Unmanaged.passRetained(CallbackBox(credentials))
-        defer { box.release() }
-        options.fetch_opts.callbacks.credentials = credentialsCallback
-        options.fetch_opts.callbacks.payload = box.toOpaque()
+        let box = CallbackBox(credentials, endpoint: endpoint)
+        options.fetch_opts.callbacks = box.callbacks
+        options.fetch_opts.follow_redirects = box.redirects
+        options.fetch_opts.callbacks.remote_ready = { remote, _, payload in
+            guard let payload, let remote else { return GIT_EUSER.rawValue }
+            let box = Unmanaged<CallbackBox>.fromOpaque(payload).takeUnretainedValue()
+            do {
+                let endpoints = try GitRepository.prepare(remote)
+                guard endpoints.fetch == box.endpoint, endpoints.push == box.endpoint else {
+                    throw JetError("Git configuration rewrote the clone URL. Enter the destination URL directly.")
+                }
+                return 0
+            } catch {
+                git_error_set_str(Int32(GIT_ERROR_NET.rawValue), error.localizedDescription)
+                return GIT_EUSER.rawValue
+            }
+        }
+
         var repo: OpaquePointer?
-        try gitCheck(git_clone(&repo, url, path, &options), "Clone failed")
-        return GitRepository(repo: repo!, path: path)
+        try withExtendedLifetime(box) {
+            _ = try gitCheck(git_clone(&repo, endpoint.value, path, &options), "Clone failed")
+        }
+        return try validated(GitRepository(repo: repo!, path: path))
     }
 
     // MARK: Remote
 
-    public var remoteURL: String? {
-        var remote: OpaquePointer?
-        guard git_remote_lookup(&remote, repo, "origin") == 0 else { return nil }
-        defer { git_remote_free(remote) }
-        guard let url = git_remote_url(remote) else { return nil }
-        return String(cString: url)
+    private func configuredURL(_ name: String) throws -> String? {
+        var config: OpaquePointer?
+        try gitCheck(git_repository_config_snapshot(&config, repo))
+        defer { git_config_free(config) }
+        var value: UnsafePointer<CChar>?
+        let code = git_config_get_string(&value, config, "remote.origin.\(name)")
+        if code == GIT_ENOTFOUND.rawValue { return nil }
+        try gitCheck(code)
+        return value.map { String(cString: $0) }
     }
 
-    public func setRemoteURL(_ url: String) throws {
-        if remoteURL == nil {
+    public var remoteURL: String? { try? configuredURL("url") }
+
+    private static func endpoints(of remote: OpaquePointer) throws -> GitRemoteEndpoints {
+        guard let url = git_remote_url(remote) else { throw JetError("Origin is missing a fetch URL.") }
+        return try GitRemoteEndpoints(fetch: GitRemoteURL(String(cString: url)),
+                                      push: GitRemoteURL(String(cString: git_remote_pushurl(remote) ?? url)))
+    }
+
+    private static func prepare(_ remote: OpaquePointer) throws -> GitRemoteEndpoints {
+        let endpoints = try endpoints(of: remote)
+        try gitCheck(git_remote_set_instance_url(remote, endpoints.fetch.value))
+        try gitCheck(git_remote_set_instance_pushurl(remote, endpoints.push.value))
+        return endpoints
+    }
+
+    private func withOrigin<T>(_ action: (OpaquePointer) throws -> T) throws -> T? {
+        // Validate the configured URLs as well as libgit2's effective URLs after lookup.
+        guard let url = try configuredURL("url"), !url.isEmpty else {
+            if let push = try configuredURL("pushurl"), !push.isEmpty {
+                throw JetError("Origin is missing a fetch URL.")
+            }
+            return nil
+        }
+        _ = try GitRemoteURL(url)
+        if let push = try configuredURL("pushurl"), !push.isEmpty { _ = try GitRemoteURL(push) }
+        var remote: OpaquePointer?
+        try gitCheck(git_remote_lookup(&remote, repo, "origin"), "Could not load origin")
+        defer { git_remote_free(remote) }
+        return try action(remote!)
+    }
+
+    func remoteEndpoints() throws -> GitRemoteEndpoints? {
+        try withOrigin(Self.endpoints)
+    }
+
+    func proposedRemote(_ url: GitRemoteURL) throws -> GitRemoteEndpoints {
+        func withRewrittenURL<T>(_ value: String, _ action: (OpaquePointer) throws -> T) throws -> T {
             var remote: OpaquePointer?
-            try gitCheck(git_remote_create(&remote, repo, "origin", url), "Could not add remote")
+            try gitCheck(git_remote_create_anonymous(&remote, repo, value))
+            defer { git_remote_free(remote) }
+            return try action(remote!)
+        }
+        guard let push = try configuredURL("pushurl"), !push.isEmpty else {
+            return try withRewrittenURL(url.value, Self.endpoints)
+        }
+        _ = try GitRemoteURL(push)
+        // Explicit pushurl uses insteadOf, ignoring pushInsteadOf.
+        return try withRewrittenURL(url.value) { remote in
+            let fetch = try GitRemoteURL(String(cString: git_remote_url(remote)))
+            let pushURL = try withRewrittenURL(push) { remote in
+                try GitRemoteURL(String(cString: git_remote_url(remote)))
+            }
+            return GitRemoteEndpoints(fetch: fetch, push: pushURL)
+        }
+    }
+
+    public func setRemoteURL(_ url: String, approvedRemote: GitRemoteEndpoints) throws {
+        let url = try GitRemoteURL(url)
+        let endpoints = try proposedRemote(url)
+        try endpoints.requireApproval(endpoints == approvedRemote)
+        var remote: OpaquePointer?
+        if try configuredURL("url") == nil, try configuredURL("pushurl") == nil {
+            try gitCheck(git_remote_create(&remote, repo, "origin", url.value), "Could not add remote")
             git_remote_free(remote)
         } else {
-            try gitCheck(git_remote_set_url(repo, "origin", url), "Could not update remote")
+            try gitCheck(git_remote_set_url(repo, "origin", url.value), "Could not update remote")
         }
     }
 
@@ -282,44 +446,55 @@ public final class GitRepository {
 
     // MARK: Network
 
-    public func fetch(credentials: GitCredentials?) throws {
-        var remote: OpaquePointer?
-        try gitCheck(git_remote_lookup(&remote, repo, "origin"), "No remote configured")
-        defer { git_remote_free(remote) }
-        var options = git_fetch_options()
-        git_fetch_options_init(&options, UInt32(GIT_FETCH_OPTIONS_VERSION))
-        let box = Unmanaged.passRetained(CallbackBox(credentials))
-        defer { box.release() }
-        options.callbacks.credentials = credentialsCallback
-        options.callbacks.payload = box.toOpaque()
-        try gitCheck(git_remote_fetch(remote, nil, &options, nil), "Fetch failed")
+    private func withNetworkRemote<T>(
+        approvedRemote: GitRemoteEndpoints,
+        _ action: (OpaquePointer, GitRemoteEndpoints) throws -> T
+    ) throws -> T {
+        guard let result = try withOrigin({ remote in
+            let endpoints = try Self.prepare(remote)
+            try endpoints.requireApproval(endpoints == approvedRemote)
+            return try action(remote, endpoints)
+        }) else { throw JetError("No remote configured.") }
+        return result
     }
 
-    public func push(credentials: GitCredentials?) throws {
-        let branch = try currentBranchRef()
-        var remote: OpaquePointer?
-        try gitCheck(git_remote_lookup(&remote, repo, "origin"), "No remote configured")
-        defer { git_remote_free(remote) }
-
-        var options = git_push_options()
-        git_push_options_init(&options, UInt32(GIT_PUSH_OPTIONS_VERSION))
-        let callbackBox = CallbackBox(credentials)
-        let box = Unmanaged.passRetained(callbackBox)
-        defer { box.release() }
-        options.callbacks.credentials = credentialsCallback
-        options.callbacks.push_update_reference = pushUpdateCallback
-        options.callbacks.payload = box.toOpaque()
-
-        let refspec = strdup("\(branch):\(branch)")
-        defer { free(refspec) }
-        var strings: [UnsafeMutablePointer<CChar>?] = [refspec]
-        let code = strings.withUnsafeMutableBufferPointer { buffer -> Int32 in
-            var array = git_strarray(strings: buffer.baseAddress, count: 1)
-            return git_remote_push(remote, &array, &options)
+    public func fetch(credentials: GitCredentials?, approvedRemote: GitRemoteEndpoints) throws {
+        try withNetworkRemote(approvedRemote: approvedRemote) { remote, endpoints in
+            var options = git_fetch_options()
+            git_fetch_options_init(&options, UInt32(GIT_FETCH_OPTIONS_VERSION))
+            let box = CallbackBox(credentials, endpoint: endpoints.fetch)
+            options.callbacks = box.callbacks
+            options.follow_redirects = box.redirects
+            try withExtendedLifetime(box) {
+                _ = try gitCheck(git_remote_fetch(remote, nil, &options, nil), "Fetch failed")
+            }
         }
-        try gitCheck(code, "Push failed")
-        if let rejected = callbackBox.pushError {
-            throw GitError(code: GIT_ENONFASTFORWARD.rawValue, message: "Push rejected: \(rejected)")
+    }
+
+    public func push(credentials: GitCredentials?, approvedRemote: GitRemoteEndpoints) throws {
+        let branch = try currentBranchRef()
+        try withNetworkRemote(approvedRemote: approvedRemote) { remote, endpoints in
+            var options = git_push_options()
+            git_push_options_init(&options, UInt32(GIT_PUSH_OPTIONS_VERSION))
+            let box = CallbackBox(credentials, endpoint: endpoints.push)
+            options.callbacks = box.callbacks
+            options.callbacks.push_update_reference = pushUpdateCallback
+            options.follow_redirects = box.redirects
+
+            let refspec = strdup("\(branch):\(branch)")
+            defer { free(refspec) }
+            var array = git_strarray(strings: nil, count: 1)
+            var refspecPointer = refspec
+            let code = withExtendedLifetime(box) {
+                withUnsafeMutablePointer(to: &refspecPointer) { pointer in
+                    array.strings = pointer
+                    return git_remote_push(remote, &array, &options)
+                }
+            }
+            try gitCheck(code, "Push failed")
+            if let rejected = box.pushError {
+                throw GitError(code: GIT_ENONFASTFORWARD.rawValue, message: "Push rejected: \(rejected)")
+            }
         }
     }
 

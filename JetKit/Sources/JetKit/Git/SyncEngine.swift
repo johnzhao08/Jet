@@ -22,15 +22,19 @@ public enum SyncEngine {
         vaultPath: String,
         credentials: GitCredentials?,
         author: GitAuthor,
-        deviceName: String
+        deviceName: String,
+        approvedRemote: GitRemoteEndpoints? = nil
     ) throws -> SyncReport {
         var report = SyncReport()
         let repo = try GitRepository.openOrCreate(at: vaultPath)
 
+        let endpoint = try repo.remoteEndpoints()
+        if let endpoint { try endpoint.requireApproval(endpoint == approvedRemote) }
+
         let stamp = timestamp()
         report.committed = try repo.commitAll(message: "Jet: \(deviceName) \(stamp)", author: author)
 
-        guard repo.remoteURL != nil else {
+        guard let endpoint else {
             report.hasRemote = false
             return report
         }
@@ -38,7 +42,7 @@ public enum SyncEngine {
         // Another device may push between our fetch and push, so retry a couple of times.
         var lastError: Error?
         for _ in 0..<3 {
-            try repo.fetch(credentials: credentials)
+            try repo.fetch(credentials: credentials, approvedRemote: endpoint)
             let outcome = try repo.integrateRemote(
                 author: author,
                 message: "Jet: merge on \(deviceName) \(stamp)",
@@ -50,7 +54,7 @@ public enum SyncEngine {
 
             guard try repo.needsPush() else { return report }
             do {
-                try repo.push(credentials: credentials)
+                try repo.push(credentials: credentials, approvedRemote: endpoint)
                 report.pushed = true
                 return report
             } catch let error as GitError where error.isNonFastForward {

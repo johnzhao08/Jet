@@ -16,10 +16,12 @@ let package = Package(
     ],
     targets: [
         .target(name: "JetCapture"),
+        .target(name: "JetGitSupport", dependencies: [.product(name: "libgit2", package: "libgit2")]),
         .target(
             name: "JetKit",
             dependencies: [
                 "JetCapture",
+                "JetGitSupport",
                 .product(name: "libgit2", package: "libgit2"),
                 .product(name: "Sparkle", package: "Sparkle", condition: .when(platforms: [.macOS])),
             ],

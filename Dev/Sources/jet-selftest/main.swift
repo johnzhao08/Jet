@@ -93,7 +93,7 @@ extension NSView {
     }
 }
 
-// End-to-end check of the sync engine: two "devices" (clones) syncing through a local bare repo.
+// End-to-end check of the sync engine: two "devices" syncing over loopback HTTP.
 
 var failures = 0
 func expect(_ condition: @autoclosure () -> Bool, _ label: String) {
@@ -179,15 +179,16 @@ let work = fm.temporaryDirectory.appendingPathComponent("jet-selftest-\(UUID().u
 try fm.createDirectory(at: work, withIntermediateDirectories: true)
 defer { try? fm.removeItem(at: work) }
 
-let remote = work.appendingPathComponent("remote.git")
-shell("init", "--bare", "--initial-branch=main", remote.path)
+let gitHTTP = try GitHTTPFixture(root: work)
+defer { gitHTTP.stop() }
+let remote = try gitHTTP.makeRemote(work.appendingPathComponent("remote.git"))
 
 let ipad = work.appendingPathComponent("ipad")
 let mac = work.appendingPathComponent("mac")
 let author = GitAuthor(name: "Self Test", email: "selftest@jet.local")
 
 func sync(_ dir: URL, _ device: String) throws -> SyncReport {
-    try SyncEngine.sync(vaultPath: dir.path, credentials: nil, author: author, deviceName: device)
+    try SyncEngine.sync(vaultPath: dir.path, credentials: nil, author: author, deviceName: device, approvedRemote: remote)
 }
 func read(_ url: URL) -> String { (try? String(contentsOf: url, encoding: .utf8)) ?? "<missing>" }
 
@@ -195,7 +196,7 @@ do {
     print("1. New vault on iPad, pushed to an empty remote")
     try fm.createDirectory(at: ipad, withIntermediateDirectories: true)
     let ipadRepo = try GitRepository.create(at: ipad.path)
-    try ipadRepo.setRemoteURL(remote.path)
+    try ipadRepo.setRemoteURL(remote.fetch.value, approvedRemote: remote)
     try "# Hello\n".write(to: ipad.appendingPathComponent("Hello.md"), atomically: true, encoding: .utf8)
     let t0 = Date(timeIntervalSinceReferenceDate: 800_000_000)
     let baseStroke = stroke(y: 50, at: t0)
@@ -204,7 +205,7 @@ do {
     expect(report.committed && report.pushed, "first sync commits and pushes")
 
     print("2. Mac clones the vault")
-    _ = try GitRepository.clone(from: remote.path, to: mac.path, credentials: nil)
+    _ = try GitRepository.clone(from: remote.fetch.value, to: mac.path, credentials: nil, allowHTTP: true)
     expect(read(mac.appendingPathComponent("Hello.md")) == "# Hello\n", "clone has the note")
     expect(strokeCount(mac.appendingPathComponent("Sketch.ink")) == 1, "clone has the drawing")
 
@@ -283,6 +284,8 @@ if CommandLine.arguments.contains("--https") {
         print("  FAIL  threw: \(error.localizedDescription)")
     }
 }
+
+checkGitSafety(work: work, remote: remote, author: author)
 
 print("10. Links, tags and properties")
 do {
@@ -468,7 +471,7 @@ do {
     print("  FAIL  threw: \(error.localizedDescription)")
 }
 
-checkInkText(work: work)
+checkInkText(work: work, gitHTTP: gitHTTP)
 checkInkHand(work: work)
 
 print("13. PDFs and other files")
@@ -1062,4 +1065,6 @@ do {
 }
 
 print(failures == 0 ? "\nAll checks passed." : "\n\(failures) check(s) failed.")
+gitHTTP.stop()
+try? fm.removeItem(at: work)
 exit(failures == 0 ? 0 : 1)

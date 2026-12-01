@@ -156,6 +156,8 @@ private struct CloneVaultSheet: View {
     @State private var token = ""
     @State private var error: String?
     @State private var working = false
+    @State private var insecureRemote: GitRemoteURL?
+    @State private var confirmingHTTP = false
 
     private var derivedName: String {
         let last = remote.trimmingCharacters(in: .whitespaces).split(separator: "/").last.map(String.init) ?? ""
@@ -179,7 +181,7 @@ private struct CloneVaultSheet: View {
                 } header: {
                     Text("Sign in")
                 } footer: {
-                    Text("Use an HTTPS URL with a personal access token that can read and write the repository. The token is stored in the keychain on this device. SSH URLs are not supported.")
+                    Text("Use HTTPS with a personal access token that can read and write the repository. The token is stored in the keychain on this device.")
                 }
                 if let error {
                     Text(error).foregroundStyle(.red)
@@ -202,18 +204,39 @@ private struct CloneVaultSheet: View {
             .disabled(working)
         }
         .sheetSize(width: 480, height: 420)
+        .alert("Clone over unencrypted HTTP?", isPresented: $confirmingHTTP, presenting: insecureRemote) { endpoint in
+            Button("Cancel", role: .cancel) {}
+            Button("Allow unencrypted clone") { startClone(endpoint) }
+        } message: { endpoint in
+            Text("\(endpoint.value)\n\nHTTP sends your access token and vault contents without encryption.")
+        }
     }
 
     private func clone() {
+        do {
+            let endpoint = try GitRemoteURL(remote.trimmingCharacters(in: .whitespacesAndNewlines))
+            if endpoint.isHTTP {
+                insecureRemote = endpoint
+                confirmingHTTP = true
+            } else {
+                startClone(endpoint)
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func startClone(_ endpoint: GitRemoteURL) {
         working = true
         error = nil
         Task {
             do {
                 try await app.cloneVault(
-                    remote: remote,
+                    remote: endpoint.value,
                     name: name.isEmpty ? derivedName : name,
                     username: username,
-                    token: token
+                    token: token,
+                    allowHTTP: endpoint.isHTTP
                 )
                 dismiss()
             } catch {

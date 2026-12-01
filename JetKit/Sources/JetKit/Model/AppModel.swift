@@ -202,22 +202,18 @@ public final class AppModel {
         open(register(name: url.lastPathComponent, url: url))
     }
 
-    public func cloneVault(remote: String, name: String, username: String, token: String) async throws {
+    public func cloneVault(remote: String, name: String, username: String, token: String, allowHTTP: Bool = false) async throws {
+        let endpoint = try GitRemoteURL(remote.trimmingCharacters(in: .whitespacesAndNewlines))
         let url = try freshFolder(named: name)
         let credentials = token.isEmpty ? nil : GitCredentials(username: username.isEmpty ? "git" : username, password: token)
         let path = url.path
-        let remote = remote.trimmingCharacters(in: .whitespacesAndNewlines)
-        do {
-            try await Task.detached(priority: .userInitiated) {
-                _ = try GitRepository.clone(from: remote, to: path, credentials: credentials)
-            }.value
-        } catch {
-            try? FileManager.default.removeItem(at: url)
-            throw error
-        }
+        try await Task.detached(priority: .userInitiated) {
+            _ = try GitRepository.clone(from: endpoint.value, to: path, credentials: credentials, allowHTTP: allowHTTP)
+        }.value
         let ref = register(name: url.lastPathComponent, url: url)
         Keychain.set(token, for: ref.id.uuidString)
         UserDefaults.standard.set(username, forKey: "vault.\(ref.id.uuidString).username")
+        UserDefaults.standard.set([endpoint.value, endpoint.value], forKey: "vault.\(ref.id.uuidString).approvedRemotes")
         open(ref)
     }
 

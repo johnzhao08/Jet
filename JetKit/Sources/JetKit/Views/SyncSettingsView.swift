@@ -11,6 +11,8 @@ struct SyncSettingsView: View {
     @State private var authorName = ""
     @State private var authorEmail = ""
     @State private var error: String?
+    @State private var confirmation: (url: String, endpoints: GitRemoteEndpoints)?
+    @State private var showingConfirmation = false
 
     var body: some View {
         NavigationStack {
@@ -21,7 +23,7 @@ struct SyncSettingsView: View {
                 } header: {
                     Text("Remote repository")
                 } footer: {
-                    Text("HTTPS only. An empty repository is fine; the first sync pushes this vault into it.")
+                    Text("Use HTTPS to protect your access token. An empty repository is fine.")
                 }
 
                 Section {
@@ -46,8 +48,8 @@ struct SyncSettingsView: View {
                     Text("Syncs when the vault opens, about a minute after you stop editing, and when you leave the app. With this off, sync only runs when you tap the sync button.")
                 }
 
-                if let error {
-                    Text(error).foregroundStyle(.red)
+                if let message = error ?? session.syncSetupError {
+                    Text(message).foregroundStyle(.red)
                 }
             }
             .formStyle(.grouped)
@@ -59,8 +61,19 @@ struct SyncSettingsView: View {
             }
         }
         .sheetSize(width: 480, height: 520)
+        .alert("Sync with this remote?", isPresented: $showingConfirmation, presenting: confirmation) { choice in
+            Button("Cancel", role: .cancel) {}
+            Button(choice.endpoints.usesHTTP ? "Allow unencrypted sync" : "Confirm and sync") {
+                finishSave(url: choice.url, endpoints: choice.endpoints)
+            }
+        } message: { choice in
+            Text(choice.endpoints.description + (choice.endpoints.fetch.host != choice.endpoints.push.host
+                 ? "\n\nJet may send your access token to both hosts." : "") + (choice.endpoints.usesHTTP
+                 ? "\n\nHTTP sends your access token and vault contents without encryption." : ""))
+        }
         .onAppear {
-            remote = session.remoteURL
+            let components = URLComponents(string: session.remoteURL)
+            remote = components?.password == nil ? session.remoteURL : ""
             username = session.username
             token = session.token
             authorName = app.authorName
@@ -70,12 +83,26 @@ struct SyncSettingsView: View {
 
     private func save() {
         let url = remote.trimmingCharacters(in: .whitespacesAndNewlines)
-        if url.hasPrefix("git@") || url.hasPrefix("ssh://") {
-            error = "SSH URLs are not supported. Use the repository's HTTPS URL."
+        if url.isEmpty, !session.hasRemote, session.syncSetupError == nil {
+            finishSave()
             return
         }
         do {
-            try session.setRemote(url)
+            let endpoints = try session.proposedRemote(url)
+            if session.isApproved(endpoints) {
+                finishSave(url: url, endpoints: endpoints)
+            } else {
+                confirmation = (url, endpoints)
+                showingConfirmation = true
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func finishSave(url: String = "", endpoints: GitRemoteEndpoints? = nil) {
+        do {
+            if let endpoints { try session.setRemote(url, approvedRemote: endpoints) }
         } catch {
             self.error = error.localizedDescription
             return
