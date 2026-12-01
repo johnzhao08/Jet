@@ -510,6 +510,9 @@ public final class VaultSession {
         var firstError: Error?
         VaultIO.forVault(path: root.path).lock.withLock {
             for target in targets where before[target] != .absent {
+                // The annotations go only once the document itself is confirmed gone: a failed delete must
+                // not leave the user with a PDF and no annotations.
+                if target != path, presence(path) != .absent { continue }
                 do { try Self.removeItem(url(for: target)) } catch { firstError = firstError ?? error }
             }
         }

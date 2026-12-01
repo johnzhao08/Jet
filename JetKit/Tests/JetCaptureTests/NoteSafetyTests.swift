@@ -1280,6 +1280,32 @@ final class NoteSafetyTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testFailedPDFDeleteKeepsItsAnnotations() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let pdf = root.appendingPathComponent("Report.pdf")
+            let sidecar = root.appendingPathComponent(".Report.pdf.ink")
+            try Data("%PDF".utf8).write(to: pdf)
+            try InkDocument().encoded().write(to: sidecar)
+            let saved = VaultSession.removeItem
+            VaultSession.removeItem = { url in
+                if url.lastPathComponent == "Report.pdf" { throw CocoaError(.fileWriteNoPermission) }
+                try FileManager.default.removeItem(at: url)
+            }
+            defer { VaultSession.removeItem = saved }
+            session.delete("Report.pdf")
+            XCTAssertNotNil(session.fileOperationError)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: pdf.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: sidecar.path))
+            // When the PDF does go, its annotations go with it.
+            VaultSession.removeItem = saved
+            session.delete("Report.pdf")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: pdf.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path))
+        }
+    }
+
     // MARK: Close, forget and quit
 
     @MainActor
