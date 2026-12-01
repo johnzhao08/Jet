@@ -327,6 +327,12 @@ public final class InkNoteModel: NoteEditor {
     public static func canvasNeedsEditStateRefresh(appliedEditable: Bool?, editable: Bool) -> Bool {
         appliedEditable != editable
     }
+    /// Whether the canvas must close its open text editor without committing: it lost editability (the note
+    /// went missing) while text was being typed, and the model refuses further drafts, so the editor would
+    /// otherwise keep taking keystrokes that go nowhere.
+    public static func canvasShouldCloseTextEditor(editable: Bool, editorOpen: Bool) -> Bool {
+        editorOpen && !editable
+    }
     public var problem: SaveProblem? { saveProblem ?? (missingOnDisk ? .missing : nil) }
 
     /// Opens the note. Reads only the file: it registers nothing and picks up no earlier edits

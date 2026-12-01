@@ -375,6 +375,9 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         // Editability changes without a new generation (the note went missing, or the same file came back).
         if InkNoteModel.canvasNeedsEditStateRefresh(appliedEditable: appliedEditable, editable: editable) {
             appliedEditable = editable
+            if InkNoteModel.canvasShouldCloseTextEditor(editable: editable, editorOpen: textEditor != nil) {
+                endTextEditing(commit: false, refocus: false)
+            }
             applyModeState()
         }
         if paper != self.paper {

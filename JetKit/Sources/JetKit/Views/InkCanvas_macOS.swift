@@ -31,6 +31,8 @@ struct InkSurface: NSViewRepresentable {
     let dark: Bool
     /// Changes when the note was reloaded from disk, which ends the undo history.
     let generation: Int
+    /// Whether the note accepts edits; losing it closes an open text editor.
+    let editable: Bool
 
     /// Reads the toolbar's choices from the model, so the page redraws the surface when they change.
     init(writer model: InkNoteModel, scale: CGFloat, origin: CGPoint, dark: Bool) {
@@ -42,6 +44,7 @@ struct InkSurface: NSViewRepresentable {
         swatch = model.surfaceTool == .highlighter ? model.highlighterSwatch : model.penSwatch
         thickness = model.thickness
         generation = model.generation
+        editable = model.isEditable
     }
 
     func makeNSView(context: Context) -> InkSurfaceView {
@@ -58,7 +61,7 @@ struct InkSurface: NSViewRepresentable {
 
     func updateNSView(_ view: InkSurfaceView, context: Context) {
         view.configure(scale: scale, origin: origin, tool: tool, swatch: swatch, thickness: thickness,
-                       dark: dark, generation: generation)
+                       dark: dark, generation: generation, editable: editable)
     }
 }
 
@@ -142,7 +145,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     // MARK: Configuration
 
     func configure(scale: CGFloat, origin: CGPoint, tool: InkSurfaceTool, swatch: InkSwatch,
-                   thickness: InkThickness, dark: Bool, generation: Int) {
+                   thickness: InkThickness, dark: Bool, generation: Int, editable: Bool = true) {
         let scale = max(scale, 0.01)
         if !samples.isEmpty, scale != self.scale || origin != self.origin || dark != self.dark {
             needsDisplay = true
@@ -155,6 +158,9 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         self.thickness = thickness
         self.dark = dark
         reconcileGeneration(generation)
+        if InkNoteModel.canvasShouldCloseTextEditor(editable: editable, editorOpen: textEditor != nil) {
+            endTextEditing(commit: false)
+        }
         if toolChanged {
             if tool != .text { endTextEditing() }
             refreshCursor()

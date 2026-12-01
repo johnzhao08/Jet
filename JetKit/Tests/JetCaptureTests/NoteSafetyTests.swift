@@ -734,6 +734,28 @@ final class NoteSafetyTests: XCTestCase {
     }
 
     @MainActor
+    func testLosingEditabilityClosesTheTextEditorAndRefusesFurtherDrafts() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.ink")
+            try InkDocument(paper: .grid).encoded().write(to: url)
+            let note = InkNoteModel(url: url, location: loc(root, "Note.ink"))
+            let draft = InkText(id: "t", text: "Typing", origin: .zero, width: 160)
+            note.updateTextDraft(draft)
+            XCTAssertEqual(note.textDraft, draft)
+            XCTAssertEqual(note.saveNow(), .clean)
+            XCTAssertFalse(InkNoteModel.canvasShouldCloseTextEditor(editable: note.isEditable, editorOpen: true))
+            try FileManager.default.removeItem(at: url)
+            note.reloadIfChangedOnDisk()
+            XCTAssertFalse(note.isEditable)
+            XCTAssertTrue(InkNoteModel.canvasShouldCloseTextEditor(editable: note.isEditable, editorOpen: true))
+            XCTAssertFalse(InkNoteModel.canvasShouldCloseTextEditor(editable: note.isEditable, editorOpen: false))
+            let before = note.textDraft
+            note.updateTextDraft(InkText(id: "t", text: "More keystrokes", origin: .zero, width: 160))
+            XCTAssertEqual(note.textDraft, before)
+        }
+    }
+
+    @MainActor
     func testCleanEditorWhoseNoteIsDeletedBecomesGoneAndRecovers() throws {
         try withDirectory { root in
             let url = root.appendingPathComponent("Note.md")
