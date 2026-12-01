@@ -46,7 +46,8 @@ struct InkCanvasRepresentable: View {
 
         func updateUIViewController(_ controller: InkCanvasController, context: Context) {
             controller.apply(generation: settings.generation, paper: settings.paper,
-                             showsToolPicker: settings.showsToolPicker && !isReadOnly, tools: settings.tools)
+                             showsToolPicker: settings.showsToolPicker && !isReadOnly, tools: settings.tools,
+                             editable: !isReadOnly)
             controller.apply(zoom: settings.zoom)
         }
     }
@@ -111,6 +112,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private var keyboardObserver: NSObjectProtocol?
 
     private var appliedGeneration = -1
+    /// The editability the gestures were last set for (nil before the first apply).
+    private var appliedEditable: Bool?
     private var pendingToolEnd: Task<Void, Never>?
     private var paper = PaperStyle.lined
     private var pickerWanted = true
@@ -362,13 +365,18 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         }
     }
 
-    func apply(generation: Int, paper: PaperStyle, showsToolPicker: Bool, tools: [InkPickerTool]) {
+    func apply(generation: Int, paper: PaperStyle, showsToolPicker: Bool, tools: [InkPickerTool], editable: Bool) {
         loadViewIfNeeded()
         if tools != self.tools {
             self.tools = tools
             rebuildToolPicker()
         }
         applyDrawing(generation: generation)
+        // Editability changes without a new generation (the note went missing, or the same file came back).
+        if InkNoteModel.canvasNeedsEditStateRefresh(appliedEditable: appliedEditable, editable: editable) {
+            appliedEditable = editable
+            applyModeState()
+        }
         if paper != self.paper {
             self.paper = paper
             updatePaper()

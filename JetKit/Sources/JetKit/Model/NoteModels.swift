@@ -309,6 +309,11 @@ public final class InkNoteModel: NoteEditor {
     public var isGone: Bool { missingOnDisk || saveProblem?.isGone == true }
     /// Whether typing and drawing reach this editor. A clean editor whose file is gone refuses edits, so the view must too.
     public var isEditable: Bool { !isReadOnly && !(isGone && !hasUnsavedChanges) }
+    /// Whether an open canvas must re-derive its gestures and tools. Editability can change (the file went
+    /// missing, or came back) without the drawing being replaced, so this cannot wait for a new `generation`.
+    public static func canvasNeedsEditStateRefresh(appliedEditable: Bool?, editable: Bool) -> Bool {
+        appliedEditable != editable
+    }
     public var problem: SaveProblem? { saveProblem ?? (missingOnDisk ? .missing : nil) }
 
     /// Opens the note. Reads only the file: it registers nothing and picks up no earlier edits

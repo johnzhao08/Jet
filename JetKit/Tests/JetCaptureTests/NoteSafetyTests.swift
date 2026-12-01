@@ -645,6 +645,27 @@ final class NoteSafetyTests: XCTestCase {
     }
 
     @MainActor
+    func testRestoreRefusesNewerFormatInkAndKeepsTheRecord() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.ink")
+            let original = InkDocument(paper: .grid).encoded()
+            try original.write(to: url)
+            let location = loc(root, "Note.ink")
+            let record = RecoveryRecord(id: UUID(), vaultID: location.vaultID, relativePath: "Note.ink",
+                                        base: .of(original), content: try newerInk(), reason: "test")
+            try NoteRecovery.store(record)
+            let note = InkNoteModel(url: url, location: location)
+            note.checkForRecovery()
+            XCTAssertEqual(note.recoveryOfferCount, 1)
+            note.restoreRecovery()
+            XCTAssertEqual(note.recoveryOfferCount, 1)
+            XCTAssertFalse(note.hasUnsavedChanges)
+            XCTAssertEqual(try Data(contentsOf: url), original)
+            XCTAssertNotNil(NoteRecovery.load(id: record.id, vaultID: location.vaultID))
+        }
+    }
+
+    @MainActor
     func testRestoreAfterExternalDeleteDoesNotRecreateNote() throws {
         try withDirectory { root in
             let url = root.appendingPathComponent("Note.md")
@@ -686,23 +707,27 @@ final class NoteSafetyTests: XCTestCase {
     }
 
     @MainActor
-    func testRestoreRefusesNewerFormatInkAndKeepsTheRecord() throws {
+    func testInkEditabilityChangesWithoutANewGenerationAndRefreshesTheCanvas() throws {
         try withDirectory { root in
             let url = root.appendingPathComponent("Note.ink")
-            let original = InkDocument(paper: .grid).encoded()
-            try original.write(to: url)
-            let location = loc(root, "Note.ink")
-            let record = RecoveryRecord(id: UUID(), vaultID: location.vaultID, relativePath: "Note.ink",
-                                        base: .of(original), content: try newerInk(), reason: "test")
-            try NoteRecovery.store(record)
-            let note = InkNoteModel(url: url, location: location)
-            note.checkForRecovery()
-            XCTAssertEqual(note.recoveryOfferCount, 1)
-            note.restoreRecovery()
-            XCTAssertEqual(note.recoveryOfferCount, 1)
-            XCTAssertFalse(note.hasUnsavedChanges)
-            XCTAssertEqual(try Data(contentsOf: url), original)
-            XCTAssertNotNil(NoteRecovery.load(id: record.id, vaultID: location.vaultID))
+            let bytes = InkDocument(paper: .grid).encoded()
+            try bytes.write(to: url)
+            let note = InkNoteModel(url: url, location: loc(root, "Note.ink"))
+            let generation = note.generation
+            XCTAssertTrue(note.isEditable)
+            XCTAssertTrue(InkNoteModel.canvasNeedsEditStateRefresh(appliedEditable: nil, editable: note.isEditable))
+            XCTAssertFalse(InkNoteModel.canvasNeedsEditStateRefresh(appliedEditable: true, editable: note.isEditable))
+            try FileManager.default.removeItem(at: url)
+            note.reloadIfChangedOnDisk()
+            XCTAssertFalse(note.isEditable)
+            XCTAssertEqual(note.generation, generation)
+            XCTAssertTrue(InkNoteModel.canvasNeedsEditStateRefresh(appliedEditable: true, editable: note.isEditable))
+            // Identical contents returning make it editable again, still without a new drawing.
+            try bytes.write(to: url)
+            note.reloadIfChangedOnDisk()
+            XCTAssertTrue(note.isEditable)
+            XCTAssertEqual(note.generation, generation)
+            XCTAssertTrue(InkNoteModel.canvasNeedsEditStateRefresh(appliedEditable: false, editable: note.isEditable))
         }
     }
 
