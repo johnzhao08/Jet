@@ -69,8 +69,9 @@ public struct SaveProblem: Equatable, Sendable {
     public let backedUp: Bool
 
     /// What a clean editor shows when its note was moved or deleted.
-    static let missing = SaveProblem(message: "This note was moved or deleted. What you see is the last version Jet saw.",
-                                     isGone: true, backedUp: true)
+    /// Nothing is backed up because there is nothing unsaved.
+    static let missing = SaveProblem(message: "This note was moved or deleted. No unsaved changes.",
+                                     isGone: true, backedUp: false)
 }
 
 /// An unsaved edit that moves between editors: its bytes, the file it was written against, and the
@@ -306,6 +307,8 @@ public final class InkNoteModel: NoteEditor {
     public var recordID: UUID? { storage.recordID }
     private var refusesEdits: Bool { isReadOnly || missingOnDisk }
     public var isGone: Bool { missingOnDisk || saveProblem?.isGone == true }
+    /// Whether typing and drawing reach this editor. A clean editor whose file is gone refuses edits, so the view must too.
+    public var isEditable: Bool { !isReadOnly && !(isGone && !hasUnsavedChanges) }
     public var problem: SaveProblem? { saveProblem ?? (missingOnDisk ? .missing : nil) }
 
     /// Opens the note. Reads only the file: it registers nothing and picks up no earlier edits
@@ -666,6 +669,8 @@ public final class MarkdownNoteModel: NoteEditor {
     public var hasUnsavedChanges: Bool { dirty }
     public var recordID: UUID? { storage.recordID }
     public var isGone: Bool { missingOnDisk || saveProblem?.isGone == true }
+    /// Whether typing and drawing reach this editor. A clean editor whose file is gone refuses edits, so the view must too.
+    public var isEditable: Bool { !isReadOnly && !(isGone && !hasUnsavedChanges) }
     public var problem: SaveProblem? { saveProblem ?? (missingOnDisk ? .missing : nil) }
 
     /// Opens the note. Reads only the file: it registers nothing and picks up no earlier edits

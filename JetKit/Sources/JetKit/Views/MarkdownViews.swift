@@ -37,7 +37,7 @@ struct MarkdownNoteView: View {
     var body: some View {
         @Bindable var model = model
         Group {
-            if reading || model.isReadOnly {
+            if reading || !model.isEditable {
                 MarkdownReader(session: session, model: model, path: path, text: model.text, version: session.contentVersion,
                                fontSize: fontSize, jump: session.headingJump, output: output, follow: follow) { result in
                     switch result {
@@ -77,7 +77,7 @@ struct MarkdownNoteView: View {
             if model.isReadOnly { NoteReadOnlyBanner() }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !reading, !model.isReadOnly, let completion, !suggestions(for: completion).isEmpty {
+            if !reading, model.isEditable, let completion, !suggestions(for: completion).isEmpty {
                 ScrollView(.horizontal) {
                     HStack {
                         ForEach(suggestions(for: completion), id: \.self) { suggestion in
@@ -123,7 +123,7 @@ struct MarkdownNoteView: View {
             }
             ToolbarItem(placement: .primaryAction) {
                 Menu {
-                    if !reading, !model.isReadOnly {
+                    if !reading, model.isEditable {
                         Button("Bold") { action = MarkdownEditorAction(kind: .wrap("**")) }.keyboardShortcut("b")
                         Button("Italic") { action = MarkdownEditorAction(kind: .wrap("*")) }.keyboardShortcut("i")
                         Divider()
@@ -134,7 +134,7 @@ struct MarkdownNoteView: View {
                     Button("Export PDF…") { requestOutput(printDialog: false) }
                     Button("Print…") { requestOutput(printDialog: true) }.keyboardShortcut("p")
                     Divider()
-                    if !model.isReadOnly { ImageSourceButtons(source: $imageSource) }
+                    if model.isEditable { ImageSourceButtons(source: $imageSource) }
                 } label: {
                     Label("Note actions", systemImage: "ellipsis.circle")
                 }
@@ -150,7 +150,7 @@ struct MarkdownNoteView: View {
                 }
                 .keyboardShortcut("e", modifiers: .command)
                 .help(reading ? "Edit source" : "Reading view")
-                .disabled(model.isReadOnly)
+                .disabled(!model.isEditable)
             }
         }
         .onAppear {
@@ -250,7 +250,7 @@ struct MarkdownNoteView: View {
 
     /// Puts a picture's embed at the cursor (or at the end while reading).
     private func embed(_ imagePath: String) {
-        guard !model.isReadOnly else { return }
+        guard model.isEditable else { return }
         let embed = "![[\(session.linkTarget(for: imagePath))]]"
         if reading {
             model.text = TextInsertion.appending(embed, to: model.text)

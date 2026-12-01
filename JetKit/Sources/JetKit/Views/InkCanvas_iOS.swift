@@ -30,7 +30,7 @@ struct InkCanvasRepresentable: View {
     var zoom: CGFloat = 0
 
     var body: some View {
-        Canvas(settings: self, isReadOnly: model.isReadOnly)
+        Canvas(settings: self, isReadOnly: !model.isEditable)
             .safeAreaInset(edge: .top, spacing: 0) {
                 if model.isReadOnly { NoteReadOnlyBanner() }
             }
@@ -583,12 +583,12 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     /// Which gestures are live for the current mode.
     private func applyModeState() {
-        let inserting = !model.isReadOnly && mode == .insertSpace
-        let panning = model.isReadOnly || mode == .pan
+        let inserting = model.isEditable && mode == .insertSpace
+        let panning = !model.isEditable || mode == .pan
         insertSpacePan.isEnabled = inserting
         // No ink while text is being placed or typed: a Pencil touch off the editor only finishes it.
         canvas.drawingGestureRecognizer.isEnabled = !inserting && !panning && !placingText && textEditor == nil
-        lassoWatcher.isEnabled = !model.isReadOnly && mode == .lasso
+        lassoWatcher.isEnabled = model.isEditable && mode == .lasso
         // With the Hand nothing on the page can be picked up, and one finger, the Pencil or a mouse drag scrolls.
         imageLongPress.isEnabled = !panning
         let scroll = canvas.panGestureRecognizer
@@ -762,7 +762,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     /// Puts a picture in the middle of what's on screen, sized to fit comfortably, and selects it.
     private func insertImage(_ path: String, pixelSize: CGSize) {
-        guard !model.isReadOnly else { return }
+        guard model.isEditable else { return }
         let zoom = max(canvas.zoomScale, 0.01)
         let visible = CGRect(x: canvas.contentOffset.x / zoom, y: max(0, canvas.contentOffset.y) / zoom,
                              width: canvas.bounds.width / zoom, height: canvas.bounds.height / zoom)
@@ -899,7 +899,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     /// The Add Text command: wait for a tap to place the text (again: stop waiting, or finish typing).
     private func addTextCommand() {
-        guard !model.isReadOnly else { return }
+        guard model.isEditable else { return }
         if textEditor != nil {
             endTextEditing()
         } else if placingText {
@@ -975,7 +975,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     /// Opens an editor on `text`, or on new text at page point `point`.
     private func beginTextEditing(_ text: InkText?, at point: CGPoint) {
-        guard !model.isReadOnly else { return }
+        guard model.isEditable else { return }
         endTextEditing()
         let editing: InkText
         if let text {

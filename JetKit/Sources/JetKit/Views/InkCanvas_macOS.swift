@@ -410,7 +410,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     override func mouseDown(with event: NSEvent) {
         reconcileGeneration(model.generation)
-        if model.isReadOnly || effectiveTool == .hand {
+        if !model.isEditable || effectiveTool == .hand {
             // Moving around only: no text editing or ink (choosing the Hand closed any open editor).
             window?.makeFirstResponder(self)
             beginPan(at: event.locationInWindow)
@@ -505,7 +505,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         activeTool = nil
         drawingBefore = nil
         strokeGeneration = nil
-        guard !model.isReadOnly else { clearPreview(); return }
+        guard model.isEditable else { clearPreview(); return }
         if finished == .eraser {
             if sameGeneration, let beforeGesture, model.drawing != beforeGesture {
                 record(from: beforeGesture, to: model.drawing, name: "Erase")
@@ -544,7 +544,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = sample(from: event).location
-        guard !model.isReadOnly, textEditor == nil, let text = model.text(at: point) else { return super.menu(for: event) }
+        guard model.isEditable, textEditor == nil, let text = model.text(at: point) else { return super.menu(for: event) }
         let menu = NSMenu()
         let edit = NSMenuItem(title: "Edit Text", action: #selector(editTextFromMenu(_:)), keyEquivalent: "")
         edit.representedObject = text.id
@@ -804,7 +804,7 @@ struct InkSurfaceToolbar: ToolbarContent {
 
     var body: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
-            if model.isReadOnly {
+            if !model.isEditable {
                 Label(NoteReadOnlyBanner.message, systemImage: "exclamationmark.triangle")
             } else {
                 ForEach(InkSurfaceTool.allCases.filter { allowsText || $0 != .text }) { tool in

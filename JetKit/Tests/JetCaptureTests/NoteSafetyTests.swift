@@ -676,6 +676,7 @@ final class NoteSafetyTests: XCTestCase {
             XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
             XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Moved.md")), Data("Original".utf8))
             XCTAssertTrue(note.isGone)
+            XCTAssertTrue(note.isEditable)
             XCTAssertEqual(recoveryFiles().count, 1)
             XCTAssertEqual(note.saveNow(allowCreate: true), .clean)
             XCTAssertEqual(try Data(contentsOf: url), Data("X".utf8))
@@ -714,6 +715,10 @@ final class NoteSafetyTests: XCTestCase {
             try FileManager.default.removeItem(at: url)
             note.reloadIfChangedOnDisk()
             XCTAssertTrue(note.isGone)
+            XCTAssertFalse(note.isEditable)
+            XCTAssertEqual(note.problem?.isGone, true)
+            XCTAssertEqual(note.problem?.backedUp, false)
+            XCTAssertFalse(note.hasUnsavedChanges)
             XCTAssertEqual(note.text, "A")
             note.text = "ignored"
             XCTAssertEqual(note.text, "A")
@@ -722,6 +727,7 @@ final class NoteSafetyTests: XCTestCase {
             try Data("New".utf8).write(to: url)
             note.reloadIfChangedOnDisk()
             XCTAssertFalse(note.isGone)
+            XCTAssertTrue(note.isEditable)
             XCTAssertEqual(note.text, "New")
         }
     }

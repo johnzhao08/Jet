@@ -18,7 +18,7 @@ struct PlainTextView: View {
     var body: some View {
         @Bindable var model = model
         TextEditor(text: $model.text)
-            .disabled(model.isReadOnly)
+            .disabled(!model.isEditable)
             .font(.system(.body, design: .monospaced))
             .autocorrectionDisabled()
             #if os(iOS)
