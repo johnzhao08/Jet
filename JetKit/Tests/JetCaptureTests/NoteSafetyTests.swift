@@ -239,6 +239,17 @@ final class NoteSafetyTests: XCTestCase {
         XCTAssertTrue(NoteRecovery.records(vaultID: vault).isEmpty)
     }
 
+    func testRecordsListsRegularRecordsAndSkipsADirectoryNamedLikeOne() throws {
+        let vault = UUID()
+        let record = RecoveryRecord(id: UUID(), vaultID: vault, relativePath: "A.md", base: .absent,
+                                    content: Data("x".utf8), reason: "test")
+        try NoteRecovery.store(record)
+        let folder = recoveryBase.appendingPathComponent(vault.uuidString)
+        try FileManager.default.createDirectory(at: folder.appendingPathComponent("\(UUID().uuidString).jetrecovery"),
+                                                withIntermediateDirectories: false)
+        XCTAssertEqual(NoteRecovery.records(vaultID: vault).map(\.id), [record.id])
+    }
+
     func testOldFormatRecoveryFilesAreIgnored() throws {
         let hashDirectory = recoveryBase.appendingPathComponent(String(repeating: "ab", count: 16))
         try FileManager.default.createDirectory(at: hashDirectory, withIntermediateDirectories: true)

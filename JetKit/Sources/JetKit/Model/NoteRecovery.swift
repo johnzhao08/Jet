@@ -172,19 +172,37 @@ public enum NoteRecovery {
         guard isTrustedDirectory(baseDirectory.path), isTrustedDirectory(folder.path) else { return [] }
         guard let directory = openVaultDirectory(vaultID) else { return [] }
         defer { close(directory) }
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        let names = entryNames(directory)
         var result: [RecoveryRecord] = []
         for name in names {
             if isTemporaryName(name) {
                 unlinkat(directory, name, 0)
             } else if name.hasSuffix("." + fileExtension), !name.hasPrefix("."),
-                      let id = UUID(uuidString: String(name.dropLast(fileExtension.count + 1))),
-                      exists(id: id, vaultID: vaultID) {
+                      UUID(uuidString: String(name.dropLast(fileExtension.count + 1))) != nil {
                 // Only regular files: a symlink named like a record is never followed.
                 if let record = decode(directory: directory, name: name) { result.append(record) }
             }
         }
         return result.sorted { $0.updated > $1.updated }
+    }
+
+    /// Entry names of the already opened directory (not of its path, which could have been swapped since).
+    private static func entryNames(_ directory: Int32) -> [String] {
+        let copy = dup(directory)
+        guard copy >= 0, let stream = fdopendir(copy) else {
+            if copy >= 0 { close(copy) }
+            return []
+        }
+        defer { closedir(stream) }
+        rewinddir(stream)
+        var names: [String] = []
+        while let entry = readdir(stream) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(NAME_MAX) + 1) { String(cString: $0) }
+            }
+            if name != "." && name != ".." { names.append(name) }
+        }
+        return names
     }
 
     /// A real folder (not a link) owned by this user.
