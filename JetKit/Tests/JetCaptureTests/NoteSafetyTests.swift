@@ -175,6 +175,23 @@ final class NoteSafetyTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: leftover.path))
     }
 
+    func testLoadAndRemoveNeverEnterASymlinkedVaultFolder() throws {
+        let vault = UUID()
+        let record = RecoveryRecord(id: UUID(), vaultID: vault, relativePath: "A.md", base: .absent,
+                                    content: Data("x".utf8), reason: "test")
+        try NoteRecovery.store(record)
+        let folder = recoveryBase.appendingPathComponent(vault.uuidString)
+        let target = FileManager.default.temporaryDirectory.appendingPathComponent("elsewhere-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: target) }
+        try FileManager.default.moveItem(at: folder, to: target)
+        try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: target)
+        let file = target.appendingPathComponent("\(record.id.uuidString).jetrecovery")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        XCTAssertNil(NoteRecovery.load(id: record.id, vaultID: vault))
+        NoteRecovery.remove(id: record.id, vaultID: vault)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
     func testStoreTightensPermissionsAndRefusesLinkedFolders() throws {
         let vault = UUID()
         let folder = recoveryBase.appendingPathComponent(vault.uuidString)

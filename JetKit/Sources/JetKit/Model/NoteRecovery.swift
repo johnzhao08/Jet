@@ -170,16 +170,18 @@ public enum NoteRecovery {
         let folder = folder(vaultID)
         // A link or foreign folder is never read from or cleaned: nothing there is Jet's.
         guard isTrustedDirectory(baseDirectory.path), isTrustedDirectory(folder.path) else { return [] }
+        guard let directory = openVaultDirectory(vaultID) else { return [] }
+        defer { close(directory) }
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
         var result: [RecoveryRecord] = []
         for name in names {
             if isTemporaryName(name) {
-                unlink(folder.appendingPathComponent(name).path)
+                unlinkat(directory, name, 0)
             } else if name.hasSuffix("." + fileExtension), !name.hasPrefix("."),
                       let id = UUID(uuidString: String(name.dropLast(fileExtension.count + 1))),
                       exists(id: id, vaultID: vaultID) {
                 // Only regular files: a symlink named like a record is never followed.
-                if let record = decode(folder.appendingPathComponent(name)) { result.append(record) }
+                if let record = decode(directory: directory, name: name) { result.append(record) }
             }
         }
         return result.sorted { $0.updated > $1.updated }
@@ -205,13 +207,34 @@ public enum NoteRecovery {
         return lstat(file(id, vaultID: vaultID).path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
     }
 
-    public static func load(id: UUID, vaultID: UUID) -> RecoveryRecord? {
-        decode(file(id, vaultID: vaultID))
+    /// The vault's recovery folder opened without following links: the base folder and the vault folder
+    /// are each opened with O_NOFOLLOW, so a symlinked component fails instead of redirecting. Callers
+    /// work relative to the returned descriptor and must close it.
+    private static func openVaultDirectory(_ vaultID: UUID) -> Int32? {
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let baseDescriptor = open(baseDirectory.path, flags)
+        guard baseDescriptor >= 0 else { return nil }
+        defer { close(baseDescriptor) }
+        var info = stat()
+        guard fstat(baseDescriptor, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else { return nil }
+        let descriptor = openat(baseDescriptor, vaultID.uuidString, flags)
+        guard descriptor >= 0 else { return nil }
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else {
+            close(descriptor)
+            return nil
+        }
+        return descriptor
     }
 
-    private static func decode(_ url: URL) -> RecoveryRecord? {
+    public static func load(id: UUID, vaultID: UUID) -> RecoveryRecord? {
+        guard let directory = openVaultDirectory(vaultID) else { return nil }
+        defer { close(directory) }
+        return decode(directory: directory, name: "\(id.uuidString).\(fileExtension)")
+    }
+
+    private static func decode(directory: Int32, name: String) -> RecoveryRecord? {
         // Never follow a symlink or open a non-regular file named like a record.
-        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        let descriptor = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard descriptor >= 0 else { return nil }
         var info = stat()
         guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { close(descriptor); return nil }
@@ -225,8 +248,11 @@ public enum NoteRecovery {
     // MARK: Remove
 
     public static func remove(id: UUID, vaultID: UUID) {
-        // unlink, not removeItem: if something replaced the record with a directory, it must not be deleted recursively.
-        _ = unlink(file(id, vaultID: vaultID).path)
+        // unlinkat, not removeItem: if something replaced the record with a directory, it must not be deleted
+        // recursively, and a symlinked vault folder is never entered.
+        guard let directory = openVaultDirectory(vaultID) else { return }
+        defer { close(directory) }
+        _ = unlinkat(directory, "\(id.uuidString).\(fileExtension)", 0)
     }
 
     /// Deletes every record of a vault (the vault was forgotten).
