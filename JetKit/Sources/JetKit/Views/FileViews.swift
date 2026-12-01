@@ -31,7 +31,7 @@ struct PlainTextView: View {
             .safeAreaInset(edge: .top, spacing: 0) {
                 VStack(spacing: 0) {
                     if model.isReadOnly { NoteReadOnlyBanner() }
-                    NoteBanners(editor: model, claimed: { [] })
+                    NoteBanners(editor: model, claimed: { session.claimedRecordIDs }, offers: { session.visibleOffers(for: model) })
                 }
             }
             .toolbar {
@@ -43,12 +43,10 @@ struct PlainTextView: View {
             }
             .onAppear {
                 model.onWrite = { session.didWriteFile() }
-                model.checkForRecovery()
-                editorID = session.registerEditor { model.saveNow() }
+                editorID = session.editorAppeared(model)
             }
             .onDisappear {
-                model.saveNow()
-                session.unregisterEditor(editorID)
+                session.editorClosed(editorID)
             }
             .onChange(of: session.contentVersion) { model.reloadIfChangedOnDisk() }
     }
@@ -64,10 +62,29 @@ struct NoteCopyDocument: FileDocument {
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
 }
 
+/// The recovery banner's choice of offer and its buttons, kept together so both always act on the offer shown.
+enum RecoveryOfferActions {
+    enum Action { case restore, discard }
+
+    /// The offer the banner shows from the visible (unclaimed) list.
+    static func displayed(_ offers: [RecoveryOffer]) -> RecoveryOffer? { offers.first }
+
+    /// What the banner's Restore and Discard buttons do: act on the displayed offer only.
+    @MainActor
+    static func perform(_ action: Action, on offers: [RecoveryOffer], editor: any NoteEditor, claimed: Set<UUID>) {
+        guard let offer = displayed(offers) else { return }
+        switch action {
+        case .restore: editor.restoreRecovery(offer: offer.id, claimed: claimed)
+        case .discard: editor.discardRecovery(offer: offer.id, claimed: claimed)
+        }
+    }
+}
+
 /// What a note shows when its last save failed, its file is gone, or earlier unsaved edits were found.
 struct NoteBanners<Editor: NoteEditor>: View {
     let editor: Editor
     let claimed: () -> Set<UUID>
+    let offers: () -> [RecoveryOffer]
     @State private var copying = false
     /// The bytes being exported, taken when Save a Copy is pressed (not on every redraw).
     @State private var exported = Data()
@@ -77,7 +94,8 @@ struct NoteBanners<Editor: NoteEditor>: View {
         VStack(spacing: 0) {
             if let problem = editor.problem { problemBanner(problem) }
             if copyFailed { copyFailedBanner }
-            if let offer = editor.recoveryOffer { offerBanner(offer) }
+            let offers = offers()
+            if !offers.isEmpty { offerBanner(offers) }
         }
         .fileExporter(isPresented: $copying, document: NoteCopyDocument(data: exported),
                       contentType: .data, defaultFilename: editor.url.lastPathComponent) { result in
@@ -135,16 +153,16 @@ struct NoteBanners<Editor: NoteEditor>: View {
         .background(.bar)
     }
 
-    private func offerBanner(_ offer: RecoveryOffer) -> some View {
-        let count = editor.recoveryOfferCount
-        let more = count > 1 ? " (1 of \(count))" : ""
+    private func offerBanner(_ offers: [RecoveryOffer]) -> some View {
+        let offer = RecoveryOfferActions.displayed(offers)!
+        let more = offers.count > 1 ? " (1 of \(offers.count))" : ""
         return HStack(spacing: 8) {
             Label("Unsaved changes from \(offer.date.formatted(date: .abbreviated, time: .shortened)) were recovered\(more)",
                   systemImage: "arrow.counterclockwise")
                 .font(.callout)
             Spacer(minLength: 8)
-            Button("Restore") { editor.restoreRecovery(claimed: claimed()) }
-            Button("Discard", role: .destructive) { editor.discardRecovery() }
+            Button("Restore") { RecoveryOfferActions.perform(.restore, on: offers, editor: editor, claimed: claimed()) }
+            Button("Discard", role: .destructive) { RecoveryOfferActions.perform(.discard, on: offers, editor: editor, claimed: claimed()) }
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)

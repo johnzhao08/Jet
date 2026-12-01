@@ -157,7 +157,12 @@ public final class VaultSession {
     /// A note waiting for its name in the "New note" prompt (iPad).
     public var pendingNewNote: NewNoteRequest?
 
-    @ObservationIgnored private var flushHandlers: [UUID: () -> Void] = [:]
+    @ObservationIgnored private var editors: [UUID: any NoteEditor] = [:]
+    /// Edits whose window closed while neither the note nor a recovery record could hold them. They keep
+    /// blocking quit, closing the vault, rename and move until they are stored, adopted or discarded.
+    public private(set) var unprotectedEdits: [PendingEdit] = []
+    /// Changes when an editor registers or goes away, so views that depend on `claimedRecordIDs` refresh.
+    private var claimRevision = 0
     @ObservationIgnored private var lastLocalWrite = Date.distantPast
     @ObservationIgnored private let defaults = UserDefaults.standard
     @ObservationIgnored private var indexTask: Task<Void, Never>?
@@ -815,19 +820,90 @@ public final class VaultSession {
 
     // MARK: Editors
 
-    /// Open editors register a closure that writes their unsaved changes to disk.
-    public func registerEditor(_ flush: @escaping () -> Void) -> UUID {
+    /// Open editors register so the session can save them, stop them when their file is deleted or
+    /// moved, and tell which recovery records they already hold.
+    public func register(_ editor: any NoteEditor) -> UUID {
         let id = UUID()
-        flushHandlers[id] = flush
+        editors[id] = editor
+        claimRevision &+= 1
+        return id
+    }
+
+    /// An editor appeared: registers it, then gives it the unprotected edit of its note if a closed window
+    /// left one, or else offers the recovery records nobody else holds.
+    public func editorAppeared(_ editor: any NoteEditor) -> UUID {
+        let id = register(editor)
+        if let edit = unprotectedEdits.first(where: { $0.relativePath == editor.relativePath }) {
+            // Parked until an editor really takes it: a refused adoption keeps the edit (and the quit guard).
+            if editor.adopt(edit) { if let i = unprotectedEdits.firstIndex(of: edit) { unprotectedEdits.remove(at: i) } }
+        } else {
+            editor.checkForRecovery(excluding: claimedRecordIDs)
+        }
         return id
     }
 
     public func unregisterEditor(_ id: UUID?) {
-        if let id { flushHandlers[id] = nil }
+        if let id { editors[id] = nil; claimRevision &+= 1 }
     }
 
-    public func flushEditors() {
-        flushHandlers.values.forEach { $0() }
+    /// An editor went away: saves it, and when neither the note nor a recovery record could take the edit,
+    /// keeps the edit here so it is not lost with the window.
+    public func editorClosed(_ id: UUID?) {
+        guard let id, let editor = editors[id] else { return }
+        if editor.saveNow(allowCreate: false) == .unprotected, let edit = editor.pendingEdit {
+            unprotectedEdits.append(edit)
+        }
+        editors[id] = nil
+        claimRevision &+= 1
+    }
+
+    /// Removes and returns the unprotected edit kept for a note.
+    public func takeUnprotected(_ relativePath: String) -> PendingEdit? {
+        guard let index = unprotectedEdits.firstIndex(where: { $0.relativePath == relativePath }) else { return nil }
+        return unprotectedEdits.remove(at: index)
+    }
+
+    /// Recovery records an open editor or a kept edit already holds, which no other editor should offer.
+    public var claimedRecordIDs: Set<UUID> {
+        _ = claimRevision
+        return Set(editors.values.compactMap(\.recordID) + unprotectedEdits.compactMap(\.recordID))
+    }
+
+    /// The offers `editor` should show: its own, minus records another window has since claimed.
+    public func visibleOffers(for editor: any NoteEditor) -> [RecoveryOffer] {
+        let held = claimedRecordIDs
+        // A record that was restored or discarded elsewhere is gone from disk; a stale cached offer must not return.
+        return editor.recoveryOffers.filter { !held.contains($0.id) && NoteRecovery.exists(id: $0.id, vaultID: ref.id) }
+    }
+
+    /// Tries again to store the kept edits as recovery records.
+    private func retryUnprotectedEdits() {
+        unprotectedEdits.removeAll { edit in
+            let id = edit.recordID ?? UUID()
+            let record = RecoveryRecord(id: id, vaultID: ref.id, relativePath: edit.relativePath, base: edit.base,
+                                        content: edit.content, reason: "The window closed before the note could be saved.",
+                                        created: edit.created ?? Date())
+            return (try? NoteRecovery.store(record)) != nil
+        }
+    }
+
+    /// Saves every open editor and retries storing kept edits. Returns the worst result: `.clean` when
+    /// everything is on disk, `.unprotected` when some edit is only in memory.
+    @discardableResult
+    public func flushEditors() -> SaveOutcome {
+        let outcomes = editors.values.map { $0.saveNow(allowCreate: false) }
+        retryUnprotectedEdits()
+        return (outcomes + [unprotectedEdits.isEmpty ? .clean : .unprotected]).max() ?? .clean
+    }
+
+    /// Saves everything and returns the notes whose edits are still only in memory (they block quitting).
+    public func protectEdits() -> [String] {
+        var names: [String] = []
+        for editor in editors.values where editor.saveNow(allowCreate: false) == .unprotected {
+            names.append(editor.pendingEdit?.relativePath ?? editor.url.lastPathComponent)
+        }
+        retryUnprotectedEdits()
+        return names + unprotectedEdits.map(\.relativePath)
     }
 
     public func didWriteFile() {

@@ -79,6 +79,19 @@ struct VaultView: View {
         } message: { review in
             Text(review.message)
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let edit = session.unprotectedEdits.first {
+                HStack(spacing: 8) {
+                    Label("Unsaved changes to “\(edit.relativePath)” couldn’t be saved or backed up.", systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                    Spacer(minLength: 8)
+                    Button("Open") { session.selection = edit.relativePath }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.bar)
+            }
+        }
         .sheet(isPresented: $showSyncSettings) { SyncSettingsView(session: session) }
         .sheet(isPresented: $showQuickOpen) { QuickOpenView(session: session) }
         .sheet(isPresented: $session.showCommandPalette, onDismiss: {
