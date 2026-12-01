@@ -15,6 +15,11 @@ public struct InkDocument: Codable, Equatable, Sendable {
     public static let pageWidth: CGFloat = 1024
     public static let lineSpacing: CGFloat = 32
 
+    static func pageCount(through end: CGFloat, pageHeight: CGFloat) -> Int? {
+        guard end.isFinite else { return nil }
+        return Int(exactly: max(1, (end / pageHeight).rounded(.up)))
+    }
+
     public var version = 1
     public var paper: PaperStyle = .lined
     public var drawing = Data()

@@ -66,16 +66,12 @@ extension NoteSyntax {
 public enum VaultRelocation {
     public static func move(root: URL, from old: String, to new: String) throws {
         let fm = FileManager.default
-        func url(_ path: String) -> URL { root.appendingPathComponent(path) }
+        func url(_ path: String) throws -> URL { try root.vaultFile(path) }
         func mapped(_ path: String) -> String {
             path == old || path.hasPrefix(old + "/") ? new + path.dropFirst(old.count) : path
         }
-        let prefix = root.resolvingSymlinksInPath().standardizedFileURL.path + "/"
-        func safe(_ path: String) -> Bool {
-            path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { !$0.isEmpty && !$0.hasPrefix(".") } &&
-                url(path).resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(prefix)
-        }
-        guard safe(old), safe(new), old != new, !new.hasPrefix(old + "/"), !fm.fileExists(atPath: url(new).path)
+        let oldURL = try url(old), newURL = try url(new)
+        guard old != new, !new.hasPrefix(old + "/"), !fm.fileExists(atPath: newURL.path)
         else { throw CocoaError(.fileWriteInvalidFileName) }
         let files = VaultSession.flatten(VaultSession.scan(root: root, relative: "")).map(\.path)
         var texts: [String: String] = [:]
@@ -116,10 +112,10 @@ public enum VaultRelocation {
             }
             if original != revised as String { edits.append((path, original, revised as String)) }
         }
-        let sidecar = VaultSession.annotationsPath(for: old)
-        let newSidecar = VaultSession.annotationsPath(for: new)
-        let hasSidecar = fm.fileExists(atPath: url(sidecar).path)
-        if hasSidecar && fm.fileExists(atPath: url(newSidecar).path) { throw CocoaError(.fileWriteFileExists) }
+        let sidecar = root.appendingPathComponent(VaultSession.annotationsPath(for: old))
+        let newSidecar = root.appendingPathComponent(VaultSession.annotationsPath(for: new))
+        let hasSidecar = FileKind(path: old) != .markdown && fm.fileExists(atPath: sidecar.path)
+        if hasSidecar && fm.fileExists(atPath: newSidecar.path) { throw CocoaError(.fileWriteFileExists) }
         var applied = 0, moved = false
         do {
             for edit in edits {
@@ -127,11 +123,11 @@ public enum VaultRelocation {
                 try edit.revised.write(to: url(edit.path), atomically: true, encoding: .utf8)
                 applied += 1
             }
-            try fm.moveItem(at: url(old), to: url(new))
+            try fm.moveItem(at: oldURL, to: newURL)
             moved = true
-            if hasSidecar { try fm.moveItem(at: url(sidecar), to: url(newSidecar)) }
+            if hasSidecar { try fm.moveItem(at: sidecar, to: newSidecar) }
         } catch {
-            if moved { try fm.moveItem(at: url(new), to: url(old)) }
+            if moved { try fm.moveItem(at: newURL, to: oldURL) }
             for edit in edits.prefix(applied).reversed() {
                 if try String(contentsOf: url(edit.path), encoding: .utf8) == edit.revised {
                     try edit.original.write(to: url(edit.path), atomically: true, encoding: .utf8)

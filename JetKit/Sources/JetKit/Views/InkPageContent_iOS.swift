@@ -83,7 +83,7 @@ final class PageContentView: UIView {
             bringSubviewToFront(view)
             if loadedPaths[image.id] != image.path {
                 loadedPaths[image.id] = image.path
-                load(image.path, into: view)
+                load(image.path, id: image.id, into: view)
             }
         }
         // Text stays over the pictures.
@@ -108,11 +108,15 @@ final class PageContentView: UIView {
         return view
     }
 
-    private func load(_ path: String, into view: UIImageView) {
-        let url = root.appendingPathComponent(path)
+    private func load(_ path: String, id: String, into view: UIImageView) {
+        view.image = nil
+        let url = try? root.vaultFile(path, allowInternalSymlinks: true)
+        view.isHidden = url == nil
+        guard let url else { return }
         DispatchQueue.global(qos: .userInitiated).async {
             let image = ImageFiles.cgImage(at: url, maxPixels: 2400)
             DispatchQueue.main.async {
+                guard self.loadedPaths[id] == path, self.imageViews[id] === view else { return }
                 if let image {
                     view.image = UIImage(cgImage: image)
                     view.backgroundColor = .clear

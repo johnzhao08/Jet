@@ -62,27 +62,28 @@ public struct VaultTools {
              "Create a new Markdown note. Refused if a note already exists at that path. Missing folders are created. Use [[Note title]] to link notes and #tags to tag them, as in Obsidian.",
              ["path": ["type": "string", "description": "Path for the new note, e.g. \"Ideas/Reading list.md\". .md is added if missing."],
               "content": ["type": "string", "description": "The note's Markdown text."]],
-             required: ["path", "content"], mutates: true),
+             required: ["path", "content"], mutates: true, idempotent: true),
         tool("edit_note",
              "Edit a Markdown note by replacing one exact piece of its text. `old_text` must appear exactly once in the note (copy it from read_note, whitespace included); include more surrounding text if it appears more than once. Handwritten notes cannot be edited.",
              ["path": ["type": "string", "description": "Note path or title."],
               "old_text": ["type": "string"],
               "new_text": ["type": "string"]],
-             required: ["path", "old_text", "new_text"], mutates: true),
+             required: ["path", "old_text", "new_text"], mutates: true, destructive: true),
         tool("append_to_note",
              "Add text to the end of a Markdown note, creating the note if it doesn't exist. Good for logs, inboxes and daily notes (Daily/YYYY-MM-DD.md).",
              ["path": ["type": "string", "description": "Note path or title."],
               "text": ["type": "string"]],
              required: ["path", "text"], mutates: true),
-        tool("move_note", "Move or rename a note and update its incoming links. Use an unused destination path including its extension.",
-             ["path": ["type": "string"], "destination": ["type": "string"]], required: ["path", "destination"], mutates: true),
+        tool("move_note", "Move or rename a Markdown note and update its incoming links. Use an unused destination path with the same extension.",
+             ["path": ["type": "string"], "destination": ["type": "string"]], required: ["path", "destination"],
+             mutates: true, destructive: true),
         tool("check_links", "List unresolved wikilinks by source note, optionally restricted to one note.",
              ["path": ["type": "string"]]),
         tool("set_properties", "Set typed Markdown frontmatter properties. List values are arrays of strings. Dates use YYYY-MM-DD.",
              ["path": ["type": "string"], "properties": ["type": "array", "items": ["type": "object",
                "properties": ["key": ["type": "string"], "type": ["enum": ["text", "number", "list", "date", "checkbox"]],
                               "value": ["type": ["string", "array", "number", "boolean"], "items": ["type": "string"]]],
-               "required": ["key", "type", "value"]]]], required: ["path", "properties"], mutates: true),
+               "required": ["key", "type", "value"]]]], required: ["path", "properties"], mutates: true, destructive: true, idempotent: true),
         tool("note_history", "List committed versions of a note at its vault-relative path, including a deleted note.",
              ["path": ["type": "string"]], required: ["path"]),
         tool("note_diff", "Show a Git patch between two full commit IDs from note_history for the same note.",
@@ -90,14 +91,15 @@ public struct VaultTools {
     ]
 
     private static func tool(_ name: String, _ description: String, _ properties: [String: Any],
-                             required: [String] = [], mutates: Bool = false) -> [String: Any] {
+                             required: [String] = [], mutates: Bool = false, destructive: Bool = false,
+                             idempotent: Bool = false) -> [String: Any] {
         var schema: [String: Any] = ["type": "object", "properties": properties]
         if !required.isEmpty { schema["required"] = required }
         return [
             "name": name,
             "description": description,
             "inputSchema": schema,
-            "annotations": ["readOnlyHint": !mutates, "destructiveHint": false],
+            "annotations": ["readOnlyHint": !mutates, "destructiveHint": destructive, "idempotentHint": !mutates || idempotent],
         ]
     }
 
@@ -116,10 +118,9 @@ public struct VaultTools {
                 return try editNote(string(arguments, "path"), old: string(arguments, "old_text"), new: string(arguments, "new_text"))
             case "append_to_note": return try append(string(arguments, "path"), text: string(arguments, "text"))
             case "move_note":
-                let source = try existingNote(string(arguments, "path"))
-                let destination = try clean(string(arguments, "destination"))
-                guard VaultSession.noteExtensions.contains((source as NSString).pathExtension.lowercased()),
-                      (source as NSString).pathExtension.lowercased() == (destination as NSString).pathExtension.lowercased()
+                let source = try markdownPath(existingNote(string(arguments, "path")))
+                let destination = try markdownPath(clean(string(arguments, "destination")))
+                guard (source as NSString).pathExtension.lowercased() == (destination as NSString).pathExtension.lowercased()
                 else { throw Failure("Move a note using the same file extension.") }
                 try VaultRelocation.move(root: root, from: source, to: destination)
                 return .text("Moved \(source) to \(destination).")
@@ -187,39 +188,49 @@ public struct VaultTools {
 
     /// An existing note, by path or by title (with or without extension).
     private func existingNote(_ path: String) throws -> String {
-        let relative = try clean(path)
+        guard let relative = try findNote(clean(path)) else {
+            throw Failure("No note “\(path)” in the vault. Use list_notes or search_notes to find it.")
+        }
+        return relative
+    }
+
+    private func findNote(_ relative: String) throws -> String? {
         var directory: ObjCBool = false
-        if FileManager.default.fileExists(atPath: root.appendingPathComponent(relative).path, isDirectory: &directory) {
+        if FileManager.default.fileExists(atPath: try root.vaultFile(relative).path, isDirectory: &directory) {
             guard !directory.boolValue else { throw Failure("“\(relative)” is a folder.") }
             return relative
         }
-        for ext in ["md", "ink"] where FileManager.default.fileExists(atPath: root.appendingPathComponent("\(relative).\(ext)").path) {
-            return try clean("\(relative).\(ext)")
+        for ext in ["md", "markdown", "ink"] {
+            let candidate = "\(relative).\(ext)"
+            if FileManager.default.fileExists(atPath: try root.vaultFile(candidate).path, isDirectory: &directory),
+               !directory.boolValue { return candidate }
         }
         let name = ((relative as NSString).lastPathComponent as NSString)
         let title = VaultSession.noteExtensions.contains(name.pathExtension.lowercased()) ? name.deletingPathExtension : name as String
         if let found = titles[title.lowercased()] { return try clean(found) }
-        throw Failure("No note “\(path)” in the vault. Use list_notes or search_notes to find it.")
+        return nil
     }
 
-    private func markdownPath(_ path: String) throws -> String {
-        let relative = try clean(path)
-        let ext = (relative as NSString).pathExtension.lowercased()
-        if ext == "ink" { throw Failure("“\(relative)” is a handwritten note; only Markdown notes can be changed.") }
-        return ext == "md" || ext == "markdown" ? relative : relative + ".md"
+    private func markdownPath(_ relative: String, addingExtension: Bool = false) throws -> String {
+        // Titles like "Dr. Smith" or "v1.2 plan" have a dot but no known file type, so they still get ".md".
+        if addingExtension, FileKind(path: relative) == .other { return relative + ".md" }
+        guard FileKind(path: relative) == .markdown else {
+            throw Failure("“\(relative)” isn't a Markdown note; only Markdown notes can be changed.")
+        }
+        return relative
     }
 
     private func readText(_ relative: String) throws -> String {
         guard let text = try? String(contentsOf: root.vaultFile(relative), encoding: .utf8) else {
-            throw Failure("Couldn't read “\(relative)”.")
+            throw Failure("Couldn't read “\(relative)” as UTF-8.")
         }
         return text
     }
 
-    private func write(_ text: String, to relative: String) throws {
+    private func write(_ text: String, to relative: String, creating: Bool = false) throws {
         let url = try root.vaultFile(relative)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try text.write(to: url, atomically: true, encoding: .utf8)
+        try Data(text.utf8).write(to: url, options: creating ? .withoutOverwriting : .atomic)
     }
 
     // MARK: Reading
@@ -265,18 +276,21 @@ public struct VaultTools {
     static let pagesPerRead = 4
 
     func readInk(_ relative: String, firstPage: Int) throws -> Result {
-        let data = (try? Data(contentsOf: root.appendingPathComponent(relative))) ?? Data()
-        guard let document = InkDocument.decode(data) else { throw Failure("Couldn't read handwritten note “\(relative)”.") }
+        let data = try Data(contentsOf: root.vaultFile(relative))
+        guard var document = InkDocument.decode(data) else { throw Failure("Couldn't read handwritten note “\(relative)”.") }
         let drawing = document.pkDrawing
-        let images = document.images ?? []
+        let images = (document.images ?? []).filter { (try? root.vaultFile($0.path, allowInternalSymlinks: true)) != nil }
+        document.images = images
         let texts = (document.texts ?? []).sorted { ($0.y, $0.x) < ($1.y, $1.x) }
         let bounds = document.contentBounds
         guard !bounds.isNull, !drawing.strokes.isEmpty || !images.isEmpty || !texts.isEmpty else {
             return .text("Handwritten note “\(relative)” is empty.")
         }
-        let pageCount = max(1, Int((bounds.maxY / Self.inkPageHeight).rounded(.up)))
+        guard let pageCount = InkDocument.pageCount(through: bounds.maxY, pageHeight: Self.inkPageHeight) else {
+            throw Failure("“\(relative)” has content outside the supported page range.")
+        }
         guard firstPage <= pageCount else { throw Failure("“\(relative)” has \(pageCount) page(s).") }
-        let last = min(pageCount, firstPage + Self.pagesPerRead - 1)
+        let last = firstPage + min(pageCount - firstPage, Self.pagesPerRead - 1)
         var result = Result()
         var note = "Handwritten note “\(relative)”, \(document.paper.rawValue) paper"
         note += pageCount == 1 ? ", one page." : ", pages \(firstPage)–\(last) of \(pageCount)."
@@ -305,10 +319,10 @@ public struct VaultTools {
 
     /// A PDF's text and, as images, its pages with any handwriting on them.
     func readPDF(_ relative: String, firstPage: Int) throws -> Result {
-        let url = root.appendingPathComponent(relative)
+        let url = try root.vaultFile(relative)
         guard let pages = PDFPages(url: url) else { throw Failure("Couldn't open “\(relative)” (it may be locked or damaged).") }
         guard firstPage <= pages.count else { throw Failure("“\(relative)” has \(pages.count) page(s).") }
-        let notes = (try? Data(contentsOf: root.appendingPathComponent(VaultSession.annotationsPath(for: relative)))) ?? Data()
+        let notes = (try? Data(contentsOf: root.vaultFile(VaultSession.annotationsPath(for: relative), allowHidden: true))) ?? Data()
         let document = InkDocument.decode(notes) ?? InkDocument()
         let drawing = document.pkDrawing
         let images = document.images ?? []
@@ -395,9 +409,9 @@ public struct VaultTools {
     // MARK: Changing
 
     private func setProperties(_ path: String, properties: Any?) throws -> Result {
-        let relative = try existingNote(path)
-        guard FileKind(path: relative) == .markdown, let entries = properties as? [[String: Any]], !entries.isEmpty
-        else { throw Failure("Provide a Markdown note and at least one property.") }
+        let relative = try markdownPath(existingNote(path))
+        guard let entries = properties as? [[String: Any]], !entries.isEmpty
+        else { throw Failure("Provide at least one property.") }
         var text = try readText(relative)
         for entry in entries {
             guard let key = entry["key"] as? String, let type = entry["type"] as? String, let kind = PropertyKind(rawValue: type)
@@ -419,17 +433,16 @@ public struct VaultTools {
     }
 
     func createNote(_ path: String, content: String) throws -> Result {
-        let relative = try markdownPath(path)
-        guard !FileManager.default.fileExists(atPath: root.appendingPathComponent(relative).path) else {
+        let relative = try markdownPath(clean(path), addingExtension: true)
+        guard !FileManager.default.fileExists(atPath: try root.vaultFile(relative).path) else {
             throw Failure("“\(relative)” already exists. Use edit_note or append_to_note to change it.")
         }
-        try write(content, to: relative)
+        try write(content, to: relative, creating: true)
         return .text("Created \(relative).")
     }
 
     func editNote(_ path: String, old: String, new: String) throws -> Result {
-        let relative = try existingNote(path)
-        _ = try markdownPath(relative)
+        let relative = try markdownPath(existingNote(path))
         guard !old.isEmpty else { throw Failure("`old_text` is empty; use append_to_note to add text.") }
         let text = try readText(relative)
         let count = text.components(separatedBy: old).count - 1
@@ -443,14 +456,13 @@ public struct VaultTools {
     }
 
     func append(_ path: String, text: String) throws -> Result {
-        let relative: String
-        if let existing = try? existingNote(path) { relative = existing } else { relative = try markdownPath(path) }
-        _ = try markdownPath(relative)
-        let url = root.appendingPathComponent(relative)
-        var existing = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        let created = !FileManager.default.fileExists(atPath: url.path)
+        let requested = try clean(path)
+        let note = try findNote(requested)
+        let relative = try markdownPath(note ?? requested, addingExtension: note == nil)
+        let created = note == nil
+        var existing = created ? "" : try readText(relative)
         if !existing.isEmpty, !existing.hasSuffix("\n") { existing += "\n" }
-        try write(existing + text + (text.hasSuffix("\n") ? "" : "\n"), to: relative)
+        try write(existing + text + (text.hasSuffix("\n") ? "" : "\n"), to: relative, creating: created)
         return .text(created ? "Created \(relative)." : "Appended to \(relative).")
     }
 }
@@ -459,7 +471,10 @@ public struct VaultTools {
 enum InkSnapshot {
     static func png(_ drawing: PKDrawing, images: [InkImage] = [], texts: [InkText] = [], root: URL? = nil, rect: CGRect,
                     pixelWidth: CGFloat) -> Data? {
-        let scale = pixelWidth / rect.width
+        let scale = InkRenderer.budgetedScale(for: rect.size, scale: pixelWidth / rect.width)
+        guard scale.isFinite, scale > 0,
+              let width = Int(exactly: (rect.width * scale).rounded(.towardZero)),
+              let height = Int(exactly: (rect.height * scale).rounded(.towardZero)) else { return nil }
         if let root, images.contains(where: { $0.frame.intersects(rect) }) || texts.contains(where: { $0.frame.intersects(rect) }) {
             var output: CGImage?
             (NSAppearance(named: .aqua) ?? NSAppearance.currentDrawing()).performAsCurrentDrawingAppearance {
@@ -468,7 +483,6 @@ enum InkSnapshot {
             }
             return output.flatMap { NSBitmapImageRep(cgImage: $0).representation(using: .png, properties: [:]) }
         }
-        let width = Int(rect.width * scale), height = Int(rect.height * scale)
         var image: NSImage?
         (NSAppearance(named: .aqua) ?? NSAppearance.currentDrawing()).performAsCurrentDrawingAppearance {
             image = drawing.image(from: rect, scale: scale)
