@@ -20,6 +20,10 @@ public struct InkDocument: Codable, Equatable, Sendable {
         return Int(exactly: max(1, (end / pageHeight).rounded(.up)))
     }
 
+    /// The newest file format this version of Jet can read and write. Anything newer may hold layers
+    /// Jet doesn't know, so it opens read-only and is never rewritten or merged.
+    public static let supportedVersion = 1
+
     public var version = 1
     public var paper: PaperStyle = .lined
     public var drawing = Data()
@@ -29,6 +33,13 @@ public struct InkDocument: Codable, Equatable, Sendable {
     /// Typed text on the page, over the pictures and under the ink. Left out of the file when there is
     /// none, like `images`, so notes without typed text keep their exact format.
     public var texts: [InkText]?
+    private(set) var skippedElements = false
+    /// Whether the file was made by a newer version of Jet than this one.
+    public var isNewerVersion: Bool { version > Self.supportedVersion }
+
+    private enum CodingKeys: String, CodingKey {
+        case version, paper, drawing, images, texts
+    }
 
     public init(paper: PaperStyle = .lined, drawing: Data = Data(), images: [InkImage] = [], texts: [InkText] = []) {
         self.paper = paper
@@ -38,8 +49,50 @@ public struct InkDocument: Codable, Equatable, Sendable {
     }
 
     public static func decode(_ data: Data) -> InkDocument? {
+        guard let document = decodeRecoveringElements(data), !document.skippedElements, !document.isNewerVersion
+        else { return nil }
+        return document
+    }
+
+    static func decodeRecoveringElements(_ data: Data) -> InkDocument? {
         if data.isEmpty { return InkDocument() }
         return try? JSONDecoder().decode(InkDocument.self, from: data)
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        version = try values.decode(Int.self, forKey: .version)
+        if version > Self.supportedVersion {
+            // Read what we can for the preview; the fields may have changed shape.
+            paper = (try? values.decode(PaperStyle.self, forKey: .paper)) ?? .lined
+            drawing = (try? values.decode(Data.self, forKey: .drawing)) ?? Data()
+        } else {
+            paper = try values.decode(PaperStyle.self, forKey: .paper)
+            drawing = try values.decode(Data.self, forKey: .drawing)
+        }
+        let images = try Self.readElements(InkImage.self, from: values, forKey: .images)
+        let texts = try Self.readElements(InkText.self, from: values, forKey: .texts)
+        self.images = images?.compactMap(\.value)
+        self.texts = texts?.compactMap(\.value)
+        skippedElements = images?.count != self.images?.count || texts?.count != self.texts?.count
+    }
+
+    private struct Element<Value: Decodable>: Decodable {
+        let value: Value?
+
+        init() { value = nil }
+
+        init(from decoder: Decoder) {
+            value = try? Value(from: decoder)
+        }
+    }
+
+    private static func readElements<Value: Decodable>(
+        _ type: Value.Type, from values: KeyedDecodingContainer<CodingKeys>, forKey key: CodingKeys
+    ) throws -> [Element<Value>]? {
+        // A damaged array field is also recoverable. Count it as a skipped element.
+        guard values.contains(key), try !values.decodeNil(forKey: key) else { return nil }
+        return (try? values.decode([Element<Value>].self, forKey: key)) ?? [Element()]
     }
 
     public func encoded() -> Data {
@@ -49,7 +102,11 @@ public struct InkDocument: Codable, Equatable, Sendable {
     }
 
     public var pkDrawing: PKDrawing {
-        (try? PKDrawing(data: drawing)) ?? PKDrawing()
+        decodedDrawing ?? PKDrawing()
+    }
+
+    var decodedDrawing: PKDrawing? {
+        drawing.isEmpty ? PKDrawing() : try? PKDrawing(data: drawing)
     }
 
     /// Everything on the page: ink, pictures and typed text.
@@ -102,12 +159,13 @@ public enum InkMerge {
     }
 
     public static func merge(base: Data?, ours: Data, theirs: Data) -> Data? {
-        guard let ourDoc = InkDocument.decode(ours), let theirDoc = InkDocument.decode(theirs) else { return nil }
-        let baseStrokes = base.flatMap(InkDocument.decode)?.pkDrawing.strokes ?? []
-        let ourStrokes = ourDoc.pkDrawing.strokes
-        let theirStrokes = theirDoc.pkDrawing.strokes
+        guard let baseDoc = InkDocument.decode(base ?? Data()), let baseDrawing = baseDoc.decodedDrawing,
+              let ourDoc = InkDocument.decode(ours), let ourDrawing = ourDoc.decodedDrawing,
+              let theirDoc = InkDocument.decode(theirs), let theirDrawing = theirDoc.decodedDrawing else { return nil }
+        let ourStrokes = ourDrawing.strokes
+        let theirStrokes = theirDrawing.strokes
 
-        let baseKeys = Set(baseStrokes.map(key))
+        let baseKeys = Set(baseDrawing.strokes.map(key))
         let ourKeys = Set(ourStrokes.map(key))
         let theirKeys = Set(theirStrokes.map(key))
 
@@ -123,13 +181,14 @@ public enum InkMerge {
 
         var result = ourDoc
         result.drawing = PKDrawing(strokes: merged).dataRepresentation()
-        let images = mergeImages(base: base.flatMap(InkDocument.decode)?.images ?? [],
+        let images = mergeImages(base: baseDoc.images ?? [],
                                  ours: ourDoc.images ?? [], theirs: theirDoc.images ?? [])
         result.images = images.isEmpty ? nil : images
-        let texts = mergeTexts(base: base.flatMap(InkDocument.decode)?.texts ?? [],
+        let texts = mergeTexts(base: baseDoc.texts ?? [],
                                ours: ourDoc.texts ?? [], theirs: theirDoc.texts ?? [])
         result.texts = texts.isEmpty ? nil : texts
-        return result.encoded()
+        let encoded = result.encoded()
+        return encoded.isEmpty ? nil : encoded
     }
 
     /// Pictures merge like strokes, by id: added on either side kept, removed on either side gone.

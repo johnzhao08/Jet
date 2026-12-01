@@ -17,7 +17,7 @@ import PencilKit
 ///   text edits it; holding a finger on it and dragging moves it. The keyboard bar has Done and Delete.
 /// - Hand (toolbar): a finger, the Pencil or a mouse drag scrolls the page instead of writing. With
 ///   an attached mouse or trackpad, dragging with the secondary button scrolls it whatever the tool.
-struct InkCanvasRepresentable: UIViewControllerRepresentable {
+struct InkCanvasRepresentable: View {
     let model: InkNoteModel
     let root: URL
     /// Set when annotating a PDF: its pages go under the ink.
@@ -29,13 +29,26 @@ struct InkCanvasRepresentable: UIViewControllerRepresentable {
     /// The page zoom (`InkNoteModel.currentZoom`), which the magnifier menu changes.
     var zoom: CGFloat = 0
 
-    func makeUIViewController(context: Context) -> InkCanvasController {
-        InkCanvasController(model: model, root: root, tools: tools, pdf: pdf)
+    var body: some View {
+        Canvas(settings: self, isReadOnly: model.isReadOnly)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if model.isReadOnly { NoteReadOnlyBanner() }
+            }
     }
 
-    func updateUIViewController(_ controller: InkCanvasController, context: Context) {
-        controller.apply(generation: generation, paper: paper, showsToolPicker: showsToolPicker, tools: tools)
-        controller.apply(zoom: zoom)
+    private struct Canvas: UIViewControllerRepresentable {
+        let settings: InkCanvasRepresentable
+        let isReadOnly: Bool
+
+        func makeUIViewController(context: Context) -> InkCanvasController {
+            InkCanvasController(model: settings.model, root: settings.root, tools: settings.tools, pdf: settings.pdf)
+        }
+
+        func updateUIViewController(_ controller: InkCanvasController, context: Context) {
+            controller.apply(generation: settings.generation, paper: settings.paper,
+                             showsToolPicker: settings.showsToolPicker && !isReadOnly, tools: settings.tools)
+            controller.apply(zoom: settings.zoom)
+        }
     }
 }
 
@@ -98,6 +111,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private var keyboardObserver: NSObjectProtocol?
 
     private var appliedGeneration = -1
+    private var pendingToolEnd: Task<Void, Never>?
     private var paper = PaperStyle.lined
     private var pickerWanted = true
     private var laidOutWidth: CGFloat = 0
@@ -247,6 +261,11 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         model.beginAddingText = { [weak self] in self?.addTextCommand() }
         model.textsEdited = { [weak self] before, name in self?.textsEdited(before: before, name: name) }
         model.textDraftReloaded = { [weak self] draft in self?.textDraftReloaded(draft) }
+        model.drawingReloaded = { [weak self] in
+            guard let self else { return }
+            self.applyDrawing(generation: self.model.generation)
+            self.applyModeState()
+        }
     }
 
     deinit {
@@ -264,6 +283,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         stopPlacingText()
         model.drawingChanged(canvas.drawing)
         model.saveNow()
+        pendingToolEnd?.cancel()
+        model.finishUsingCanvasTool()
     }
 
     override func viewDidLayoutSubviews() {
@@ -347,18 +368,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             self.tools = tools
             rebuildToolPicker()
         }
-        if generation != appliedGeneration {
-            let reloaded = appliedGeneration >= 0
-            appliedGeneration = generation
-            if reloaded { dropStaleSnapshots() }
-            canvas.drawing = model.drawing
-            images = model.images
-            selectImage(nil)
-            pageContent.setImages(images)
-            refreshTexts()
-            pageHeight = 0
-            updateContentSize()
-        }
+        applyDrawing(generation: generation)
         if paper != self.paper {
             self.paper = paper
             updatePaper()
@@ -367,6 +377,21 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             pickerWanted = showsToolPicker
             if view.window != nil { showToolPicker(showsToolPicker) }
         }
+    }
+
+    private func applyDrawing(generation: Int) {
+        guard generation == model.generation, generation != appliedGeneration else { return }
+        let reloaded = appliedGeneration >= 0
+        appliedGeneration = generation
+        if reloaded { dropStaleSnapshots() }
+        canvas.drawing = model.drawing
+        images = model.images
+        selectImage(nil)
+        pageContent.setImages(images)
+        refreshTexts()
+        pageHeight = 0
+        updateContentSize()
+        applyModeState()
     }
 
     /// The note was replaced from disk (a sync). Undo steps and gestures under way hold the page as it
@@ -558,12 +583,12 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     /// Which gestures are live for the current mode.
     private func applyModeState() {
-        let inserting = mode == .insertSpace
-        let panning = mode == .pan
+        let inserting = !model.isReadOnly && mode == .insertSpace
+        let panning = model.isReadOnly || mode == .pan
         insertSpacePan.isEnabled = inserting
         // No ink while text is being placed or typed: a Pencil touch off the editor only finishes it.
         canvas.drawingGestureRecognizer.isEnabled = !inserting && !panning && !placingText && textEditor == nil
-        lassoWatcher.isEnabled = mode == .lasso
+        lassoWatcher.isEnabled = !model.isReadOnly && mode == .lasso
         // With the Hand nothing on the page can be picked up, and one finger, the Pencil or a mouse drag scrolls.
         imageLongPress.isEnabled = !panning
         let scroll = canvas.panGestureRecognizer
@@ -737,6 +762,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     /// Puts a picture in the middle of what's on screen, sized to fit comfortably, and selects it.
     private func insertImage(_ path: String, pixelSize: CGSize) {
+        guard !model.isReadOnly else { return }
         let zoom = max(canvas.zoomScale, 0.01)
         let visible = CGRect(x: canvas.contentOffset.x / zoom, y: max(0, canvas.contentOffset.y) / zoom,
                              width: canvas.bounds.width / zoom, height: canvas.bounds.height / zoom)
@@ -873,6 +899,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     /// The Add Text command: wait for a tap to place the text (again: stop waiting, or finish typing).
     private func addTextCommand() {
+        guard !model.isReadOnly else { return }
         if textEditor != nil {
             endTextEditing()
         } else if placingText {
@@ -948,6 +975,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     /// Opens an editor on `text`, or on new text at page point `point`.
     private func beginTextEditing(_ text: InkText?, at point: CGPoint) {
+        guard !model.isReadOnly else { return }
         endTextEditing()
         let editing: InkText
         if let text {
@@ -1171,9 +1199,23 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     }
 
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
+        pendingToolEnd?.cancel()
+        pendingToolEnd = nil
+        model.isUsingCanvasTool = true
         // Writing elsewhere puts the picture down, and finishes typed text.
         if selectedImageID != nil { selectImage(nil) }
         endTextEditing()
+    }
+
+    func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
+        // PencilKit delivers final pressure samples after tool-end and sometimes sends no drawing callback.
+        // shortcut: allow one second for that callback, revisit if PencilKit exposes a completion signal.
+        pendingToolEnd = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, let self else { return }
+            self.pendingToolEnd = nil
+            self.model.finishUsingCanvasTool()
+        }
     }
 
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {

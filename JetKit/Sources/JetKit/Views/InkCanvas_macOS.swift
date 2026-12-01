@@ -74,6 +74,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     private var thickness: InkThickness = .medium
     private var dark = false
     private var generation: Int?
+    private var strokeGeneration: Int?
 
     /// The stroke being written: the pointer readings so far, in page points, and what it is written with.
     private var samples: [InkSample] = []
@@ -153,6 +154,15 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         self.swatch = swatch
         self.thickness = thickness
         self.dark = dark
+        reconcileGeneration(generation)
+        if toolChanged {
+            if tool != .text { endTextEditing() }
+            refreshCursor()
+        }
+        layoutTextEditor()
+    }
+
+    private func reconcileGeneration(_ generation: Int) {
         if let previous = self.generation, previous != generation {
             // The note was replaced from disk (a sync), so what the history undoes no longer exists.
             history.removeAllActions()
@@ -161,11 +171,6 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
             textDrag = nil
         }
         self.generation = generation
-        if toolChanged {
-            if tool != .text { endTextEditing() }
-            refreshCursor()
-        }
-        layoutTextEditor()
     }
 
     // MARK: Undo and redo
@@ -173,11 +178,13 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     override var undoManager: UndoManager? { history }
 
     func undoLast() {
+        reconcileGeneration(model.generation)
         endTextEditing()
         if history.canUndo { history.undo() }
     }
 
     func redoLast() {
+        reconcileGeneration(model.generation)
         endTextEditing()
         if history.canRedo { history.redo() }
     }
@@ -402,7 +409,8 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     // MARK: Writing
 
     override func mouseDown(with event: NSEvent) {
-        if effectiveTool == .hand {
+        reconcileGeneration(model.generation)
+        if model.isReadOnly || effectiveTool == .hand {
             // Moving around only: no text editing or ink (choosing the Hand closed any open editor).
             window?.makeFirstResponder(self)
             beginPan(at: event.locationInWindow)
@@ -430,6 +438,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         activeSwatch = swatch
         activeThickness = thickness
         drawingBefore = model.drawing
+        strokeGeneration = model.generation
         if chosen == .eraser {
             samples = []
             lastEraserPoint = point.location
@@ -442,6 +451,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        reconcileGeneration(model.generation)
         if pan != nil {
             continuePan(event)
             return
@@ -475,6 +485,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
             endPan()
             return
         }
+        reconcileGeneration(model.generation)
         if let drag = textDrag {
             textDrag = nil
             if drag.moved {
@@ -488,11 +499,17 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
             }
             return
         }
-        guard let finished = activeTool, let before = drawingBefore else { return }
+        guard let finished = activeTool else { return }
+        let beforeGesture = drawingBefore
+        let sameGeneration = strokeGeneration == model.generation
         activeTool = nil
         drawingBefore = nil
+        strokeGeneration = nil
+        guard !model.isReadOnly else { clearPreview(); return }
         if finished == .eraser {
-            if model.drawing != before { record(from: before, to: model.drawing, name: "Erase") }
+            if sameGeneration, let beforeGesture, model.drawing != beforeGesture {
+                record(from: beforeGesture, to: model.drawing, name: "Erase")
+            }
             return
         }
         samples.append(sample(from: event))
@@ -501,6 +518,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
             clearPreview()
             return
         }
+        let before = model.drawing
         var after = before
         after.strokes.append(stroke)
         model.drawingChanged(after)
@@ -526,7 +544,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = sample(from: event).location
-        guard textEditor == nil, let text = model.text(at: point) else { return super.menu(for: event) }
+        guard !model.isReadOnly, textEditor == nil, let text = model.text(at: point) else { return super.menu(for: event) }
         let menu = NSMenu()
         let edit = NSMenuItem(title: "Edit Text", action: #selector(editTextFromMenu(_:)), keyEquivalent: "")
         edit.representedObject = text.id
@@ -786,44 +804,48 @@ struct InkSurfaceToolbar: ToolbarContent {
 
     var body: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
-            ForEach(InkSurfaceTool.allCases.filter { allowsText || $0 != .text }) { tool in
-                Button { model.surfaceTool = tool } label: {
-                    Label(tool.label, systemImage: tool.symbol)
-                        .symbolVariant(model.surfaceTool == tool ? .fill : .none)
-                }
-                .tint(model.surfaceTool == tool ? .accentColor : nil)
-                .help(tool.detail)
-                .accessibilityIdentifier(tool == .text ? "ink-add-text" : "ink-tool-\(tool.rawValue)")
-            }
-            Menu {
-                Picker("Colour", selection: swatch) {
-                    ForEach(InkSwatch.choices(for: model.surfaceTool)) { choice in
-                        Label { Text(choice.label) } icon: { Image(nsImage: dot(choice, size: 14)) }
-                            .tag(choice)
+            if model.isReadOnly {
+                Label(NoteReadOnlyBanner.message, systemImage: "exclamationmark.triangle")
+            } else {
+                ForEach(InkSurfaceTool.allCases.filter { allowsText || $0 != .text }) { tool in
+                    Button { model.surfaceTool = tool } label: {
+                        Label(tool.label, systemImage: tool.symbol)
+                            .symbolVariant(model.surfaceTool == tool ? .fill : .none)
                     }
+                    .tint(model.surfaceTool == tool ? .accentColor : nil)
+                    .help(tool.detail)
+                    .accessibilityIdentifier(tool == .text ? "ink-add-text" : "ink-tool-\(tool.rawValue)")
                 }
-                .pickerStyle(.inline)
-            } label: {
-                Label { Text("Colour") } icon: { Image(nsImage: dot(swatch.wrappedValue, size: 16)) }
-            }
-            .disabled(!model.surfaceTool.inks)
-            .help("Ink colour")
-            Menu {
-                Picker("Thickness", selection: $model.thickness) {
-                    ForEach(InkThickness.allCases) { Text($0.label).tag($0) }
+                Menu {
+                    Picker("Colour", selection: swatch) {
+                        ForEach(InkSwatch.choices(for: model.surfaceTool)) { choice in
+                            Label { Text(choice.label) } icon: { Image(nsImage: dot(choice, size: 14)) }
+                                .tag(choice)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Label { Text("Colour") } icon: { Image(nsImage: dot(swatch.wrappedValue, size: 16)) }
                 }
-                .pickerStyle(.inline)
-            } label: {
-                Label("Thickness", systemImage: "lineweight")
+                .disabled(!model.surfaceTool.inks)
+                .help("Ink colour")
+                Menu {
+                    Picker("Thickness", selection: $model.thickness) {
+                        ForEach(InkThickness.allCases) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.inline)
+                } label: {
+                    Label("Thickness", systemImage: "lineweight")
+                }
+                .disabled(!model.surfaceTool.inks)
+                .help("Pen and highlighter thickness")
+                Button { model.undo() } label: { Label("Undo", systemImage: "arrow.uturn.backward") }
+                    .disabled(!model.canUndo)
+                    .help("Undo the last stroke")
+                Button { model.redo() } label: { Label("Redo", systemImage: "arrow.uturn.forward") }
+                    .disabled(!model.canRedo)
+                    .help("Redo")
             }
-            .disabled(!model.surfaceTool.inks)
-            .help("Pen and highlighter thickness")
-            Button { model.undo() } label: { Label("Undo", systemImage: "arrow.uturn.backward") }
-                .disabled(!model.canUndo)
-                .help("Undo the last stroke")
-            Button { model.redo() } label: { Label("Redo", systemImage: "arrow.uturn.forward") }
-                .disabled(!model.canRedo)
-                .help("Redo")
         }
     }
 }

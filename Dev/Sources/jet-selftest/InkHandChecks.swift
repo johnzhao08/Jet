@@ -111,12 +111,37 @@ private final class PanRig {
     }
 }
 
+/// A note made by a newer Jet opens read-only and its bytes survive an edit attempt and a sync merge.
+private func checkNewerInkReadOnly(work: URL) {
+    print("12h. A handwritten note from a newer version of Jet is never rewritten or merged")
+    do {
+        let url = work.appendingPathComponent("Newer.ink")
+        var json = try JSONSerialization.jsonObject(with: InkDocument().encoded()) as? [String: Any] ?? [:]
+        json["version"] = 99
+        json["layers"] = [["kind": "future"]]
+        let bytes = try JSONSerialization.data(withJSONObject: json)
+        try bytes.write(to: url)
+        MainActor.assumeIsolated {
+            let model = InkNoteModel(url: url)
+            expect(model.isReadOnly, "a version 99 note opens read-only")
+            model.paper = .grid
+            model.saveNow()
+        }
+        expect((try? Data(contentsOf: url)) == bytes, "…and its file is unchanged after an edit attempt")
+        let ours = InkDocument(paper: .grid).encoded()
+        expect(InkMerge.merge(base: nil, ours: ours, theirs: bytes) == nil, "…and it is not merged automatically")
+    } catch {
+        expect(false, "newer ink check failed: \(error)")
+    }
+}
+
 func checkInkHand(work: URL) {
+    checkNewerInkReadOnly(work: work)
     print("12g. A right-button drag, or the Hand tool, moves the page around without writing")
     do {
         let url = work.appendingPathComponent("Hand.ink")
         try InkDocument().encoded().write(to: url)
-        MainActor.assumeIsolated {
+        try MainActor.assumeIsolated {
             let page = CGSize(width: 1000, height: 1200), viewport = CGSize(width: 400, height: 300)
             let centre = CGPoint(x: 200, y: 150)
 
@@ -211,6 +236,23 @@ func checkInkHand(work: URL) {
                 expect(menuTitles() == ["Edit Text", "Delete Text"], "…and the text's menu is still where the text now is (\(menuTitles()))")
                 expect(rig.model.texts.count == 1 && rig.model.texts.first?.text == "Typed on the page" && rig.model.drawing.strokes.isEmpty,
                        "…and the text and page are untouched")
+            }
+
+            // A sync can replace the drawing while the pen is down, before the view updates.
+            do {
+                let rig = PanRig(url: url, page: page, viewport: viewport, start: .zero, tool: .pen)
+                let start = rig.windowPoint(70, 80)
+                let end = rig.windowPoint(140, 85)
+                rig.window.sendEvent(rig.event(.leftMouseDown, at: start))
+                rig.window.sendEvent(rig.event(.leftMouseDragged, at: rig.windowPoint(100, 82)))
+                let disk = inkFile([stroke(y: 180, at: Date())])
+                try disk.write(to: url)
+                rig.model.reloadIfChangedOnDisk()
+                rig.window.sendEvent(rig.event(.leftMouseUp, at: end))
+                expect(rig.model.drawing.strokes.count == 2, "releasing the pen adds the stroke to the reloaded drawing")
+                rig.surface.undoLast()
+                expect(rig.model.drawing == InkDocument.decode(disk)?.pkDrawing,
+                       "undoing the stroke keeps the reloaded drawing")
             }
         }
     } catch {
