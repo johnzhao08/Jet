@@ -49,18 +49,26 @@ func checkGitHTTPSRedirects(work: URL, fixture: GitHTTPFixture, author: GitAutho
 
         let untrusted = try seededClient("https-untrusted", direct, commit: false)
         TestTrust.trustedCertificateSHA256 = []
+        func isTrustFailure(_ error: Error) -> Bool {
+            // libgit2's GIT_ECERTIFICATE message when the certificate callback declines to trust the peer.
+            error.localizedDescription.contains("untrusted connection")
+        }
         do {
             try untrusted.fetch(credentials: creds, approvedRemote: direct)
             expect(false, "HTTPS fetch refuses a self-signed certificate that is not pinned")
         } catch {
-            expect(true, "HTTPS fetch refuses a self-signed certificate that is not pinned")
+            expect(isTrustFailure(error),
+                   "HTTPS fetch refuses a self-signed certificate that is not pinned with a trust error (\(error.localizedDescription))")
         }
-        TestTrust.trustedCertificateSHA256 = ["00" + String(fixture.certificateSHA256.dropFirst(2))]
+        var wrongPin = Array(fixture.certificateSHA256)
+        wrongPin[1] = wrongPin[1] == "0" ? "1" : "0"  // flip the lowest bit of the first digest byte
+        TestTrust.trustedCertificateSHA256 = [String(wrongPin)]
         do {
             try untrusted.fetch(credentials: creds, approvedRemote: direct)
             expect(false, "HTTPS fetch refuses a certificate whose fingerprint differs from the pin")
         } catch {
-            expect(true, "HTTPS fetch refuses a certificate whose fingerprint differs from the pin")
+            expect(isTrustFailure(error),
+                   "HTTPS fetch refuses a certificate whose fingerprint differs from the pin with a trust error (\(error.localizedDescription))")
         }
         TestTrust.trustedCertificateSHA256 = [fixture.certificateSHA256]
 
