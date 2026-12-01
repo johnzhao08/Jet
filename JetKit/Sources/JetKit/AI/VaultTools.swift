@@ -212,7 +212,8 @@ public struct VaultTools {
     }
 
     private func markdownPath(_ relative: String, addingExtension: Bool = false) throws -> String {
-        if addingExtension, (relative as NSString).pathExtension.isEmpty { return relative + ".md" }
+        // Titles like "Dr. Smith" or "v1.2 plan" have a dot but no known file type, so they still get ".md".
+        if addingExtension, FileKind(path: relative) == .other { return relative + ".md" }
         guard FileKind(path: relative) == .markdown else {
             throw Failure("“\(relative)” isn't a Markdown note; only Markdown notes can be changed.")
         }

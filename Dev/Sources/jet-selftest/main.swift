@@ -443,6 +443,14 @@ do {
     expect(call("create_note", ["path": "New.pdf", "content": "text"]).text.contains("only Markdown")
            && !fm.fileExists(atPath: vault.appendingPathComponent("New.pdf.md").path),
            "create refuses an explicit non-Markdown extension")
+    for title in ["Dr. Smith", "Meeting 11.30", "v1.2 plan"] {
+        expect(!call("create_note", ["path": title, "content": "x"]).error
+               && fm.fileExists(atPath: vault.appendingPathComponent(title + ".md").path),
+               "create_note adds .md to the dotted title \(title)")
+    }
+    expect(!call("append_to_note", ["path": "Dr. Jones", "text": "hi"]).error
+           && fm.fileExists(atPath: vault.appendingPathComponent("Dr. Jones.md").path),
+           "append_to_note adds .md to a dotted title")
     expect(call("move_note", ["path": "Sketch", "destination": "Moved.ink"]).text.contains("only Markdown")
            && call("move_note", ["path": "Ideas", "destination": "Ideas.pdf"]).text.contains("only Markdown"),
            "move refuses a non-Markdown source or destination")
