@@ -756,6 +756,35 @@ final class NoteSafetyTests: XCTestCase {
     }
 
     @MainActor
+    func testSavedTextDraftSurvivesFileMovedAwayAndBackWithSameBytes() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.ink")
+            let moved = root.appendingPathComponent("Moved.ink")
+            let boxA = InkText(id: "a", text: "A old", origin: .zero, width: 160)
+            try InkDocument(paper: .grid, texts: [boxA]).encoded().write(to: url)
+            let note = InkNoteModel(url: url, location: loc(root, "Note.ink"))
+            var typed = boxA
+            typed.text = "A new"
+            note.updateTextDraft(typed)
+            XCTAssertEqual(note.saveNow(), .clean)
+            let savedBytes = try Data(contentsOf: url)
+            try FileManager.default.moveItem(at: url, to: moved)
+            note.reloadIfChangedOnDisk()
+            XCTAssertFalse(note.isEditable)
+            note.updateTextDraft(nil)
+            try FileManager.default.moveItem(at: moved, to: url)
+            XCTAssertEqual(try Data(contentsOf: url), savedBytes)
+            note.reloadIfChangedOnDisk()
+            XCTAssertTrue(note.isEditable)
+            note.updateTextDraft(InkText(id: "b", text: "B new", origin: CGPoint(x: 0, y: 80), width: 160))
+            XCTAssertEqual(note.saveNow(), .clean)
+            let onDisk = try XCTUnwrap(InkDocument.decodeRecoveringElements(try Data(contentsOf: url)))
+            XCTAssertEqual((onDisk.texts ?? []).first { $0.id == "a" }?.text, "A new")
+            XCTAssertEqual((onDisk.texts ?? []).first { $0.id == "b" }?.text, "B new")
+        }
+    }
+
+    @MainActor
     func testCleanEditorWhoseNoteIsDeletedBecomesGoneAndRecovers() throws {
         try withDirectory { root in
             let url = root.appendingPathComponent("Note.md")

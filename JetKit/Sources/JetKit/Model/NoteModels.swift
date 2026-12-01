@@ -447,7 +447,10 @@ public final class InkNoteModel: NoteEditor {
         // and the last saved page stays on screen. Rechecked on every reload, so a brief gap recovers.
         let gone = data == nil && storage.base != .absent
         missingOnDisk = gone
-        if gone && !force { return }
+        if gone && !force {
+            foldSavedTextDraft()
+            return
+        }
         let source = gone ? storage.baseData : data
         guard force || isReadOnly || FileBase.of(source) != storage.base else { return }
         let document = InkDocument.decodeRecoveringElements(source ?? Data())
@@ -463,6 +466,17 @@ public final class InkNoteModel: NoteEditor {
         generation += 1
         reconcileTextDraft()
         drawingReloaded()
+    }
+
+    /// The note went missing with nothing waiting to save, so an open text draft was already written.
+    /// Edits are refused from now on, which would orphan the draft (the editor's close can't clear it)
+    /// and let a later draft overwrite the saved wording; so it moves into `texts`, as saving would
+    /// write it. Nothing is scheduled and the base and dirty state stay as they are.
+    private func foldSavedTextDraft() {
+        guard !dirty, textDraft != nil else { return }
+        texts = textsForSaving
+        textDraft = nil
+        editingTextID = nil
     }
 
     /// After a reload, the file is the truth for the open editor's text too: a reload only happens
