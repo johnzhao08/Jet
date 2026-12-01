@@ -166,4 +166,25 @@ extension VaultSession {
         let name = "." + (path as NSString).lastPathComponent + ".ink"
         return folder.isEmpty ? name : folder + "/" + name
     }
+
+    /// For a path made by `annotationsPath(for:)`, the PDF (or image) it annotates; nil for any other path.
+    nonisolated static func annotatedDocumentPath(for path: String) -> String? {
+        guard visibleAnnotationsPath(for: path) != nil else { return nil }
+        let name = (path as NSString).lastPathComponent
+        let original = String(name.dropFirst().dropLast(4))
+        let folder = (path as NSString).deletingLastPathComponent
+        return folder.isEmpty ? original : folder + "/" + original
+    }
+
+    /// For a path made by `annotationsPath(for:)`, the visible `Name.ink` beside it (annotations of
+    /// `Name.pdf`), where a stranded copy of them can be written; nil for any other path.
+    nonisolated static func visibleAnnotationsPath(for path: String) -> String? {
+        let name = (path as NSString).lastPathComponent
+        guard name.hasPrefix("."), name.hasSuffix(".ink"), name.count > 5 else { return nil }
+        let original = String(name.dropFirst().dropLast(4))
+        guard !original.hasPrefix("."), !(original as NSString).pathExtension.isEmpty else { return nil }
+        let visible = (original as NSString).deletingPathExtension + ".ink"
+        let folder = (path as NSString).deletingLastPathComponent
+        return folder.isEmpty ? visible : folder + "/" + visible
+    }
 }

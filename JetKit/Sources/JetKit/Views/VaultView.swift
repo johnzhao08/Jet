@@ -92,6 +92,18 @@ struct VaultView: View {
                 .background(.bar)
             }
         }
+        .alert(
+            "Kept unsaved changes",
+            isPresented: Binding(get: { session.asksAboutStrandedRecords }, set: { if !$0 { session.asksAboutStrandedRecords = false } })
+        ) {
+            Button("Restore as New Notes") { session.restoreStrandedRecords() }
+            Button("Discard", role: .destructive) { session.discardStrandedRecords() }
+            Button("Later", role: .cancel) {}
+        } message: {
+            let count = session.strandedRecords.count
+            Text("Jet kept unsaved changes to \(count) note\(count == 1 ? "" : "s") that were moved or deleted.")
+        }
+        .task { session.refreshStrandedRecords() }
         .sheet(isPresented: $showSyncSettings) { SyncSettingsView(session: session) }
         .sheet(isPresented: $showQuickOpen) { QuickOpenView(session: session) }
         .sheet(isPresented: $session.showCommandPalette, onDismiss: {

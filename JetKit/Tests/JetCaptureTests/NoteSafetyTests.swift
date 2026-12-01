@@ -902,6 +902,64 @@ final class NoteSafetyTests: XCTestCase {
         return VaultSession(ref: VaultRef(name: "Test", location: root.path))
     }
 
+    @MainActor
+    func testDeletingNoteWithPendingEditKeepsItDeleted() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let url = root.appendingPathComponent("Note.md")
+            try Data("Before".utf8).write(to: url)
+            let note = MarkdownNoteModel(url: url, location: session.location(for: "Note.md"))
+            let id = session.register(note)
+            note.text = "Pending"
+            session.delete("Note.md")
+            note.saveNow()  // the editor closing
+            session.unregisterEditor(id)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            XCTAssertFalse(note.hasUnsavedChanges)
+
+            // Also with a failing save in flight: nothing is left in recovery.
+            try Data("Again".utf8).write(to: url)
+            let other = MarkdownNoteModel(url: url, location: session.location(for: "Note.md"))
+            _ = session.register(other)
+            other.text = "Unsaved"
+            readOnlyDirectory(root) { other.saveNow() }
+            XCTAssertEqual(recoveryFiles().count, 1)
+            session.delete("Note.md")
+            XCTAssertEqual(recoveryFiles().count, 0)
+            other.saveNow()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        }
+    }
+
+    @MainActor
+    func testRenameIsRefusedWhenFlushFailsAndNothingIsLost() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let url = root.appendingPathComponent("Note.md")
+            try Data("Before".utf8).write(to: url)
+            let note = MarkdownNoteModel(url: url, location: session.location(for: "Note.md"))
+            _ = session.register(note)
+            note.text = "Pending"
+            var refused = false
+            readOnlyDirectory(root) {
+                session.rename("Note.md", to: "Renamed")
+                refused = session.fileOperationError != nil
+            }
+            XCTAssertTrue(refused)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("Renamed.md").path))
+            XCTAssertEqual(note.text, "Pending")
+            XCTAssertTrue(note.hasUnsavedChanges)
+            XCTAssertEqual(recoveryFiles().count, 1)
+            // Once saving works the rename goes through with the edit saved first.
+            session.fileOperationError = nil
+            session.rename("Note.md", to: "Renamed")
+            XCTAssertNil(session.fileOperationError)
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Renamed.md")), Data("Pending".utf8))
+            XCTAssertEqual(recoveryFiles().count, 0)
+        }
+    }
+
     // MARK: Editor lifecycle
 
     @MainActor
@@ -912,6 +970,109 @@ final class NoteSafetyTests: XCTestCase {
         if !FileManager.default.fileExists(atPath: url.path) { try Data(content.utf8).write(to: url) }
         let model = MarkdownNoteModel(url: url, location: session.location(for: name))
         return (model, session.register(model))
+    }
+
+    @MainActor
+    func testFailedDeleteKeepsOpenEditorAndItsEdit() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let (note, _) = try openNote(session, root, "Note.md")
+            note.text = "P"
+            readOnlyDirectory(root) { session.delete("Note.md") }
+            XCTAssertNotNil(session.fileOperationError)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("Note.md").path))
+            XCTAssertEqual(note.text, "P")
+            XCTAssertTrue(note.hasUnsavedChanges)
+            XCTAssertEqual(note.saveNow(), .clean)
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Note.md")), Data("P".utf8))
+        }
+    }
+
+    @MainActor
+    func testDeleteTreatsAnUninspectablePathAsNotRemoved() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let (note, _) = try openNote(session, root, "Sub/Note.md")
+            note.text = "P"
+            let folder = root.appendingPathComponent("Sub")
+            chmod(folder.path, 0o600)
+            defer { chmod(folder.path, 0o755) }
+            XCTAssertEqual(note.saveNow(), .protected)
+            XCTAssertEqual(recoveryFiles().count, 1)
+            session.delete("Sub/Note.md")
+            XCTAssertNotNil(session.fileOperationError)
+            XCTAssertEqual(recoveryFiles().count, 1)
+            XCTAssertEqual(note.text, "P")
+            XCTAssertTrue(note.hasUnsavedChanges)
+            chmod(folder.path, 0o755)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("Note.md").path))
+            XCTAssertEqual(note.saveNow(), .clean)
+            XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("Note.md")), Data("P".utf8))
+        }
+    }
+
+    @MainActor
+    func testFailedDeleteKeepsTheRecordOfAFailedSave() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let (note, _) = try openNote(session, root, "Note.md")
+            note.text = "P"
+            readOnlyDirectory(root) {
+                XCTAssertEqual(note.saveNow(), .protected)
+                session.delete("Note.md")
+            }
+            XCTAssertNotNil(session.fileOperationError)
+            XCTAssertEqual(recoveryFiles().count, 1)
+            XCTAssertTrue(note.hasUnsavedChanges)
+        }
+    }
+
+    @MainActor
+    func testSuccessfulDeleteDetachesEditorAndDropsRecord() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let (note, _) = try openNote(session, root, "Note.md")
+            note.text = "P"
+            readOnlyDirectory(root) { XCTAssertEqual(note.saveNow(), .protected) }
+            XCTAssertEqual(recoveryFiles().count, 1)
+            session.delete("Note.md")
+            XCTAssertNil(session.fileOperationError)
+            XCTAssertEqual(recoveryFiles().count, 0)
+            XCTAssertFalse(note.hasUnsavedChanges)
+            XCTAssertEqual(note.saveNow(), .clean)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("Note.md").path))
+        }
+    }
+
+    @MainActor
+    func testPartialFolderDeleteOnlyClearsWhatWasRemoved() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let (a, _) = try openNote(session, root, "F/A.md")
+            let (b, _) = try openNote(session, root, "F/B.md")
+            a.text = "edit A"
+            b.text = "edit B"
+            readOnlyDirectory(root.appendingPathComponent("F")) {
+                a.saveNow()
+                b.saveNow()
+            }
+            XCTAssertEqual(recoveryFiles().count, 2)
+            let saved = VaultSession.removeItem
+            VaultSession.removeItem = { url in
+                try FileManager.default.removeItem(at: url.appendingPathComponent("A.md"))
+                throw CocoaError(.fileWriteUnknown)
+            }
+            defer { VaultSession.removeItem = saved }
+            session.delete("F")
+            XCTAssertNotNil(session.fileOperationError)
+            XCTAssertFalse(a.hasUnsavedChanges)
+            XCTAssertTrue(b.hasUnsavedChanges)
+            XCTAssertEqual(NoteRecovery.records(vaultID: session.ref.id).map(\.relativePath), ["F/B.md"])
+            XCTAssertEqual(a.saveNow(), .clean)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("F/A.md").path))
+            XCTAssertEqual(b.saveNow(), .clean)
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("F/B.md")), Data("edit B".utf8))
+        }
     }
 
     @MainActor
@@ -1041,6 +1202,305 @@ final class NoteSafetyTests: XCTestCase {
             XCTAssertEqual(NoteRecovery.records(vaultID: session.ref.id).map(\.id), [offered])
             XCTAssertEqual(first.saveNow(), .clean)
             XCTAssertEqual(try Data(contentsOf: url), Data("Draft".utf8))
+        }
+    }
+
+    @MainActor
+    func testRenameCarriesAnUnclaimedRecordAlong() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let url = root.appendingPathComponent("Note.md")
+            try Data("Before".utf8).write(to: url)
+            var note: MarkdownNoteModel? = MarkdownNoteModel(url: url, location: session.location(for: "Note.md"))
+            note?.text = "Draft"
+            readOnlyDirectory(root) { note?.saveNow() }
+            note = nil
+            session.rename("Note.md", to: "Renamed")
+            XCTAssertNil(session.fileOperationError)
+            XCTAssertEqual(NoteRecovery.records(vaultID: session.ref.id).map(\.relativePath), ["Renamed.md"])
+            let renamed = root.appendingPathComponent("Renamed.md")
+            let reopened = MarkdownNoteModel(url: renamed, location: session.location(for: "Renamed.md"))
+            _ = session.editorAppeared(reopened)
+            XCTAssertNotNil(reopened.recoveryOffer)
+            reopened.restoreRecovery(claimed: session.claimedRecordIDs)
+            XCTAssertEqual(try Data(contentsOf: renamed), Data("Draft".utf8))
+            XCTAssertEqual(recoveryFiles().count, 0)
+        }
+    }
+
+    @MainActor
+    func testStrandedRecordRestoresAsNewNoteWithoutOverwriting() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let record = RecoveryRecord(id: UUID(), vaultID: session.ref.id, relativePath: "Folder/Gone.md",
+                                        base: .of(Data("x".utf8)), content: Data("Kept".utf8), reason: "test")
+            try NoteRecovery.store(record)
+            session.refreshStrandedRecords()
+            XCTAssertEqual(session.strandedRecords.count, 1)
+            XCTAssertTrue(session.asksAboutStrandedRecords)
+            session.restoreStrandedRecords()
+            let names = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("Folder").path)
+            XCTAssertEqual(names.count, 1)
+            XCTAssertTrue(names[0].hasPrefix("Gone (recovered "))
+            XCTAssertTrue(names[0].hasSuffix(").md"))
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Folder/" + names[0])), Data("Kept".utf8))
+            XCTAssertTrue(session.strandedRecords.isEmpty)
+            XCTAssertEqual(recoveryFiles().count, 0)
+        }
+    }
+
+    @MainActor
+    func testStrandedAnnotationRecordRestoresAsVisibleInkFile() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            try FileManager.default.createDirectory(at: root.appendingPathComponent("Docs"), withIntermediateDirectories: true)
+            let pdf = root.appendingPathComponent("Docs/Report.pdf")
+            let sidecar = root.appendingPathComponent("Docs/.Report.pdf.ink")
+            try Data("%PDF".utf8).write(to: pdf)
+            try InkDocument().encoded().write(to: sidecar)
+            let note = InkNoteModel(url: sidecar, location: session.location(for: "Docs/.Report.pdf.ink"))
+            XCTAssertNotNil(note.addText("Margin note", at: .zero))
+            readOnlyDirectory(root.appendingPathComponent("Docs")) { note.saveNow() }
+            XCTAssertEqual(recoveryFiles().count, 1)
+            try FileManager.default.removeItem(at: pdf)
+            try FileManager.default.removeItem(at: sidecar)
+            note.detach()
+
+            session.refreshStrandedRecords()
+            XCTAssertEqual(session.strandedRecords.count, 1)
+            session.restoreStrandedRecords()
+            XCTAssertNil(session.fileOperationError)
+            let names = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("Docs").path)
+            XCTAssertEqual(names.count, 1)
+            XCTAssertTrue(names[0].hasPrefix("Report (recovered annotations "), names[0])
+            XCTAssertTrue(names[0].hasSuffix(").ink"))
+            let restored = try Data(contentsOf: root.appendingPathComponent("Docs/" + names[0]))
+            XCTAssertEqual(InkDocument.decode(restored)?.texts?.map(\.text), ["Margin note"])
+            XCTAssertEqual(recoveryFiles().count, 0)
+        }
+    }
+
+    @MainActor
+    func testFailedFirstAnnotationSaveIsStrandedOnceThePDFIsGone() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            try FileManager.default.createDirectory(at: root.appendingPathComponent("Docs"), withIntermediateDirectories: true)
+            let pdf = root.appendingPathComponent("Docs/Report.pdf")
+            try Data("%PDF".utf8).write(to: pdf)
+            let note = InkNoteModel(url: root.appendingPathComponent("Docs/.Report.pdf.ink"),
+                                    location: session.location(for: "Docs/.Report.pdf.ink"))
+            XCTAssertNotNil(note.addText("First margin", at: .zero))
+            readOnlyDirectory(root.appendingPathComponent("Docs")) { note.saveNow() }
+            let records = NoteRecovery.records(vaultID: session.ref.id)
+            XCTAssertEqual(records.map(\.base), [.absent])
+            note.detach()
+
+            session.refreshStrandedRecords()
+            XCTAssertTrue(session.strandedRecords.isEmpty)
+            try FileManager.default.removeItem(at: pdf)
+            session.refreshStrandedRecords()
+            XCTAssertEqual(session.strandedRecords.map(\.id), records.map(\.id))
+            session.restoreStrandedRecords()
+            let names = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("Docs").path)
+            XCTAssertEqual(names.count, 1)
+            XCTAssertTrue(names[0].hasPrefix("Report (recovered annotations "), names[0])
+            let restored = try Data(contentsOf: root.appendingPathComponent("Docs/" + names[0]))
+            XCTAssertEqual(InkDocument.decode(restored)?.texts?.map(\.text), ["First margin"])
+            XCTAssertEqual(recoveryFiles().count, 0)
+        }
+    }
+
+    @MainActor
+    func testSidecarLeftBehindByAnExternalMoveIsStranded() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let pdf = root.appendingPathComponent("Report.pdf")
+            let sidecar = root.appendingPathComponent(".Report.pdf.ink")
+            try Data("%PDF".utf8).write(to: pdf)
+            try InkDocument().encoded().write(to: sidecar)
+            let note = InkNoteModel(url: sidecar, location: session.location(for: "\(".Report.pdf.ink")"))
+            XCTAssertNotNil(note.addText("Kept", at: .zero))
+            readOnlyDirectory(root) { note.saveNow() }
+            note.detach()
+            session.refreshStrandedRecords()
+            XCTAssertTrue(session.strandedRecords.isEmpty)
+            // The PDF is moved away outside Jet; its hidden sidecar stays where it was.
+            try FileManager.default.moveItem(at: pdf, to: root.appendingPathComponent("Moved.pdf"))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: sidecar.path))
+            session.refreshStrandedRecords()
+            XCTAssertEqual(session.strandedRecords.map(\.relativePath), [".Report.pdf.ink"])
+        }
+    }
+
+    @MainActor
+    func testFailedPDFDeleteKeepsItsAnnotations() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let pdf = root.appendingPathComponent("Report.pdf")
+            let sidecar = root.appendingPathComponent(".Report.pdf.ink")
+            try Data("%PDF".utf8).write(to: pdf)
+            try InkDocument().encoded().write(to: sidecar)
+            let saved = VaultSession.removeItem
+            VaultSession.removeItem = { url in
+                if url.lastPathComponent == "Report.pdf" { throw CocoaError(.fileWriteNoPermission) }
+                try FileManager.default.removeItem(at: url)
+            }
+            defer { VaultSession.removeItem = saved }
+            session.delete("Report.pdf")
+            XCTAssertNotNil(session.fileOperationError)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: pdf.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: sidecar.path))
+            // When the PDF does go, its annotations go with it.
+            VaultSession.removeItem = saved
+            session.delete("Report.pdf")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: pdf.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: sidecar.path))
+        }
+    }
+
+    // MARK: Close, forget and quit
+
+    @MainActor
+    private func unprotectedNote(_ session: VaultSession, _ root: URL, _ body: (MarkdownNoteModel) throws -> Void) throws {
+        let (note, _) = try openNote(session, root, "Note.md")
+        note.text = "Edit"
+        try FileManager.default.createDirectory(at: recoveryBase, withIntermediateDirectories: true)
+        let folders: [URL] = [recoveryBase!] + ((try? FileManager.default.contentsOfDirectory(
+            at: recoveryBase, includingPropertiesForKeys: nil)) ?? [])
+        for folder in folders { chmod(folder.path, 0o500) }
+        defer { for folder in folders { chmod(folder.path, 0o700) } }
+        try readOnlyDirectory(root) {
+            XCTAssertEqual(note.saveNow(), .unprotected)
+            try body(note)
+        }
+    }
+
+    @MainActor
+    func testClosingAndForgettingAVaultAreRefusedWhileAnEditIsUnprotected() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let app = AppModel()
+            let savedVaults = app.vaults
+            app.vaults.append(session.ref)
+            app.session = session
+            defer { app.vaults = savedVaults }
+            let kept = RecoveryRecord(id: UUID(), vaultID: session.ref.id, relativePath: "Other.md", base: .absent,
+                                      content: Data("kept".utf8), reason: "test")
+            try NoteRecovery.store(kept)
+            let vaultFolder = recoveryBase.appendingPathComponent(session.ref.id.uuidString)
+            try unprotectedNote(session, root) { note in
+                XCTAssertFalse(app.closeVault())
+                XCTAssertNotNil(session.fileOperationError)
+                XCTAssertNotNil(app.session)
+                app.forget(session.ref, deleteFiles: false)
+                XCTAssertTrue(app.vaults.contains(session.ref))
+                XCTAssertNotNil(app.session)
+                note.discardChanges()
+            }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: vaultFolder.path))
+            app.forget(session.ref, deleteFiles: false)
+            XCTAssertNil(app.session)
+            XCTAssertFalse(app.vaults.contains(session.ref))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: vaultFolder.path))
+        }
+    }
+
+    @MainActor
+    func testRefusedVaultSwitchStopsFinderAndLinkOpens() throws {
+        try withDirectory { rootA in
+            try withDirectory { rootB in
+                let sessionA = try makeSession(rootA)
+                let sessionB = try makeSession(rootB)
+                for root in [rootA, rootB] {
+                    try FileManager.default.createDirectory(at: root.appendingPathComponent("Daily"), withIntermediateDirectories: true)
+                    try Data("x".utf8).write(to: root.appendingPathComponent("Daily/Today.md"))
+                }
+                let app = AppModel()
+                let savedVaults = app.vaults
+                app.vaults = [sessionA.ref, sessionB.ref]
+                app.session = sessionA
+                defer { app.vaults = savedVaults }
+                sessionA.selection = "Note.md"
+                try unprotectedNote(sessionA, rootA) { note in
+                    app.receive([rootB.appendingPathComponent("Daily/Today.md")])
+                    XCTAssertTrue(app.session === sessionA)
+                    XCTAssertEqual(sessionA.selection, "Note.md")
+                    app.openFromLink(vault: sessionB.ref.id, path: "Daily/Today.md")
+                    XCTAssertTrue(app.session === sessionA)
+                    XCTAssertEqual(sessionA.selection, "Note.md")
+                    XCTAssertFalse(app.open(sessionB.ref))
+                    XCTAssertTrue(app.open(sessionA.ref))
+                    XCTAssertTrue(app.session === sessionA)
+                    XCTAssertEqual(sessionA.protectEdits(), ["Note.md"])
+                    note.discardChanges()
+                }
+                XCTAssertTrue(app.open(sessionB.ref))
+                XCTAssertTrue(app.session !== sessionA)
+            }
+        }
+    }
+
+    @MainActor
+    func testQuitCheckListsUnprotectedNotesUntilDiscarded() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let app = AppModel()
+            app.session = session
+            AppLifecycle.shared.connect(app)
+            defer { AppLifecycle.shared.protectEdits = { [] } }
+            XCTAssertTrue(AppLifecycle.shared.protectEdits().isEmpty)
+            try unprotectedNote(session, root) { note in
+                XCTAssertEqual(AppLifecycle.shared.protectEdits(), ["Note.md"])
+                note.discardChanges()
+                XCTAssertTrue(AppLifecycle.shared.protectEdits().isEmpty)
+            }
+        }
+    }
+
+    @MainActor
+    func testCaseOnlyRenameStillOffersTheRecordAndIsNotStranded() throws {
+        try withDirectory { root in
+            let values = try root.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+            try XCTSkipIf(values.volumeSupportsCaseSensitiveNames != false, "volume is case-sensitive")
+            let session = try makeSession(root)
+            let old = root.appendingPathComponent("Note.md")
+            try Data("Before".utf8).write(to: old)
+            let editor = MarkdownNoteModel(url: old, location: session.location(for: "Note.md"))
+            editor.text = "Draft"
+            readOnlyDirectory(root) { editor.saveNow() }
+            XCTAssertEqual(recoveryFiles().count, 1)
+
+            let renamed = root.appendingPathComponent("note.md")
+            try FileManager.default.moveItem(at: old, to: renamed)
+            session.refreshStrandedRecords()
+            XCTAssertTrue(session.strandedRecords.isEmpty)
+            let reopened = MarkdownNoteModel(url: renamed, location: session.location(for: "note.md"))
+            reopened.checkForRecovery()
+            XCTAssertEqual(reopened.recoveryOffer?.id, editor.recordID)
+        }
+    }
+
+    @MainActor
+    func testPartialDeleteKeepsRecordOfChildThatWasUninspectableBefore() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let sub = root.appendingPathComponent("F/Sub")
+            try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+            let record = RecoveryRecord(id: UUID(), vaultID: session.ref.id, relativePath: "F/Sub/Gone.md", base: .absent,
+                                        content: Data("edit".utf8), reason: "test")
+            try NoteRecovery.store(record)
+            chmod(sub.path, 0o000)
+            defer { chmod(sub.path, 0o755) }
+            let saved = VaultSession.removeItem
+            VaultSession.removeItem = { _ in
+                chmod(sub.path, 0o755)
+                throw CocoaError(.fileWriteUnknown)
+            }
+            defer { VaultSession.removeItem = saved }
+            session.delete("F")
+            XCTAssertNotNil(session.fileOperationError)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("F").path))
+            XCTAssertEqual(NoteRecovery.records(vaultID: session.ref.id).map(\.id), [record.id])
         }
     }
 

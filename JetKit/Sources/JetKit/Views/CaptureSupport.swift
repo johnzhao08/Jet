@@ -61,7 +61,7 @@ extension AppModel {
         guard JetLink.isSafeVaultPath(path) else { return }
         if let vault, session?.ref.id != vault {
             guard let ref = vaults.first(where: { $0.id == vault }) else { return }
-            open(ref)
+            guard open(ref) else { return }
         }
         guard let session, (try? session.root.vaultFile(path)) != nil, session.exists(path), !session.isDirectory(path) else { return }
         session.selection = path
