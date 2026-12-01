@@ -344,12 +344,16 @@ public final class InkNoteModel: NoteEditor {
 
     /// Takes over an unsaved edit from another editor (a closed window, or a recovery record) as this
     /// editor's own unsaved change.
-    public func adopt(_ edit: PendingEdit) {
-        guard !detached, !isReadOnly, apply(edit.content) else { return }
+    public func adopt(_ edit: PendingEdit) { _ = tryAdopt(edit) }
+
+    /// `adopt`, reporting whether the edit was taken. Nothing changes when it was refused.
+    private func tryAdopt(_ edit: PendingEdit) -> Bool {
+        guard !detached, !isReadOnly, apply(edit.content) else { return false }
         storage.base = edit.base
         storage.recordID = edit.recordID
         storage.recordCreated = edit.created
         scheduleSave()
+        return true
     }
 
     /// The content as a document this version can show and write back whole: strict decoding refuses a
@@ -390,10 +394,9 @@ public final class InkNoteModel: NoteEditor {
             recoveryOffers.removeAll { $0.id == offer.id }
             return
         }
-        guard Self.restorable(record.content) != nil else { return }
+        guard tryAdopt(PendingEdit(content: record.content, base: record.base, recordID: record.id,
+                                   relativePath: record.relativePath, created: record.created)) else { return }
         recoveryOffers.removeAll { $0.id == offer.id }
-        adopt(PendingEdit(content: record.content, base: record.base, recordID: record.id,
-                          relativePath: record.relativePath, created: record.created))
         saveNow()
     }
 
