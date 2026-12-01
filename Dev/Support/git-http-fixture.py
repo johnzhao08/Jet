@@ -1,18 +1,39 @@
 """Loopback-only smart HTTP transport for the Git sync self-test."""
 
+import base64
+import json
 import os
 import subprocess
 import sys
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 
+# Repositories named "private-*" require Basic auth jet:secret. "/old/<repo>" redirects to "/<repo>" on the
+# same host; "/away/<repo>" redirects to the other server (127.0.0.1 vs localhost, a different host).
+# "/__log" returns one JSON line per request so a test can see which server received an Authorization header.
+USER_PASS = "jet:secret"
+log = []
+log_lock = threading.Lock()
+ports = {}
+
+
 class GitHandler(BaseHTTPRequestHandler):
+    name = ""
+
     def do_GET(self):
         self.serve_git()
 
     def do_POST(self):
         self.serve_git()
+
+    def reply(self, status, headers=()):
+        self.send_response(status)
+        for key, value in headers:
+            self.send_header(key, value)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def serve_git(self):
         if self.headers.get("Transfer-Encoding") == "chunked":
@@ -26,6 +47,27 @@ class GitHandler(BaseHTTPRequestHandler):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
 
         target = urlsplit(self.path)
+        auth = self.headers.get("Authorization")
+        if target.path == "/__log":
+            with log_lock:
+                payload = "\n".join(json.dumps(entry) for entry in log).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        with log_lock:
+            log.append({"server": self.name, "method": self.command, "path": target.path, "auth": auth is not None})
+        query = "?" + target.query if target.query else ""
+        for prefix, base in (("/old/", ""), ("/away/", "http://localhost:%d" % ports["other"])):
+            if target.path.startswith(prefix):
+                self.reply(308, [("Location", base + "/" + target.path[len(prefix):] + query)])
+                return
+        if os.path.basename(target.path.split(".git")[0]).startswith("private-"):
+            expected = "Basic " + base64.b64encode(USER_PASS.encode()).decode()
+            if auth != expected:
+                self.reply(401, [("WWW-Authenticate", 'Basic realm="jet"')])
+                return
         env = dict(
             os.environ,
             GIT_PROJECT_ROOT=sys.argv[1],
@@ -55,6 +97,18 @@ class GitHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-with ThreadingHTTPServer(("127.0.0.1", 0), GitHandler) as server:
-    print(server.server_port, flush=True)
-    server.serve_forever()
+class NumericHandler(GitHandler):
+    name = "numeric"
+
+
+class LocalhostHandler(GitHandler):
+    name = "localhost"
+
+
+numeric = ThreadingHTTPServer(("127.0.0.1", 0), NumericHandler)
+localhost = ThreadingHTTPServer(("127.0.0.1", 0), LocalhostHandler)
+ports["numeric"] = numeric.server_port
+ports["other"] = localhost.server_port
+threading.Thread(target=localhost.serve_forever, daemon=True).start()
+print(numeric.server_port, localhost.server_port, flush=True)
+numeric.serve_forever()

@@ -415,9 +415,21 @@ public final class GitRepository {
         )
     }
 
+    private func requireIdleRepository() throws {
+        var index: OpaquePointer?
+        try gitCheck(git_repository_index(&index, repo))
+        defer { git_index_free(index) }
+        try gitCheck(git_index_read(index, 0))
+        guard git_repository_state(repo) == GIT_REPOSITORY_STATE_NONE.rawValue,
+              git_index_has_conflicts(index) == 0 else {
+            throw JetError("A Git operation is unfinished. Resolve or abort it before syncing again.")
+        }
+    }
+
     /// Commits everything in the working tree. Returns false when there was nothing to commit.
     @discardableResult
     public func commitAll(message: String, author: GitAuthor) throws -> Bool {
+        try requireIdleRepository()
         let tree = try stageAll()
         if let head = oid(forRef: "HEAD") {
             if oidsEqual(try treeOid(ofCommit: head), tree) { return false }
@@ -507,6 +519,7 @@ public final class GitRepository {
         conflictSuffix: String,
         resolver: (MergeConflict) -> ConflictResolution
     ) throws -> MergeOutcome {
+        try requireIdleRepository()
         let branchRef = try currentBranchRef()
         guard var theirOid = oid(forRef: try remoteTrackingRef()) else { return .nothingToMerge }
 
@@ -547,8 +560,7 @@ public final class GitRepository {
         git_checkout_options_init(&checkout, UInt32(GIT_CHECKOUT_OPTIONS_VERSION))
         checkout.checkout_strategy = GIT_CHECKOUT_SAFE.rawValue | GIT_CHECKOUT_ALLOW_CONFLICTS.rawValue
         try gitCheck(git_merge(repo, &heads, 1, &mergeOptions, &checkout), "Merge failed")
-        defer { git_repository_state_cleanup(repo) }
-
+        // Keep MERGE_HEAD on failure, even when the index has already been resolved.
         var index: OpaquePointer?
         try gitCheck(git_repository_index(&index, repo))
         defer { git_index_free(index) }
@@ -561,21 +573,29 @@ public final class GitRepository {
             var ancestor: UnsafePointer<git_index_entry>?
             var ours: UnsafePointer<git_index_entry>?
             var theirs: UnsafePointer<git_index_entry>?
-            while git_index_conflict_next(&ancestor, &ours, &theirs, iterator) == 0 {
-                guard let entry = ours ?? theirs ?? ancestor, let cPath = entry.pointee.path else { continue }
+            while true {
+                let code = git_index_conflict_next(&ancestor, &ours, &theirs, iterator)
+                if code == GIT_ITEROVER.rawValue { break }
+                try gitCheck(code)
+                guard ![ancestor, ours, theirs].contains(where: { $0?.pointee.mode == GIT_FILEMODE_COMMIT.rawValue }) else {
+                    throw JetError("A submodule has a merge conflict. Resolve or abort the Git merge before syncing again.")
+                }
+                guard let entry = ours ?? theirs ?? ancestor, let cPath = entry.pointee.path else {
+                    throw JetError("Git returned a merge conflict without a path.")
+                }
                 conflicts.append(MergeConflict(
                     path: String(cString: cPath),
-                    base: blobData(ancestor),
-                    ours: blobData(ours),
-                    theirs: blobData(theirs)
+                    base: try blobData(ancestor),
+                    ours: try blobData(ours),
+                    theirs: try blobData(theirs)
                 ))
             }
         }
 
         let root = URL(fileURLWithPath: path)
         for conflict in conflicts {
-            let fileURL = root.appendingPathComponent(conflict.path)
-            try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let fileURL = try root.vaultFile(conflict.path, allowHidden: true)
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             switch (conflict.ours, conflict.theirs) {
             case let (ours?, theirs?):
                 switch resolver(conflict) {
@@ -589,7 +609,9 @@ public final class GitRepository {
                     while true {
                         let suffix = conflictSuffix + (number == 1 ? "" : " \(number)")
                         let name = "\(base) (\(suffix))" + (ext.isEmpty ? "" : ".\(ext)")
-                        let copy = fileURL.deletingLastPathComponent().appendingPathComponent(name)
+                        guard !name.contains("/") else { throw CocoaError(.fileWriteInvalidFileName) }
+                        let parent = (conflict.path as NSString).deletingLastPathComponent
+                        let copy = try root.vaultFile(parent.isEmpty ? name : parent + "/" + name, allowHidden: true)
                         do {
                             try theirs.write(to: copy, options: .withoutOverwriting)
                             break
@@ -605,21 +627,22 @@ public final class GitRepository {
                 // Deleted here, edited remotely: the edit wins.
                 try theirs.write(to: fileURL, options: .atomic)
             case (nil, nil):
-                try? FileManager.default.removeItem(at: fileURL)
+                throw JetError("Git returned a merge conflict without either file.")
             }
             try gitCheck(git_index_conflict_remove(index, conflict.path))
         }
 
         let tree = try stageAll()
         try commit(tree: tree, parents: [headOid, theirOid], message: message, author: author)
+        try gitCheck(git_repository_state_cleanup(repo), "Could not clear the completed Git merge")
         return .merged(conflicts: conflicts.map(\.path))
     }
 
-    private func blobData(_ entry: UnsafePointer<git_index_entry>?) -> Data? {
+    private func blobData(_ entry: UnsafePointer<git_index_entry>?) throws -> Data? {
         guard let entry else { return nil }
         var oid = entry.pointee.id
         var blob: OpaquePointer?
-        guard git_blob_lookup(&blob, repo, &oid) == 0 else { return nil }
+        try gitCheck(git_blob_lookup(&blob, repo, &oid), "Could not read a merge conflict version")
         defer { git_blob_free(blob) }
         guard let raw = git_blob_rawcontent(blob) else { return Data() }
         return Data(bytes: raw, count: Int(git_blob_rawsize(blob)))
