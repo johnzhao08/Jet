@@ -24,6 +24,26 @@ final class MarkdownEditorIMETests: XCTestCase {
     }
 
     @MainActor
+    func testUnmarkWithoutTextChangeCommitsToBinding() async {
+        let (view, editor, coordinator) = makeEditor()
+        view.coordinator = coordinator
+        view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: implicitRange)
+        coordinator.update(editor)
+        XCTAssertEqual(editor.text, "# ")
+
+        view.unmarkText()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertFalse(view.hasMarkedText())
+        XCTAssertEqual(editor.text, "# ni")
+        // Composition ended, so a later external reload applies again.
+        editor.text = "# ni more"
+        coordinator.update(editor)
+        XCTAssertEqual(view.string, "# ni more")
+    }
+
+    @MainActor
     func testExternalUpdateKeepsBothEditsWhenSeparate() {
         let (view, editor, coordinator) = makeEditor(text: "# \n\ntail")
         view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: implicitRange)

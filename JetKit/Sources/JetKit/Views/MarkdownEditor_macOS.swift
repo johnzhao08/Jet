@@ -143,6 +143,13 @@ struct MarkdownTextView: NSViewRepresentable {
             }
         }
 
+        /// AppKit can clear the marked range without another text change; commit what was composed.
+        func finishComposition(in view: NSTextView) {
+            guard !view.hasMarkedText(), composing || view.string != synchronizedText else { return }
+            beginComposition()
+            textDidChange(Notification(name: NSText.didChangeNotification, object: view))
+        }
+
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
             guard !textView.hasMarkedText() else {
@@ -235,6 +242,17 @@ final class MarkdownNSTextView: NSTextView {
     /// The widest the text column gets; wider windows centre it, like a page.
     static let columnWidth: CGFloat = 720
     private var pictureDrag = false
+
+    override func unmarkText() {
+        let wasMarked = hasMarkedText()
+        super.unmarkText()
+        if wasMarked {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                coordinator?.finishComposition(in: self)
+            }
+        }
+    }
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
