@@ -352,10 +352,16 @@ public final class InkNoteModel: NoteEditor {
         scheduleSave()
     }
 
+    /// The content as a document this version can show and write back whole: strict decoding refuses a
+    /// newer format or skipped elements, and the drawing must decode. Saving anything else would drop fields.
+    private static func restorable(_ content: Data) -> (document: InkDocument, drawing: PKDrawing)? {
+        guard let document = InkDocument.decode(content), let drawing = document.decodedDrawing else { return nil }
+        return (document, drawing)
+    }
+
     /// Loads recovered or adopted content into the page. False when it cannot be shown whole.
     private func apply(_ content: Data) -> Bool {
-        guard let document = InkDocument.decodeRecoveringElements(content), document.skippedElements == false,
-              let restored = document.decodedDrawing else { return false }
+        guard let (document, restored) = Self.restorable(content) else { return false }
         loadedPaper = document.paper
         drawing = restored
         images = document.images ?? []
@@ -384,7 +390,7 @@ public final class InkNoteModel: NoteEditor {
             recoveryOffers.removeAll { $0.id == offer.id }
             return
         }
-        guard InkDocument.decodeRecoveringElements(record.content)?.skippedElements == false else { return }
+        guard Self.restorable(record.content) != nil else { return }
         recoveryOffers.removeAll { $0.id == offer.id }
         adopt(PendingEdit(content: record.content, base: record.base, recordID: record.id,
                           relativePath: record.relativePath, created: record.created))
