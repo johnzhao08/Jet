@@ -163,6 +163,10 @@ public final class VaultSession {
     public private(set) var unprotectedEdits: [PendingEdit] = []
     /// Changes when an editor registers or goes away, so views that depend on `claimedRecordIDs` refresh.
     private var claimRevision = 0
+    /// Recovery records whose note is gone from the vault (moved or deleted by something else).
+    public private(set) var strandedRecords: [RecoveryRecord] = []
+    /// Whether the vault window should ask what to do with `strandedRecords`.
+    public var asksAboutStrandedRecords = false
     @ObservationIgnored private var lastLocalWrite = Date.distantPast
     @ObservationIgnored private let defaults = UserDefaults.standard
     @ObservationIgnored private var indexTask: Task<Void, Never>?
@@ -199,6 +203,7 @@ public final class VaultSession {
         if let last = UserDefaults.standard.string(forKey: "vault.\(ref.id.uuidString).lastNote"), exists(last) {
             selection = last
         }
+        refreshStrandedRecords()
     }
 
     #if os(macOS)
@@ -303,6 +308,16 @@ public final class VaultSession {
         return lstat(url(for: path).path, &info) == 0
     }
 
+    private enum Presence { case present, absent, unknown }
+
+    /// Like `entryExists`, but only ENOENT/ENOTDIR confirm absence; any other lstat failure (a parent
+    /// without search permission, say) is `unknown` and must never be treated as removed.
+    private func presence(_ path: String) -> Presence {
+        var info = stat()
+        if lstat(url(for: path).path, &info) == 0 { return .present }
+        return errno == ENOENT || errno == ENOTDIR ? .absent : .unknown
+    }
+
     func uniquePath(folder: String, base: String, ext: String) -> String {
         var candidate = base
         var counter = 2
@@ -376,7 +391,7 @@ public final class VaultSession {
     public func rename(_ path: String, to newName: String) {
         let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "/", with: "-")
         guard !clean.isEmpty, !clean.hasPrefix(".") else { return }
-        flushEditors()
+        guard flushEditorsForRelocation() else { return }
         let folder = (path as NSString).deletingLastPathComponent
         let ext = isDirectory(path) ? "" : (path as NSString).pathExtension
         let name = ext.isEmpty ? clean : "\(clean).\(ext)"
@@ -392,7 +407,7 @@ public final class VaultSession {
         let parent = (path as NSString).deletingLastPathComponent
         guard exists(path), parent != folder, folder != path, !folder.hasPrefix(path + "/"),
               folder.isEmpty || isDirectory(folder) else { return nil }
-        flushEditors()
+        guard flushEditorsForRelocation() else { return nil }
         let name = (path as NSString).lastPathComponent
         let ext = isDirectory(path) ? "" : (name as NSString).pathExtension
         let base = ext.isEmpty ? name : (name as NSString).deletingPathExtension
@@ -403,11 +418,21 @@ public final class VaultSession {
     private func relocate(_ path: String, to newPath: String) -> String? {
         let selected = selection
         do {
-            try VaultRelocation.move(root: root, from: path, to: newPath)
+            // Under the vault lock, so a checkout or a note save cannot interleave with the move.
+            try VaultIO.forVault(path: root.path).lock.withLock {
+                try VaultRelocation.move(root: root, from: path, to: newPath)
+            }
         } catch {
             fileOperationError = error.localizedDescription
             return nil
         }
+        // Recovery records follow their notes (a failure leaves a stranded record, which the vault offers
+        // to restore as a new note); open editors are stopped (they are clean after the flush) and the one
+        // on screen is replaced as the selection follows the move.
+        for (old, new) in [(path, newPath), (Self.annotationsPath(for: path), Self.annotationsPath(for: newPath))] {
+            rekeyRecords(from: old, to: new)
+        }
+        detachEditors(under: path)
         navigatingHistory = true
         defer { navigatingHistory = false }
         remapNavigation(from: path, to: newPath)
@@ -457,11 +482,54 @@ public final class VaultSession {
         }
     }
 
+    /// How `delete` removes a file or folder. Tests replace it to make removal fail partway.
+    nonisolated(unsafe) static var removeItem: (URL) throws -> Void = { try VaultSession.forceRemove($0) }
+
+    private static func covers(_ target: String, _ path: String) -> Bool {
+        path == target || path.hasPrefix(target + "/")
+    }
+
+    private func relativePath(of file: URL) -> String? {
+        let base = root.standardizedFileURL.path + "/"
+        let path = file.standardizedFileURL.path
+        return path.hasPrefix(base) ? String(path.dropFirst(base.count)) : nil
+    }
+
+    /// Deletes a file or folder (and a PDF's annotations). Editors and recovery records are dropped only
+    /// for what is really gone: when removal fails, the open note keeps its edit and saves normally later.
     public func delete(_ path: String) {
-        if let selected = selection, selected == path || selected.hasPrefix(path + "/") { selection = nil }
-        try? Self.forceRemove(url(for: path))
-        try? FileManager.default.removeItem(at: url(for: Self.annotationsPath(for: path)))
-        orderRenamed(from: path, to: nil)
+        let targets = [path, Self.annotationsPath(for: path)]
+        func covered(_ p: String) -> Bool { targets.contains { Self.covers($0, p) } }
+        let openEditors = editors.values.compactMap { editor in relativePath(of: editor.url).map { (editor, $0) } }.filter { covered($0.1) }
+        let records = NoteRecovery.records(vaultID: ref.id).filter { covered($0.relativePath) }
+        let parked = unprotectedEdits.filter { covered($0.relativePath) }
+        let known = Set(targets + openEditors.map(\.1) + records.map(\.relativePath) + parked.map(\.relativePath))
+        var before: [String: Presence] = [:]
+        for item in known { before[item] = presence(item) }
+
+        var firstError: Error?
+        VaultIO.forVault(path: root.path).lock.withLock {
+            for target in targets where before[target] != .absent {
+                do { try Self.removeItem(url(for: target)) } catch { firstError = firstError ?? error }
+            }
+        }
+        let pathGone = presence(path) == .absent
+        // Only a confirmed present-then-absent change counts as removed; a path that was uninspectable
+        // before is cleared only when the whole delete target is gone (or it is a target we tried to remove).
+        func removed(_ item: String) -> Bool {
+            presence(item) == .absent && (pathGone || before[item] == .present || (targets.contains(item) && before[item] == .unknown))
+        }
+
+        for (editor, relative) in openEditors where removed(relative) { editor.detach() }
+        for record in records where removed(record.relativePath) { NoteRecovery.remove(id: record.id, vaultID: ref.id) }
+        unprotectedEdits.removeAll { covered($0.relativePath) && removed($0.relativePath) }
+        strandedRecords.removeAll { covered($0.relativePath) && removed($0.relativePath) }
+        if let selected = selection, covered(selected), presence(selected) == .absent { selection = nil }
+        if pathGone { orderRenamed(from: path, to: nil) }
+        if firstError == nil, presence(path) == .unknown {
+            firstError = CocoaError(.fileReadNoPermission)
+        }
+        if let firstError { fileOperationError = "Jet couldn’t delete everything: \(firstError.localizedDescription)" }
         didWriteFile()
         refreshTree()
     }
@@ -904,6 +972,74 @@ public final class VaultSession {
         }
         retryUnprotectedEdits()
         return names + unprotectedEdits.map(\.relativePath)
+    }
+
+    /// Before a move or rename: saves everything, and refuses (telling the user) when that fails.
+    private func flushEditorsForRelocation() -> Bool {
+        guard flushEditors() == .clean, unprotectedEdits.isEmpty else {
+            fileOperationError = "Jet couldn’t save your changes to an open note, so nothing was moved. Fix the problem shown at the top of the note, then try again."
+            return false
+        }
+        return true
+    }
+
+    /// Points the recovery records of a note or folder that moved at its new path.
+    private func rekeyRecords(from old: String, to new: String) {
+        for record in NoteRecovery.records(vaultID: ref.id) where Self.covers(old, record.relativePath) {
+            var moved = record
+            moved.relativePath = new + record.relativePath.dropFirst(old.count)
+            try? NoteRecovery.store(moved)
+        }
+    }
+
+    // MARK: Stranded records
+
+    /// Finds recovery records whose note no longer exists, and asks about them.
+    public func refreshStrandedRecords() {
+        let held = claimedRecordIDs
+        strandedRecords = NoteRecovery.records(vaultID: ref.id).filter { record in
+            guard !held.contains(record.id), record.base != .absent else { return false }
+            return presence(record.relativePath) == .absent
+        }
+        asksAboutStrandedRecords = !strandedRecords.isEmpty
+    }
+
+    /// Writes each stranded record next to where its note was, as a new note, and removes the record.
+    public func restoreStrandedRecords() {
+        var failure: Error?
+        for record in strandedRecords {
+            do {
+                // A PDF's hidden annotation sidecar is restored as a visible `Name (recovered annotations …).ink`.
+                let annotations = Self.visibleAnnotationsPath(for: record.relativePath)
+                let destination = try root.vaultFile(annotations ?? record.relativePath, allowInternalSymlinks: true)
+                try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let word = annotations == nil ? "recovered" : "recovered annotations"
+                let stamp = SyncEngine.conflictSuffix().replacingOccurrences(of: "conflict", with: word)
+                try NoteFile.writeSibling(record.content, beside: destination, suffix: stamp)
+                NoteRecovery.remove(id: record.id, vaultID: ref.id)
+            } catch {
+                failure = failure ?? error
+            }
+        }
+        if let failure { fileOperationError = "Jet couldn’t restore every kept note: \(failure.localizedDescription)" }
+        didWriteFile()
+        refreshTree()
+        refreshStrandedRecords()
+    }
+
+    public func discardStrandedRecords() {
+        for record in strandedRecords { NoteRecovery.remove(id: record.id, vaultID: ref.id) }
+        refreshStrandedRecords()
+    }
+
+    /// Tells open editors of `path`, what is inside it, and its annotation file to drop their pending
+    /// state and never save again.
+    public func detachEditors(under path: String) {
+        let targets = [path, Self.annotationsPath(for: path)].map { url(for: $0).standardizedFileURL.path }
+        for editor in editors.values {
+            let file = editor.url.standardizedFileURL.path
+            if targets.contains(where: { file == $0 || file.hasPrefix($0 + "/") }) { editor.detach() }
+        }
     }
 
     public func didWriteFile() {

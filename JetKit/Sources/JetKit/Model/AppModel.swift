@@ -91,10 +91,11 @@ public final class AppModel {
                 session.move(path, into: folder)
                 opened = true
             } else if !opened, let (ref, path) = locate(url) {
-                if session?.ref.id != ref.id { open(ref) }
+                opened = true
+                // A refused switch (unprotected edits) leaves the current vault alone: this path is not in it.
+                guard open(ref) else { continue }
                 session?.refreshTree()
                 session?.selection = path
-                opened = true
             } else if locate(url) == nil {
                 outside.append(url)
             }
@@ -226,24 +227,42 @@ public final class AppModel {
         }
     }
 
-    public func open(_ ref: VaultRef) {
-        guard FileManager.default.fileExists(atPath: ref.url.path) else { return }
+    /// Opens the vault. Returns false when it did not open (its folder is missing, or the open vault
+    /// holds edits that exist only in memory); callers must not act as if the vault were open then.
+    /// Opening the vault that is already open keeps its session, with its editors and unprotected edits.
+    @discardableResult
+    public func open(_ ref: VaultRef) -> Bool {
+        guard FileManager.default.fileExists(atPath: ref.url.path) else { return false }
+        if session?.ref.id == ref.id { return true }
+        // Switching vaults drops the open session, so it must not drop edits that exist only in memory.
+        if session != nil, !closeVault() { return false }
         session = VaultSession(ref: ref)
         UserDefaults.standard.set(ref.id.uuidString, forKey: Self.lastVaultKey)
+        return true
     }
 
-    public func closeVault() {
-        session?.flushEditors()
+    /// Closes the open vault. Refuses (and says why on the vault) while an edit is only in memory.
+    @discardableResult
+    public func closeVault() -> Bool {
+        if let session {
+            let unprotected = session.protectEdits()
+            guard unprotected.isEmpty else {
+                session.fileOperationError = "Jet couldn’t save or back up your changes to \(unprotected.joined(separator: ", ")), so the vault stayed open. Fix the problem shown at the top of the note, or use Save a Copy…, then try again."
+                return false
+            }
+        }
         session = nil
         UserDefaults.standard.removeObject(forKey: Self.lastVaultKey)
+        return true
     }
 
     /// Removes the vault from the list. Files are only deleted when asked.
     public func forget(_ ref: VaultRef, deleteFiles: Bool) {
-        if session?.ref.id == ref.id { closeVault() }
+        if session?.ref.id == ref.id, !closeVault() { return }
         vaults.removeAll { $0.id == ref.id }
         persist()
         Keychain.set("", for: ref.id.uuidString)
+        NoteRecovery.removeVault(ref.id)
         if deleteFiles { try? FileManager.default.removeItem(at: ref.url) }
     }
 

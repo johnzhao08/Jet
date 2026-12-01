@@ -58,6 +58,18 @@ public struct JetApp: App {
     }
 }
 
+/// How the app asks, when it is about to quit or close its last window, whether any edit exists only in
+/// memory. Connected by the root view; returns the notes whose edits are not on disk or in a recovery record.
+@MainActor
+final class AppLifecycle {
+    static let shared = AppLifecycle()
+    var protectEdits: () -> [String] = { [] }
+
+    func connect(_ app: AppModel) {
+        protectEdits = { [weak app] in app?.session?.protectEdits() ?? [] }
+    }
+}
+
 #if os(macOS)
 final class JetAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -95,7 +107,25 @@ final class JetAppDelegate: NSObject, NSApplicationDelegate {
         if ProcessInfo.processInfo.environment["JET_SNAPSHOT"] == nil { NSApp.activate(ignoringOtherApps: true) }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// Stays running when closing the last window would lose an edit that is only in memory: a new window
+    /// (the Dock icon) shows a banner for it.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        MainActor.assumeIsolated { AppLifecycle.shared.protectEdits().isEmpty }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let names = MainActor.assumeIsolated { AppLifecycle.shared.protectEdits() }
+        guard !names.isEmpty else { return .terminateNow }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Jet couldn’t save or back up some changes"
+        alert.informativeText = "These notes have changes that exist only in memory:\n\n"
+            + names.prefix(8).joined(separator: "\n") + (names.count > 8 ? "\n…" : "")
+            + "\n\nReview them to save a copy, or quit and lose them."
+        alert.addButton(withTitle: "Review")
+        alert.addButton(withTitle: "Discard and Quit")
+        return alert.runModal() == .alertFirstButtonReturn ? .terminateCancel : .terminateNow
+    }
 }
 #endif
 
@@ -115,7 +145,10 @@ struct RootView: View {
         #if os(iOS)
         .onOpenURL { url in app.receive(url) }
         #else
-        .onAppear { OpenRequests.shared.handler = { urls in app.receive(urls) } }
+        .onAppear {
+            OpenRequests.shared.handler = { urls in app.receive(urls) }
+            AppLifecycle.shared.connect(app)
+        }
         // Reuse this scene for Finder file events delivered through the app delegate.
         .handlesExternalEvents(preferring: ["file://"], allowing: ["file://"])
         #endif
