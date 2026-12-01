@@ -45,7 +45,8 @@ final class MarkdownEditorIMETests: XCTestCase {
 
     @MainActor
     func testExternalUpdateKeepsBothEditsWhenSeparate() {
-        let (view, editor, coordinator) = makeEditor(text: "# \n\ntail")
+        var conflicts = 0
+        let (view, editor, coordinator) = makeEditor(text: "# \n\ntail", onConflict: { conflicts += 1 })
         view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: implicitRange)
         editor.text = "# \n\ntail more"
         coordinator.update(editor)
@@ -58,11 +59,13 @@ final class MarkdownEditorIMETests: XCTestCase {
         XCTAssertEqual(view.string, "# 你\n\ntail more")
         XCTAssertEqual(editor.text, "# 你\n\ntail more")
         XCTAssertEqual(view.selectedRange(), NSRange(location: 3, length: 0))
+        XCTAssertEqual(conflicts, 0)
     }
 
     @MainActor
     func testOverlappingExternalUpdateKeepsBothSides() {
-        let (view, editor, coordinator) = makeEditor(text: "# \n\ntail")
+        var conflicts = 0
+        let (view, editor, coordinator) = makeEditor(text: "# \n\ntail", onConflict: { conflicts += 1 })
         view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: implicitRange)
         editor.text = "# X\n\ntail"
         coordinator.update(editor)
@@ -71,15 +74,17 @@ final class MarkdownEditorIMETests: XCTestCase {
         XCTAssertEqual(view.string, editor.text)
         XCTAssertTrue(editor.text.hasPrefix("# X\n\ntail"))
         XCTAssertTrue(editor.text.contains("你"))
+        XCTAssertEqual(conflicts, 1)
     }
 
     private let implicitRange = NSRange(location: NSNotFound, length: 0)
 
     @MainActor
-    private func makeEditor(text initial: String = "# ") -> (MarkdownNSTextView, MarkdownTextView, MarkdownTextView.Coordinator) {
+    private func makeEditor(text initial: String = "# ", onConflict: @escaping () -> Void = {}) -> (MarkdownNSTextView, MarkdownTextView, MarkdownTextView.Coordinator) {
         _ = NSApplication.shared
         var text = initial
-        let editor = MarkdownTextView(text: Binding(get: { text }, set: { text = $0 }), insertion: .constant(nil)) { _ in [] }
+        let editor = MarkdownTextView(text: Binding(get: { text }, set: { text = $0 }), insertion: .constant(nil),
+                                  onCompositionConflict: onConflict) { _ in [] }
         let coordinator = editor.makeCoordinator()
         let view = MarkdownNSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
         view.string = text
@@ -131,7 +136,8 @@ final class MarkdownEditorIMETests: XCTestCase {
 
     @MainActor
     func testOverlappingExternalUpdateKeepsBothSides() async {
-        let (view, editor, coordinator) = makeEditor(text: "# \n\ntail")
+        var conflicts = 0
+        let (view, editor, coordinator) = makeEditor(text: "# \n\ntail", onConflict: { conflicts += 1 })
         view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0))
         editor.text = "# X\n\ntail"
         coordinator.update(editor, view: view)
@@ -143,13 +149,14 @@ final class MarkdownEditorIMETests: XCTestCase {
         XCTAssertEqual(view.text, editor.text)
         XCTAssertTrue(editor.text.hasPrefix("# X\n\ntail"))
         XCTAssertTrue(editor.text.contains("ni"))
+        XCTAssertEqual(conflicts, 1)
     }
 
     @MainActor
-    private func makeEditor(text initial: String = "# ") -> (MarkdownUITextView, MarkdownPadEditor, MarkdownPadEditor.Coordinator) {
+    private func makeEditor(text initial: String = "# ", onConflict: @escaping () -> Void = {}) -> (MarkdownUITextView, MarkdownPadEditor, MarkdownPadEditor.Coordinator) {
         var text = initial
         let editor = MarkdownPadEditor(text: Binding(get: { text }, set: { text = $0 }), insertion: .constant(nil),
-                                       action: nil, fontSize: 15, completion: { _ in })
+                                       action: nil, fontSize: 15, completion: { _ in }, onCompositionConflict: onConflict)
         let coordinator = editor.makeCoordinator()
         let view = MarkdownUITextView()
         view.text = text
@@ -212,5 +219,29 @@ final class CompositionMergeTests: XCTestCase {
         let r = CompositionMerge.merge(base: "e\n\nz", local: "e\u{0301}\n\nz", external: "e\n\nz more")
         XCTAssertEqual(r.text, "e\u{0301}\n\nz more")
         XCTAssertFalse(r.conflicted)
+    }
+}
+
+final class CompositionConflictNoticeTests: XCTestCase {
+    func testConflictShowsNoticeAndKeptTextWriteDoesNotClearIt() {
+        var notice = CompositionConflictNotice()
+        XCTAssertFalse(notice.isShown)
+        notice.conflicted()
+        XCTAssertTrue(notice.isShown)
+        notice.textChanged()
+        XCTAssertTrue(notice.isShown)
+    }
+
+    func testNextEditOrDismissClearsNotice() {
+        var notice = CompositionConflictNotice()
+        notice.conflicted()
+        notice.textChanged()
+        notice.textChanged()
+        XCTAssertFalse(notice.isShown)
+        notice.conflicted()
+        notice.dismiss()
+        XCTAssertFalse(notice.isShown)
+        notice.textChanged()
+        XCTAssertFalse(notice.isShown)
     }
 }

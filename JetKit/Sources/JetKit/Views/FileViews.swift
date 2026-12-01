@@ -170,6 +170,47 @@ struct NoteBanners<Editor: NoteEditor>: View {
     }
 }
 
+/// Whether to tell the user that composed (Chinese, Japanese) text was kept at the end of the note after
+/// the note changed underneath it. It never blocks typing: dismissing, or the next edit, clears it.
+struct CompositionConflictNotice: Equatable {
+    static let message = "This note changed on another device while you were typing. What you typed was kept at the end of the note."
+    private(set) var isShown = false
+    /// The kept text is written to the note right after the notice is raised; that write is not a new edit.
+    private var awaitingMerge = false
+
+    mutating func conflicted() {
+        isShown = true
+        awaitingMerge = true
+    }
+
+    mutating func dismiss() {
+        isShown = false
+        awaitingMerge = false
+    }
+
+    /// The note's text changed.
+    mutating func textChanged() {
+        guard isShown else { return }
+        if awaitingMerge { awaitingMerge = false } else { dismiss() }
+    }
+}
+
+struct CompositionConflictBanner: View {
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Label(CompositionConflictNotice.message, systemImage: "info.circle")
+                .font(.callout)
+            Spacer(minLength: 8)
+            Button("Dismiss", action: dismiss)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.bar)
+    }
+}
+
 struct NoteReadOnlyBanner: View {
     static let message = "This note couldn’t be fully read, or was made by a newer version of Jet. Editing is disabled to protect it."
 

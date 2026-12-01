@@ -27,6 +27,8 @@ struct MarkdownNoteView: View {
     @State private var imageSource: ImageSource?
     /// Text waiting to go in at the cursor (a picture's embed).
     @State private var insertion: String?
+    /// Shown after composed text was kept at the end of the note because the note changed underneath it.
+    @State private var compositionNotice = CompositionConflictNotice()
 
     init(session: VaultSession, path: String) {
         self.session = session
@@ -58,7 +60,7 @@ struct MarkdownNoteView: View {
                     guard let file = session.embeddedFile(embed, inNote: path),
                           FileKind(path: file) == .image else { return nil }
                     return session.url(for: file)
-                }) { files in
+                }, onCompositionConflict: { compositionNotice.conflicted() }) { files in
                     files.compactMap { url in
                         guard let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image),
                               let data = try? Data(contentsOf: url),
@@ -69,16 +71,19 @@ struct MarkdownNoteView: View {
                 }
                 #else
                 MarkdownPadEditor(text: $model.text, insertion: $insertion, action: action,
-                                  fontSize: fontSize, completion: { completion = $0 })
+                                  fontSize: fontSize, completion: { completion = $0 },
+                                  onCompositionConflict: { compositionNotice.conflicted() })
                 #endif
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
                 if model.isReadOnly { NoteReadOnlyBanner() }
+                if compositionNotice.isShown { CompositionConflictBanner { compositionNotice.dismiss() } }
                 NoteBanners(editor: model, claimed: { session.claimedRecordIDs }, offers: { session.visibleOffers(for: model) })
             }
         }
+        .onChange(of: model.text) { compositionNotice.textChanged() }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !reading, model.isEditable, let completion, !suggestions(for: completion).isEmpty {
                 ScrollView(.horizontal) {

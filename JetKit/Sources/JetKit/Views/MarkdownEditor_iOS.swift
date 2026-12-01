@@ -8,6 +8,8 @@ struct MarkdownPadEditor: UIViewRepresentable {
     let action: MarkdownEditorAction?
     let fontSize: CGFloat
     let completion: (MarkdownCompletion?) -> Void
+    /// Called when composed text overlapped a reload and was kept at the end of the note.
+    var onCompositionConflict: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -35,9 +37,6 @@ struct MarkdownPadEditor: UIViewRepresentable {
         private var composing = false
         /// The text as it was when composition began.
         private var compositionBase: String?
-        /// Called when a composed edit overlapped a reload and was appended to the end of the note.
-        /// The UI hook is pending; nothing sets this yet.
-        var onCompositionConflict: (() -> Void)?
 
         init(_ parent: MarkdownPadEditor) {
             self.parent = parent
@@ -124,7 +123,7 @@ struct MarkdownPadEditor: UIViewRepresentable {
                     view.text = merged.text
                     view.selectedRange = NSRange(location: min(merged.cursor, merged.text.utf16.count), length: 0)
                 }
-                if merged.conflicted { onCompositionConflict?() }
+                if merged.conflicted { parent.onCompositionConflict() }
                 synchronizedText = merged.text
                 parent.text = merged.text
             } else {

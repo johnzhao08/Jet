@@ -18,6 +18,8 @@ struct MarkdownTextView: NSViewRepresentable {
     var follow: (String) -> Void = { _ in }
     /// The picture file an embed (`![[a.png]]`) shows, to draw it under its line.
     var image: (String) -> URL? = { _ in nil }
+    /// Called when composed text overlapped a reload and was kept at the end of the note.
+    var onCompositionConflict: () -> Void = {}
     /// Saves dropped picture files in the vault and returns the embeds to insert for them.
     let embedPictures: ([URL]) -> [String]
 
@@ -77,9 +79,6 @@ struct MarkdownTextView: NSViewRepresentable {
         private var composing = false
         /// The text as it was when composition began.
         private var compositionBase: String?
-        /// Called when a composed edit overlapped a reload and was appended to the end of the note.
-        /// The UI hook is pending; nothing sets this yet.
-        var onCompositionConflict: (() -> Void)?
         /// The paragraphs the cursor touches, whose hidden markup is shown.
         private var editingRange = NSRange(location: NSNotFound, length: 0)
         /// Pictures shown under their embeds, by file (loaded once; reloaded when the file changes).
@@ -168,7 +167,7 @@ struct MarkdownTextView: NSViewRepresentable {
                     textView.string = merged.text
                     textView.setSelectedRange(NSRange(location: min(merged.cursor, merged.text.utf16.count), length: 0))
                 }
-                if merged.conflicted { onCompositionConflict?() }
+                if merged.conflicted { parent.onCompositionConflict() }
                 synchronizedText = merged.text
                 parent.text = merged.text
             } else {
