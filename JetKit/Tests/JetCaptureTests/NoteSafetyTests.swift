@@ -1281,6 +1281,58 @@ final class NoteSafetyTests: XCTestCase {
     }
 
     @MainActor
+    func testFailedFirstAnnotationSaveIsStrandedOnceThePDFIsGone() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            try FileManager.default.createDirectory(at: root.appendingPathComponent("Docs"), withIntermediateDirectories: true)
+            let pdf = root.appendingPathComponent("Docs/Report.pdf")
+            try Data("%PDF".utf8).write(to: pdf)
+            let note = InkNoteModel(url: root.appendingPathComponent("Docs/.Report.pdf.ink"),
+                                    location: session.location(for: "Docs/.Report.pdf.ink"))
+            XCTAssertNotNil(note.addText("First margin", at: .zero))
+            readOnlyDirectory(root.appendingPathComponent("Docs")) { note.saveNow() }
+            let records = NoteRecovery.records(vaultID: session.ref.id)
+            XCTAssertEqual(records.map(\.base), [.absent])
+            note.detach()
+
+            session.refreshStrandedRecords()
+            XCTAssertTrue(session.strandedRecords.isEmpty)
+            try FileManager.default.removeItem(at: pdf)
+            session.refreshStrandedRecords()
+            XCTAssertEqual(session.strandedRecords.map(\.id), records.map(\.id))
+            session.restoreStrandedRecords()
+            let names = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent("Docs").path)
+            XCTAssertEqual(names.count, 1)
+            XCTAssertTrue(names[0].hasPrefix("Report (recovered annotations "), names[0])
+            let restored = try Data(contentsOf: root.appendingPathComponent("Docs/" + names[0]))
+            XCTAssertEqual(InkDocument.decode(restored)?.texts?.map(\.text), ["First margin"])
+            XCTAssertEqual(recoveryFiles().count, 0)
+        }
+    }
+
+    @MainActor
+    func testSidecarLeftBehindByAnExternalMoveIsStranded() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let pdf = root.appendingPathComponent("Report.pdf")
+            let sidecar = root.appendingPathComponent(".Report.pdf.ink")
+            try Data("%PDF".utf8).write(to: pdf)
+            try InkDocument().encoded().write(to: sidecar)
+            let note = InkNoteModel(url: sidecar, location: session.location(for: "\(".Report.pdf.ink")"))
+            XCTAssertNotNil(note.addText("Kept", at: .zero))
+            readOnlyDirectory(root) { note.saveNow() }
+            note.detach()
+            session.refreshStrandedRecords()
+            XCTAssertTrue(session.strandedRecords.isEmpty)
+            // The PDF is moved away outside Jet; its hidden sidecar stays where it was.
+            try FileManager.default.moveItem(at: pdf, to: root.appendingPathComponent("Moved.pdf"))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: sidecar.path))
+            session.refreshStrandedRecords()
+            XCTAssertEqual(session.strandedRecords.map(\.relativePath), [".Report.pdf.ink"])
+        }
+    }
+
+    @MainActor
     func testFailedPDFDeleteKeepsItsAnnotations() throws {
         try withDirectory { root in
             let session = try makeSession(root)

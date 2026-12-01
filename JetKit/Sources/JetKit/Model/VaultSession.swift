@@ -1001,7 +1001,11 @@ public final class VaultSession {
     public func refreshStrandedRecords() {
         let held = claimedRecordIDs
         strandedRecords = NoteRecovery.records(vaultID: ref.id).filter { record in
-            guard !held.contains(record.id), record.base != .absent else { return false }
+            guard !held.contains(record.id) else { return false }
+            // Annotations belong to their PDF: once it is gone they are stranded, even when the sidecar
+            // was never written (its first save failed) or was left behind hidden by an outside move.
+            if let owner = Self.annotatedDocumentPath(for: record.relativePath) { return presence(owner) == .absent }
+            guard record.base != .absent else { return false }
             return presence(record.relativePath) == .absent
         }
         asksAboutStrandedRecords = !strandedRecords.isEmpty
