@@ -17,7 +17,16 @@ final class NoteSafetyTests: XCTestCase {
         try? FileManager.default.removeItem(at: recoveryBase)
     }
 
+    private func recoveryFiles() -> [String] {
+        let all = FileManager.default.enumerator(atPath: recoveryBase.path)?.allObjects as? [String] ?? []
+        return all.filter { $0.hasSuffix(".jetrecovery") }
+    }
+
     private let testVault = UUID()
+
+    private func loc(_ root: URL, _ name: String, vault: UUID? = nil) -> NoteLocation {
+        NoteLocation(vaultID: vault ?? testVault, root: root, relativePath: name)
+    }
 
     private func withDirectory(_ body: (URL) throws -> Void) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -109,6 +118,61 @@ final class NoteSafetyTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingTextEditKeepsBothVersionsAndSelfSaveDoesNotConflict() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            let base = Data("Before".utf8)
+            let disk = Data("External version".utf8)
+            try base.write(to: url)
+            let note = MarkdownNoteModel(url: url)
+            note.text = "Editor version"
+            try disk.write(to: url)
+            note.reloadIfChangedOnDisk()
+            XCTAssertEqual(note.text, "Editor version")
+            note.saveNow()
+            let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            let copy = try XCTUnwrap(files.first { $0.lastPathComponent.hasPrefix("Note (conflict ") })
+            XCTAssertEqual(copy.pathExtension, "md")
+            XCTAssertEqual(try Data(contentsOf: copy), disk)
+            XCTAssertEqual(try Data(contentsOf: url), Data("Editor version".utf8))
+            note.reloadIfChangedOnDisk()
+            // Rewriting the same bytes externally changes metadata only.
+            try Data("Editor version".utf8).write(to: url, options: .atomic)
+            note.text += " again"
+            note.saveNow()
+            XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)), Set(files))
+            XCTAssertEqual(try Data(contentsOf: url), Data("Editor version again".utf8))
+        }
+    }
+
+    @MainActor
+    func testPendingInkEditKeepsBothVersionsAndSelfSaveDoesNotReload() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.ink")
+            let note = InkNoteModel(url: url)
+            XCTAssertFalse(note.isReadOnly)
+            XCTAssertNoThrow(try Data().write(to: url))
+            note.reloadIfChangedOnDisk()
+            XCTAssertFalse(note.isReadOnly)
+            let text = try XCTUnwrap(note.addText("Editor version", at: .zero))
+            let disk = InkDocument(paper: .grid).encoded()
+            try disk.write(to: url)
+            note.reloadIfChangedOnDisk()
+            note.saveNow()
+            let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            let copy = try XCTUnwrap(files.first { $0.lastPathComponent.hasPrefix("Note (conflict ") })
+            XCTAssertEqual(copy.pathExtension, "ink")
+            XCTAssertEqual(try Data(contentsOf: copy), disk)
+            XCTAssertEqual(InkDocument.decode(try Data(contentsOf: url))?.texts, [text])
+            let generation = note.generation
+            note.reloadIfChangedOnDisk()
+            note.saveNow()
+            XCTAssertEqual(note.generation, generation)
+            XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)), Set(files))
+        }
+    }
+
+    @MainActor
     func testInkReloadWaitsForCanvasTool() throws {
         try withDirectory { root in
             let url = root.appendingPathComponent("Note.ink")
@@ -119,6 +183,51 @@ final class NoteSafetyTests: XCTestCase {
             XCTAssertEqual(note.paper, .lined)
             note.finishUsingCanvasTool()
             XCTAssertEqual(note.paper, .grid)
+        }
+    }
+
+    private func readOnlyDirectory(_ root: URL, _ body: () throws -> Void) rethrows {
+        chmod(root.path, 0o555)
+        defer { chmod(root.path, 0o755) }
+        try body()
+    }
+
+    @MainActor
+    func testFailedTextSaveSurfacesErrorAndKeepsEdit() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("Before".utf8).write(to: url)
+            let note = MarkdownNoteModel(url: url)
+            note.text = "Edited"
+            readOnlyDirectory(root) { note.saveNow() }
+            XCTAssertNotNil(note.problem)
+            XCTAssertTrue(note.hasUnsavedChanges)
+            XCTAssertEqual(note.text, "Edited")
+            XCTAssertEqual(try Data(contentsOf: url), Data("Before".utf8))
+            note.saveNow()
+            XCTAssertNil(note.problem)
+            XCTAssertFalse(note.hasUnsavedChanges)
+            XCTAssertEqual(try Data(contentsOf: url), Data("Edited".utf8))
+        }
+    }
+
+    @MainActor
+    func testFailedInkSaveSurfacesErrorAndKeepsEdit() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.ink")
+            let note = InkNoteModel(url: url, location: loc(root, url.lastPathComponent))
+            let text = try XCTUnwrap(note.addText("Kept", at: .zero))
+            readOnlyDirectory(root) { note.saveNow() }
+            XCTAssertNotNil(note.problem)
+            XCTAssertTrue(note.hasUnsavedChanges)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            let reopened = InkNoteModel(url: url, location: loc(root, url.lastPathComponent))
+            XCTAssertTrue(reopened.texts.isEmpty)
+            reopened.checkForRecovery()
+            reopened.restoreRecovery()
+            XCTAssertEqual(reopened.texts, [text])
+            XCTAssertNil(reopened.problem)
+            XCTAssertEqual(InkDocument.decode(try Data(contentsOf: url))?.texts, [text])
         }
     }
 
@@ -155,6 +264,194 @@ final class NoteSafetyTests: XCTestCase {
             let current = try newerInk(version: InkDocument.supportedVersion)
             try current.write(to: url)
             XCTAssertFalse(InkNoteModel(url: url).isReadOnly)
+        }
+    }
+
+    @MainActor
+    func testHeldLockInOneVaultDoesNotBlockAnother() throws {
+        let rootA = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let rootB = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        for root in [rootA, rootB] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        }
+        defer { for root in [rootA, rootB] { try? FileManager.default.removeItem(at: root) } }
+        let urlA = rootA.appendingPathComponent("A.md"), urlB = rootB.appendingPathComponent("B.md")
+        try Data("a".utf8).write(to: urlA)
+        try Data("b".utf8).write(to: urlB)
+        let a = MarkdownNoteModel(url: urlA), b = MarkdownNoteModel(url: urlB)
+
+        let lockA = SyncEngine.workingTreeLock(for: rootA.path)
+        lockA.lock()
+        defer { lockA.unlock() }
+        b.text = "b1"
+        b.saveNow()
+        XCTAssertEqual(try Data(contentsOf: urlB), Data("b1".utf8))
+        XCTAssertEqual(try Data(contentsOf: urlA), Data("a".utf8))
+        XCTAssertFalse(SyncEngine.workingTreeLock(for: rootB.path) === lockA)
+        _ = a
+    }
+
+    // MARK: Synchronous saves
+
+    @MainActor
+    func testUndoToOriginalThenCloseLeavesOriginalOnDisk() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("A".utf8).write(to: url)
+            let note = MarkdownNoteModel(url: url)
+            note.text = "B"
+            note.saveNow()  // the autosave
+            XCTAssertEqual(try Data(contentsOf: url), Data("B".utf8))
+            note.text = "A"  // undo
+            note.saveNow()  // close
+            XCTAssertEqual(try Data(contentsOf: url), Data("A".utf8))
+            XCTAssertFalse(note.hasUnsavedChanges)
+        }
+    }
+
+    @MainActor
+    func testDiskChangedBehindEditorMakesConflictCopy() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("A".utf8).write(to: url)
+            let note = MarkdownNoteModel(url: url)
+            try Data("Elsewhere".utf8).write(to: url)
+            note.text = "Mine"
+            note.saveNow()
+            XCTAssertEqual(try Data(contentsOf: url), Data("Mine".utf8))
+            let copies = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix("Note (") }
+            XCTAssertEqual(copies.count, 1)
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(copies[0])), Data("Elsewhere".utf8))
+        }
+    }
+
+    // MARK: Recovery files
+
+    @MainActor
+    func testFailedSaveWritesRecoveryFileOutsideVaultAndRelaunchOffersIt() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("Before".utf8).write(to: url)
+            var note: MarkdownNoteModel? = MarkdownNoteModel(url: url, location: loc(root, url.lastPathComponent))
+            note?.text = "Unsaved edit"
+            readOnlyDirectory(root) { note?.saveNow() }
+            XCTAssertNotNil(note?.problem)
+            XCTAssertEqual(recoveryFiles().count, 1)
+            XCTAssertFalse(recoveryFiles()[0].hasPrefix(root.path))
+            note = nil
+
+            // A new model (a relaunch) offers it only after checkForRecovery, and never changes the note by itself.
+            let reopened = MarkdownNoteModel(url: url, location: loc(root, url.lastPathComponent))
+            XCTAssertEqual(reopened.text, "Before")
+            XCTAssertNil(reopened.recoveryOffer)
+            reopened.checkForRecovery()
+            XCTAssertNotNil(reopened.recoveryOffer)
+            XCTAssertEqual(try Data(contentsOf: url), Data("Before".utf8))
+            reopened.restoreRecovery()
+            XCTAssertEqual(reopened.text, "Unsaved edit")
+            XCTAssertFalse(reopened.hasUnsavedChanges)
+            XCTAssertEqual(try Data(contentsOf: url), Data("Unsaved edit".utf8))
+            XCTAssertNil(reopened.problem)
+            XCTAssertEqual(recoveryFiles().count, 0)
+        }
+    }
+
+    @MainActor
+    func testDiscardingRecoveryDeletesItAndKeepsNote() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("Before".utf8).write(to: url)
+            let note = MarkdownNoteModel(url: url, location: loc(root, url.lastPathComponent))
+            note.text = "Unsaved"
+            readOnlyDirectory(root) { note.saveNow() }
+            let reopened = MarkdownNoteModel(url: url, location: loc(root, url.lastPathComponent))
+            reopened.checkForRecovery()
+            XCTAssertNotNil(reopened.recoveryOffer)
+            reopened.discardRecovery()
+            XCTAssertNil(reopened.recoveryOffer)
+            XCTAssertEqual(recoveryFiles().count, 0)
+            XCTAssertEqual(reopened.text, "Before")
+            // Discarding the in-model error does the same.
+            note.discardChanges()
+            XCTAssertNil(note.problem)
+            XCTAssertEqual(note.text, "Before")
+        }
+    }
+
+    @MainActor
+    func testRevertingToSavedContentAfterFailureClearsErrorAndRecovery() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("Before".utf8).write(to: url)
+            let note = MarkdownNoteModel(url: url, location: loc(root, url.lastPathComponent))
+            note.text = "Edited"
+            readOnlyDirectory(root) { note.saveNow() }
+            XCTAssertNotNil(note.problem)
+            XCTAssertEqual(recoveryFiles().count, 1)
+            note.text = "Before"
+            note.saveNow()
+            XCTAssertNil(note.problem)
+            XCTAssertFalse(note.hasUnsavedChanges)
+            XCTAssertEqual(recoveryFiles().count, 0)
+            XCTAssertEqual(try Data(contentsOf: url), Data("Before".utf8))
+        }
+    }
+
+    @MainActor
+    func testInkRecoveryKeepsInProgressTextBox() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.ink")
+            try InkDocument(paper: .grid).encoded().write(to: url)
+            let note = InkNoteModel(url: url, location: loc(root, url.lastPathComponent))
+            let onPage = try XCTUnwrap(note.addText("On the page", at: .zero))
+            let draft = InkText(id: "draft", text: "Still typing", origin: CGPoint(x: 10, y: 200), width: 160)
+            note.updateTextDraft(draft)
+            readOnlyDirectory(root) { note.saveNow() }
+            XCTAssertNotNil(note.problem)
+            XCTAssertEqual(recoveryFiles().count, 1)
+
+            let reopened = InkNoteModel(url: url, location: loc(root, url.lastPathComponent))
+            XCTAssertTrue(reopened.texts.isEmpty)
+            reopened.checkForRecovery()
+            XCTAssertNotNil(reopened.recoveryOffer)
+            reopened.restoreRecovery()
+            XCTAssertEqual(reopened.texts.map(\.id), [onPage.id, "draft"])
+            XCTAssertEqual(reopened.paper, .grid)
+            XCTAssertEqual(InkDocument.decode(try Data(contentsOf: url))?.texts?.map(\.text), ["On the page", "Still typing"])
+            XCTAssertEqual(recoveryFiles().count, 0)
+        }
+    }
+
+    // MARK: Recovery store
+
+    @MainActor
+    func testFailedSaveWritesOneAtomicRecordAndIgnoresLeftovers() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("Before".utf8).write(to: url)
+            let note = MarkdownNoteModel(url: url, location: loc(root, "Note.md"))
+            note.text = "Unsaved edit"
+            readOnlyDirectory(root) { note.saveNow() }
+            let folder = recoveryBase.appendingPathComponent(testVault.uuidString)
+            let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            XCTAssertEqual(names.count, 1)
+            XCTAssertTrue(names[0].hasSuffix(".jetrecovery"))
+            let records = NoteRecovery.records(vaultID: testVault)
+            XCTAssertEqual(records.count, 1)
+            XCTAssertEqual(records[0].relativePath, "Note.md")
+            XCTAssertEqual(records[0].content, Data("Unsaved edit".utf8))
+            XCTAssertEqual(records[0].base, FileBase.of(Data("Before".utf8)))
+            XCTAssertEqual(records[0].vaultID, testVault)
+            XCTAssertFalse(records[0].reason.isEmpty)
+            XCTAssertEqual(names[0], "\(records[0].id.uuidString).jetrecovery")
+
+            let planted = folder.appendingPathComponent(".\(UUID().uuidString).\(UUID().uuidString).tmp")
+            try Data("half".utf8).write(to: planted)
+            let foreign = folder.appendingPathComponent(".x.tmp")
+            try Data("keep".utf8).write(to: foreign)
+            XCTAssertEqual(NoteRecovery.records(vaultID: testVault).count, 1)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: planted.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: foreign.path))
         }
     }
 
@@ -250,6 +547,39 @@ final class NoteSafetyTests: XCTestCase {
         XCTAssertEqual(NoteRecovery.records(vaultID: vault).map(\.id), [record.id])
     }
 
+    @MainActor
+    func testRecordsAreKeyedByVaultIDNotFolder() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("Before".utf8).write(to: url)
+            let note = MarkdownNoteModel(url: url, location: loc(root, "Note.md"))
+            note.text = "Unsaved"
+            readOnlyDirectory(root) { note.saveNow() }
+            let sameFolderOtherVault = MarkdownNoteModel(url: url, location: loc(root, "Note.md", vault: UUID()))
+            sameFolderOtherVault.checkForRecovery()
+            XCTAssertNil(sameFolderOtherVault.recoveryOffer)
+            XCTAssertEqual(NoteRecovery.records(vaultID: testVault).count, 1)
+            NoteRecovery.removeVault(testVault)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: recoveryBase.appendingPathComponent(testVault.uuidString).path))
+        }
+    }
+
+    @MainActor
+    func testRecordIsOfferedAfterTheVaultFolderMoves() throws {
+        try withDirectory { first in
+            try withDirectory { second in
+                try Data("Before".utf8).write(to: first.appendingPathComponent("Note.md"))
+                try Data("Before".utf8).write(to: second.appendingPathComponent("Note.md"))
+                let note = MarkdownNoteModel(url: first.appendingPathComponent("Note.md"), location: loc(first, "Note.md"))
+                note.text = "Unsaved"
+                readOnlyDirectory(first) { note.saveNow() }
+                let moved = MarkdownNoteModel(url: second.appendingPathComponent("Note.md"), location: loc(second, "Note.md"))
+                moved.checkForRecovery()
+                XCTAssertNotNil(moved.recoveryOffer)
+            }
+        }
+    }
+
     func testOldFormatRecoveryFilesAreIgnored() throws {
         let hashDirectory = recoveryBase.appendingPathComponent(String(repeating: "ab", count: 16))
         try FileManager.default.createDirectory(at: hashDirectory, withIntermediateDirectories: true)
@@ -262,6 +592,143 @@ final class NoteSafetyTests: XCTestCase {
         XCTAssertTrue(NoteRecovery.records(vaultID: testVault).isEmpty)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: vaultFolder.path).count, 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: hashDirectory.appendingPathComponent("a.md").path))
+    }
+
+    // MARK: Commit and restore
+
+    private func conflictCopies(_ root: URL, prefix: String) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(prefix + " (conflict ") }
+    }
+
+    @MainActor
+    func testRestoreAfterSyncKeepsNewerTextInConflictCopy() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("A".utf8).write(to: url)
+            let note = MarkdownNoteModel(url: url, location: loc(root, "Note.md"))
+            note.text = "Draft"
+            readOnlyDirectory(root) { XCTAssertEqual(note.saveNow(), .protected) }
+            try Data("B".utf8).write(to: url)
+            let reopened = MarkdownNoteModel(url: url, location: loc(root, "Note.md"))
+            reopened.checkForRecovery()
+            XCTAssertEqual(reopened.recoveryOfferCount, 1)
+            reopened.restoreRecovery()
+            XCTAssertEqual(try Data(contentsOf: url), Data("Draft".utf8))
+            let copies = try conflictCopies(root, prefix: "Note")
+            XCTAssertEqual(copies.count, 1)
+            XCTAssertEqual(try Data(contentsOf: copies[0]), Data("B".utf8))
+            XCTAssertEqual(recoveryFiles().count, 0)
+            XCTAssertNil(reopened.problem)
+        }
+    }
+
+    @MainActor
+    func testRestoreAfterSyncKeepsNewerInkInConflictCopy() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.ink")
+            try InkDocument(paper: .grid).encoded().write(to: url)
+            let note = InkNoteModel(url: url, location: loc(root, "Note.ink"))
+            let text = try XCTUnwrap(note.addText("Draft", at: .zero))
+            readOnlyDirectory(root) { XCTAssertEqual(note.saveNow(), .protected) }
+            let theirs = InkDocument(paper: .lined).encoded()
+            try theirs.write(to: url)
+            let reopened = InkNoteModel(url: url, location: loc(root, "Note.ink"))
+            reopened.checkForRecovery()
+            reopened.restoreRecovery()
+            XCTAssertEqual(InkDocument.decode(try Data(contentsOf: url))?.texts, [text])
+            let copies = try conflictCopies(root, prefix: "Note")
+            XCTAssertEqual(copies.count, 1)
+            XCTAssertEqual(try Data(contentsOf: copies[0]), theirs)
+            XCTAssertEqual(recoveryFiles().count, 0)
+        }
+    }
+
+    @MainActor
+    func testRestoreAfterExternalDeleteDoesNotRecreateNote() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("A".utf8).write(to: url)
+            let note = MarkdownNoteModel(url: url, location: loc(root, "Note.md"))
+            note.text = "Draft"
+            readOnlyDirectory(root) { note.saveNow() }
+            try FileManager.default.removeItem(at: url)
+            let reopened = MarkdownNoteModel(url: url, location: loc(root, "Note.md"))
+            reopened.checkForRecovery()
+            reopened.restoreRecovery()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            XCTAssertEqual(recoveryFiles().count, 1)
+            XCTAssertEqual(reopened.problem?.isGone, true)
+            XCTAssertEqual(reopened.problem?.backedUp, true)
+        }
+    }
+
+    @MainActor
+    func testMCPMoveDuringEditKeepsNoteMovedUntilRecreated() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("Original".utf8).write(to: url)
+            let note = MarkdownNoteModel(url: url, location: loc(root, "Note.md"))
+            note.text = "X"
+            let result = VaultTools(root: root).call("move_note", ["path": "Note.md", "destination": "Moved.md"])
+            XCTAssertFalse(result.isError)
+            XCTAssertEqual(note.saveNow(), .protected)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Moved.md")), Data("Original".utf8))
+            XCTAssertTrue(note.isGone)
+            XCTAssertEqual(recoveryFiles().count, 1)
+            XCTAssertEqual(note.saveNow(allowCreate: true), .clean)
+            XCTAssertEqual(try Data(contentsOf: url), Data("X".utf8))
+            XCTAssertFalse(note.isGone)
+            XCTAssertEqual(recoveryFiles().count, 0)
+        }
+    }
+
+    @MainActor
+    func testCleanEditorWhoseNoteIsDeletedBecomesGoneAndRecovers() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("A".utf8).write(to: url)
+            let note = MarkdownNoteModel(url: url, location: loc(root, "Note.md"))
+            try FileManager.default.removeItem(at: url)
+            note.reloadIfChangedOnDisk()
+            XCTAssertTrue(note.isGone)
+            XCTAssertEqual(note.text, "A")
+            note.text = "ignored"
+            XCTAssertEqual(note.text, "A")
+            XCTAssertEqual(note.saveNow(), .clean)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+            try Data("New".utf8).write(to: url)
+            note.reloadIfChangedOnDisk()
+            XCTAssertFalse(note.isGone)
+            XCTAssertEqual(note.text, "New")
+        }
+    }
+
+    @MainActor
+    func testTwoRestoresGoThroughCommitInOrder() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("A".utf8).write(to: url)
+            let first = MarkdownNoteModel(url: url, location: loc(root, "Note.md"))
+            let second = MarkdownNoteModel(url: url, location: loc(root, "Note.md"))
+            first.text = "one"
+            second.text = "two"
+            readOnlyDirectory(root) { first.saveNow(); second.saveNow() }
+            XCTAssertEqual(recoveryFiles().count, 2)
+            let reopened = MarkdownNoteModel(url: url, location: loc(root, "Note.md"))
+            reopened.checkForRecovery()
+            XCTAssertEqual(reopened.recoveryOfferCount, 2)
+            reopened.restoreRecovery()
+            XCTAssertEqual(try Data(contentsOf: url), Data("two".utf8))
+            XCTAssertEqual(reopened.recoveryOfferCount, 1)
+            reopened.restoreRecovery()
+            XCTAssertEqual(try Data(contentsOf: url), Data("one".utf8))
+            let copies = try conflictCopies(root, prefix: "Note")
+            XCTAssertEqual(copies.count, 1)
+            XCTAssertEqual(try Data(contentsOf: copies[0]), Data("two".utf8))
+            XCTAssertEqual(recoveryFiles().count, 0)
+        }
     }
 
     // MARK: Annotation export

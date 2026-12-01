@@ -12,7 +12,7 @@ struct PlainTextView: View {
     init(session: VaultSession, path: String) {
         self.session = session
         self.path = path
-        _model = State(initialValue: MarkdownNoteModel(url: session.url(for: path)))
+        _model = State(initialValue: MarkdownNoteModel(url: session.url(for: path), location: session.location(for: path)))
     }
 
     var body: some View {
@@ -39,6 +39,7 @@ struct PlainTextView: View {
             }
             .onAppear {
                 model.onWrite = { session.didWriteFile() }
+                model.checkForRecovery()
                 editorID = session.registerEditor { model.saveNow() }
             }
             .onDisappear {
