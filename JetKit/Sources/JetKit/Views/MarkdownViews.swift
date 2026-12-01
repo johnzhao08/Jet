@@ -76,7 +76,7 @@ struct MarkdownNoteView: View {
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
                 if model.isReadOnly { NoteReadOnlyBanner() }
-                NoteBanners(editor: model, claimed: { [] })
+                NoteBanners(editor: model, claimed: { session.claimedRecordIDs }, offers: { session.visibleOffers(for: model) })
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -159,12 +159,10 @@ struct MarkdownNoteView: View {
         .onAppear {
             revealEditorHeading()
             model.onWrite = { session.didWriteFile() }
-            model.checkForRecovery()
-            editorID = session.registerEditor { model.saveNow() }
+            editorID = session.editorAppeared(model)
         }
         .onDisappear {
-            model.saveNow()
-            session.unregisterEditor(editorID)
+            session.editorClosed(editorID)
         }
         .onChange(of: session.headingJump) { revealEditorHeading() }
         .task(id: session.indexVersion) { unlinked = await session.unlinkedMentions(of: path) }

@@ -31,7 +31,7 @@ struct InkNoteView: View {
         content
             .safeAreaInset(edge: .top, spacing: 0) {
                 VStack(spacing: 0) {
-                    NoteBanners(editor: model, claimed: { [] })
+                    NoteBanners(editor: model, claimed: { session.claimedRecordIDs }, offers: { session.visibleOffers(for: model) })
                 }
             }
             .toolbar {
@@ -126,12 +126,10 @@ struct InkNoteView: View {
             }
             .onAppear {
                 model.onWrite = { session.didWriteFile() }
-                model.checkForRecovery()
-                editorID = session.registerEditor { model.saveNow() }
+                editorID = session.editorAppeared(model)
             }
             .onDisappear {
-                model.saveNow()
-                session.unregisterEditor(editorID)
+                session.editorClosed(editorID)
             }
             .onChange(of: session.contentVersion) { model.reloadIfChangedOnDisk() }
             .alert("Share with Annotations", isPresented: Binding(get: { annotationsNotice != nil },

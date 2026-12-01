@@ -873,6 +873,355 @@ final class NoteSafetyTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testClaimedRecordCannotBeRestoredElsewhere() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("A".utf8).write(to: url)
+            let owner = MarkdownNoteModel(url: url, location: loc(root, "Note.md"))
+            owner.text = "Mine"
+            readOnlyDirectory(root) { owner.saveNow() }
+            let claimed = try XCTUnwrap(owner.recordID)
+            let other = MarkdownNoteModel(url: url, location: loc(root, "Note.md"))
+            other.checkForRecovery(excluding: [claimed])
+            XCTAssertNil(other.recoveryOffer)
+            other.checkForRecovery()
+            XCTAssertNotNil(other.recoveryOffer)
+            other.restoreRecovery(claimed: [claimed])
+            XCTAssertEqual(try Data(contentsOf: url), Data("A".utf8))
+            XCTAssertNil(other.recoveryOffer)
+            XCTAssertEqual(recoveryFiles().count, 1)
+        }
+    }
+
+    // MARK: Delete, rename and move with open editors
+
+    @MainActor
+    private func makeSession(_ root: URL) throws -> VaultSession {
+        try FileManager.default.createDirectory(at: root.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        return VaultSession(ref: VaultRef(name: "Test", location: root.path))
+    }
+
+    // MARK: Editor lifecycle
+
+    @MainActor
+    private func openNote(_ session: VaultSession, _ root: URL, _ name: String, _ content: String = "Before") throws
+        -> (model: MarkdownNoteModel, id: UUID) {
+        let url = root.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: url.path) { try Data(content.utf8).write(to: url) }
+        let model = MarkdownNoteModel(url: url, location: session.location(for: name))
+        return (model, session.register(model))
+    }
+
+    @MainActor
+    func testEditWithNoRecordIsUnprotectedUntilItCanBeStored() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let (note, _) = try openNote(session, root, "Note.md")
+            note.text = "Edit"
+            try FileManager.default.createDirectory(at: recoveryBase, withIntermediateDirectories: true)
+            chmod(recoveryBase.path, 0o500)
+            defer { chmod(recoveryBase.path, 0o700) }
+            try readOnlyDirectory(root) {
+                XCTAssertEqual(note.saveNow(), .unprotected)
+                XCTAssertEqual(note.problem?.backedUp, false)
+                XCTAssertEqual(note.text, "Edit")
+                XCTAssertTrue(note.hasUnsavedChanges)
+                session.rename("Note.md", to: "Renamed")
+                XCTAssertNotNil(session.fileOperationError)
+                XCTAssertEqual(session.protectEdits(), ["Note.md"])
+                XCTAssertEqual(recoveryFiles().count, 0)
+                chmod(recoveryBase.path, 0o700)
+                XCTAssertEqual(session.flushEditors(), .protected)
+                XCTAssertEqual(recoveryFiles().count, 1)
+                XCTAssertTrue(session.protectEdits().isEmpty)
+            }
+        }
+    }
+
+    @MainActor
+    func testClosingAWindowWithAnUnprotectedEditKeepsItForTheNextOne() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let (note, id) = try openNote(session, root, "Note.md")
+            note.text = "Edit"
+            try FileManager.default.createDirectory(at: recoveryBase, withIntermediateDirectories: true)
+            chmod(recoveryBase.path, 0o500)
+            defer { chmod(recoveryBase.path, 0o700) }
+            readOnlyDirectory(root) { session.editorClosed(id) }
+            XCTAssertEqual(session.unprotectedEdits.count, 1)
+            XCTAssertEqual(session.flushEditors(), .unprotected)
+
+            let next = MarkdownNoteModel(url: root.appendingPathComponent("Note.md"), location: session.location(for: "Note.md"))
+            _ = session.editorAppeared(next)
+            XCTAssertEqual(next.text, "Edit")
+            XCTAssertTrue(next.hasUnsavedChanges)
+            XCTAssertTrue(session.unprotectedEdits.isEmpty)
+            XCTAssertEqual(next.saveNow(), .clean)
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Note.md")), Data("Edit".utf8))
+        }
+    }
+
+    @MainActor
+    func testRefusedAdoptionKeepsTheUnprotectedEditParked() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let (note, id) = try openNote(session, root, "Note.md")
+            note.text = "Edit"
+            try FileManager.default.createDirectory(at: recoveryBase, withIntermediateDirectories: true)
+            chmod(recoveryBase.path, 0o500)
+            defer { chmod(recoveryBase.path, 0o700) }
+            readOnlyDirectory(root) { session.editorClosed(id) }
+            XCTAssertEqual(session.unprotectedEdits.count, 1)
+
+            let file = root.appendingPathComponent("Note.md")
+            chmod(file.path, 0o000)
+            defer { chmod(file.path, 0o644) }
+            let refused = MarkdownNoteModel(url: file, location: session.location(for: "Note.md"))
+            XCTAssertTrue(refused.isReadOnly)
+            _ = session.editorAppeared(refused)
+            XCTAssertEqual(session.unprotectedEdits.count, 1)
+            XCTAssertEqual(session.protectEdits(), ["Note.md"])
+
+            chmod(file.path, 0o644)
+            let next = MarkdownNoteModel(url: file, location: session.location(for: "Note.md"))
+            _ = session.editorAppeared(next)
+            XCTAssertEqual(next.text, "Edit")
+            XCTAssertTrue(session.unprotectedEdits.isEmpty)
+        }
+    }
+
+    @MainActor
+    func testTwoWindowsKeepSeparateRecordsAndClaimThem() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let (first, _) = try openNote(session, root, "Note.md", "A")
+            let (second, secondID) = try openNote(session, root, "Note.md", "A")
+            first.text = "one"
+            second.text = "two"
+            readOnlyDirectory(root) { first.saveNow(); second.saveNow() }
+            XCTAssertEqual(recoveryFiles().count, 2)
+            XCTAssertNotEqual(first.recordID, second.recordID)
+            let secondRecord = try XCTUnwrap(second.recordID)
+            XCTAssertEqual(first.saveNow(), .clean)
+            XCTAssertEqual(NoteRecovery.records(vaultID: session.ref.id).map(\.id), [secondRecord])
+
+            let third = MarkdownNoteModel(url: root.appendingPathComponent("Note.md"), location: session.location(for: "Note.md"))
+            _ = session.editorAppeared(third)
+            XCTAssertNil(third.recoveryOffer)
+            session.unregisterEditor(secondID)
+            third.checkForRecovery(excluding: session.claimedRecordIDs)
+            XCTAssertEqual(third.recoveryOffer?.id, secondRecord)
+        }
+    }
+
+    @MainActor
+    func testStaleOfferInASecondWindowCannotDiscardAClaimedRecord() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let url = root.appendingPathComponent("Note.md")
+            try Data("Before".utf8).write(to: url)
+            var failed: MarkdownNoteModel? = MarkdownNoteModel(url: url, location: session.location(for: "Note.md"))
+            failed?.text = "Draft"
+            readOnlyDirectory(root) { failed?.saveNow() }
+            failed = nil
+            let (first, _) = try openNote(session, root, "Note.md")
+            let (second, _) = try openNote(session, root, "Note.md")
+            first.checkForRecovery(excluding: session.claimedRecordIDs)
+            second.checkForRecovery(excluding: session.claimedRecordIDs)
+            let offered = try XCTUnwrap(first.recoveryOffer?.id)
+            XCTAssertEqual(second.recoveryOffer?.id, offered)
+
+            readOnlyDirectory(root) { first.restoreRecovery(claimed: session.claimedRecordIDs) }
+            XCTAssertEqual(first.text, "Draft")
+            XCTAssertEqual(first.recordID, offered)
+            second.discardRecovery(claimed: session.claimedRecordIDs)
+            XCTAssertNil(second.recoveryOffer)
+            XCTAssertEqual(NoteRecovery.records(vaultID: session.ref.id).map(\.id), [offered])
+            XCTAssertEqual(first.saveNow(), .clean)
+            XCTAssertEqual(try Data(contentsOf: url), Data("Draft".utf8))
+        }
+    }
+
+    @MainActor
+    func testHardLinkedCaseVariantIsNotTheSameNoteOnCaseSensitiveVolume() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let first = root.appendingPathComponent("Note.md")
+            try Data("x".utf8).write(to: first)
+            let second = root.appendingPathComponent("note.md")
+            if !FileManager.default.fileExists(atPath: second.path) {
+                XCTAssertEqual(link(first.path, second.path), 0)
+            }
+            let storage = NoteStorage(url: second, location: session.location(for: "note.md"))
+            XCTAssertFalse(storage.isThisNote("Note.md", caseInsensitiveVolume: { _ in false }))
+            XCTAssertTrue(storage.isThisNote("Note.md", caseInsensitiveVolume: { _ in true }))
+            XCTAssertTrue(storage.isThisNote("note.md", caseInsensitiveVolume: { _ in false }))
+            XCTAssertFalse(storage.isThisNote("Other.md", caseInsensitiveVolume: { _ in true }))
+        }
+    }
+
+    @MainActor
+    func testCaseMatchAsksTheNoteFilesOwnVolumeNotTheVaultRoot() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let first = root.appendingPathComponent("Note.md")
+            try Data("x".utf8).write(to: first)
+            let second = root.appendingPathComponent("note.md")
+            if !FileManager.default.fileExists(atPath: second.path) {
+                XCTAssertEqual(link(first.path, second.path), 0)
+            }
+            let storage = NoteStorage(url: second, location: session.location(for: "note.md"))
+            var asked: [String] = []
+            // The vault root is case-insensitive but the note's own volume (mounted beneath) is not.
+            XCTAssertFalse(storage.isThisNote("Note.md", caseInsensitiveVolume: { url in
+                asked.append(url.lastPathComponent)
+                return url.standardizedFileURL == root.standardizedFileURL
+            }))
+            XCTAssertTrue(asked.contains("note.md"))
+            // Either file on a case-sensitive or unknown volume keeps exact matching.
+            XCTAssertFalse(storage.isThisNote("Note.md", caseInsensitiveVolume: { $0.lastPathComponent == "Note.md" }))
+            XCTAssertFalse(storage.isThisNote("Note.md", caseInsensitiveVolume: { $0.lastPathComponent == "note.md" }))
+            XCTAssertTrue(storage.isThisNote("Note.md", caseInsensitiveVolume: { _ in true }))
+        }
+    }
+
+    @MainActor
+    func testOfferDisappearsFromOtherWindowOnceClaimed() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let (other, _) = try openNote(session, root, "Note.md")
+            let record = RecoveryRecord(id: UUID(), vaultID: session.ref.id, relativePath: "Note.md", base: .of(Data("Before".utf8)),
+                                        content: Data("edit".utf8), reason: "test")
+            try NoteRecovery.store(record)
+            other.checkForRecovery()
+            XCTAssertEqual(session.visibleOffers(for: other).map(\.id), [record.id])
+
+            let (claimer, _) = try openNote(session, root, "Note.md")
+            claimer.checkForRecovery()
+            var changed = false
+            withObservationTracking { _ = session.visibleOffers(for: other) } onChange: { changed = true }
+            XCTAssertFalse(changed)
+            readOnlyDirectory(root) { claimer.restoreRecovery() }
+            XCTAssertEqual(claimer.recordID, record.id)
+            XCTAssertTrue(changed)
+            XCTAssertTrue(session.visibleOffers(for: other).isEmpty)
+        }
+    }
+
+    @MainActor
+    func testBannerActsOnTheDisplayedOfferWhenAnEarlierOneIsClaimed() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let (viewer, _) = try openNote(session, root, "Note.md")
+            let vaultID = session.ref.id
+            func store(_ text: String, _ age: TimeInterval) throws -> UUID {
+                let record = RecoveryRecord(id: UUID(), vaultID: vaultID, relativePath: "Note.md", base: .of(Data("Before".utf8)),
+                                            content: Data(text.utf8), reason: "test",
+                                            created: Date(timeIntervalSinceNow: -age), updated: Date(timeIntervalSinceNow: -age))
+                try NoteRecovery.store(record)
+                return record.id
+            }
+            let a = try store("A", 1), b = try store("B", 100)
+            viewer.checkForRecovery()
+            XCTAssertEqual(viewer.recoveryOffers.map(\.id), [a, b])
+            // Another window claims A; the banner now shows B.
+            let (holder, _) = try openNote(session, root, "Note.md")
+            holder.adopt(PendingEdit(content: Data("A".utf8), base: .of(Data("Before".utf8)), recordID: a,
+                                     relativePath: "Note.md", created: Date()))
+            let shown = try XCTUnwrap(session.visibleOffers(for: viewer).first?.id)
+            XCTAssertEqual(shown, b)
+
+            // Through the banner's own button action, with the list the banner renders.
+            RecoveryOfferActions.perform(.discard, on: session.visibleOffers(for: viewer), editor: viewer,
+                                         claimed: session.claimedRecordIDs)
+            XCTAssertNotNil(NoteRecovery.load(id: a, vaultID: session.ref.id))
+            XCTAssertNil(NoteRecovery.load(id: b, vaultID: session.ref.id))
+
+            let c = try store("C", 200)
+            viewer.checkForRecovery()
+            XCTAssertEqual(session.visibleOffers(for: viewer).first?.id, c)
+            readOnlyDirectory(root) {
+                RecoveryOfferActions.perform(.restore, on: session.visibleOffers(for: viewer), editor: viewer,
+                                             claimed: session.claimedRecordIDs)
+            }
+            XCTAssertEqual(viewer.recordID, c)
+            XCTAssertNotNil(NoteRecovery.load(id: a, vaultID: session.ref.id))
+            XCTAssertEqual(holder.recordID, a)
+        }
+    }
+
+    @MainActor
+    func testDirectoryInPlaceOfARecordIsNeitherOfferedNorDeleted() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let (viewer, _) = try openNote(session, root, "Note.md")
+            let record = RecoveryRecord(id: UUID(), vaultID: session.ref.id, relativePath: "Note.md", base: .of(Data("Before".utf8)),
+                                        content: Data("edit".utf8), reason: "test")
+            try NoteRecovery.store(record)
+            viewer.checkForRecovery()
+            XCTAssertEqual(session.visibleOffers(for: viewer).map(\.id), [record.id])
+            // Something replaces the record file with a directory after the offer was cached.
+            let path = recoveryBase.appendingPathComponent(session.ref.id.uuidString)
+                .appendingPathComponent("\(record.id.uuidString).jetrecovery")
+            try FileManager.default.removeItem(at: path)
+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+            let inside = path.appendingPathComponent("keep.txt")
+            try Data("keep".utf8).write(to: inside)
+            XCTAssertTrue(session.visibleOffers(for: viewer).isEmpty)
+            NoteRecovery.remove(id: record.id, vaultID: session.ref.id)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: inside.path))
+        }
+    }
+
+    func testSymlinkNamedLikeARecordIsNotRead() throws {
+        let vaultID = UUID()
+        let elsewhere = FileManager.default.temporaryDirectory.appendingPathComponent("elsewhere-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: elsewhere) }
+        // A real record stored for another vault, then linked into this vault's folder under a record name.
+        let other = RecoveryRecord(id: UUID(), vaultID: vaultID, relativePath: "Note.md", base: .absent,
+                                   content: Data("x".utf8), reason: "test")
+        try NoteRecovery.store(other)
+        let folder = recoveryBase.appendingPathComponent(vaultID.uuidString)
+        let real = folder.appendingPathComponent("\(other.id.uuidString).jetrecovery")
+        let moved = elsewhere.appendingPathComponent("real.jetrecovery")
+        try FileManager.default.moveItem(at: real, to: moved)
+        try FileManager.default.createSymbolicLink(at: real, withDestinationURL: moved)
+        XCTAssertTrue(NoteRecovery.records(vaultID: vaultID).isEmpty)
+    }
+
+    @MainActor
+    func testConsumedRecordDisappearsFromOtherWindowsOffers() throws {
+        try withDirectory { root in
+            let session = try makeSession(root)
+            let (first, _) = try openNote(session, root, "Note.md")
+            let (second, _) = try openNote(session, root, "Note.md")
+            let record = RecoveryRecord(id: UUID(), vaultID: session.ref.id, relativePath: "Note.md", base: .of(Data("Before".utf8)),
+                                        content: Data("edit".utf8), reason: "test")
+            try NoteRecovery.store(record)
+            first.checkForRecovery()
+            second.checkForRecovery()
+            XCTAssertEqual(session.visibleOffers(for: second).map(\.id), [record.id])
+            first.restoreRecovery(offer: record.id, claimed: session.claimedRecordIDs)
+            XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("Note.md"), encoding: .utf8), "edit")
+            XCTAssertNil(first.recordID)
+            XCTAssertTrue(session.visibleOffers(for: second).isEmpty)
+
+            let other = RecoveryRecord(id: UUID(), vaultID: session.ref.id, relativePath: "Note.md", base: .of(Data("edit".utf8)),
+                                       content: Data("more".utf8), reason: "test")
+            try NoteRecovery.store(other)
+            first.checkForRecovery()
+            second.checkForRecovery()
+            var changed = false
+            withObservationTracking { _ = session.visibleOffers(for: second) } onChange: { changed = true }
+            first.discardRecovery(offer: other.id, claimed: session.claimedRecordIDs)
+            XCTAssertTrue(changed)
+            XCTAssertTrue(session.visibleOffers(for: second).isEmpty)
+        }
+    }
+
     // MARK: Save a Copy
 
     @MainActor

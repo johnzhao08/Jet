@@ -96,8 +96,11 @@ public struct PendingEdit: Equatable, Sendable {
 @MainActor
 public protocol NoteEditor: AnyObject {
     var url: URL { get }
+    /// The note's path inside its vault.
+    var relativePath: String { get }
     var recordID: UUID? { get }
     var problem: SaveProblem? { get }
+    var recoveryOffers: [RecoveryOffer] { get }
     var recoveryOffer: RecoveryOffer? { get }
     var recoveryOfferCount: Int { get }
     /// Whether there is an unsaved edit. Cheap: unlike `pendingEdit` it serializes nothing.
@@ -107,12 +110,15 @@ public protocol NoteEditor: AnyObject {
     /// The bytes the note would be saved as now (for Save a Copy).
     var copyData: Data? { get }
     @discardableResult func saveNow(allowCreate: Bool) -> SaveOutcome
-    func adopt(_ edit: PendingEdit)
+    /// True when the editor took the edit over; false leaves the edit with its caller.
+    @discardableResult func adopt(_ edit: PendingEdit) -> Bool
+    func checkForRecovery(excluding claimed: Set<UUID>)
     /// Stops this editor for good (its note was deleted or moved). Never touches recovery records.
     func detach()
     func discardChanges()
-    func restoreRecovery(claimed: Set<UUID>)
-    func discardRecovery()
+    /// Acts on the offer with id `offer` (the first one when nil), and only on it.
+    func restoreRecovery(offer: UUID?, claimed: Set<UUID>)
+    func discardRecovery(offer: UUID?, claimed: Set<UUID>)
 }
 
 extension NoteEditor {
@@ -136,7 +142,9 @@ final class NoteStorage {
     var base: FileBase = .absent
     /// Those bytes (nil when it was missing), so a discard can show them even if the file is now gone.
     var baseData: Data?
-    var recordID: UUID?
+    var recordID: UUID? { didSet { if oldValue != recordID { onClaimChange?() } } }
+    /// Called when the record this note holds changes, so views showing other windows' offers refresh.
+    var onClaimChange: (() -> Void)?
     var recordCreated: Date?
 
     init(url: URL, location: NoteLocation?) {
@@ -193,7 +201,7 @@ final class NoteStorage {
         let disk = try? NoteFile.read(url)
         var offers: [RecoveryOffer] = []
         for record in NoteRecovery.records(vaultID: location.vaultID)
-        where record.relativePath == location.relativePath && record.id != recordID && !claimed.contains(record.id) {
+        where isThisNote(record.relativePath) && record.id != recordID && !claimed.contains(record.id) {
             if let disk, record.content == disk {
                 NoteRecovery.remove(id: record.id, vaultID: location.vaultID)
             } else {
@@ -203,9 +211,40 @@ final class NoteStorage {
         return offers
     }
 
+    /// Whether a record written for `path` belongs to this note. Exact match, or (when the note was renamed
+    /// only in letter case on a case-insensitive volume, `Note.md` to `note.md`) the same file under a
+    /// spelling that differs only by case. Case-sensitive (or unknown) volumes keep exact matching, since
+    /// there `Note.md` and `note.md` can be separate hard links to one inode.
+    func isThisNote(_ path: String, caseInsensitiveVolume: ((URL) -> Bool)? = nil) -> Bool {
+        if path == location.relativePath { return true }
+        guard path.caseInsensitiveCompare(location.relativePath) == .orderedSame else { return false }
+        let other = location.root.appendingPathComponent(path)
+        // Both files must sit on a volume confirmed case-insensitive (a case-sensitive volume can be mounted
+        // beneath the vault), and on the same one. Unknown keeps exact matching.
+        let check = caseInsensitiveVolume ?? Self.isConfirmedCaseInsensitive
+        guard check(url), check(other), Self.sameVolume(url, other) else { return false }
+        var mine = stat(), theirs = stat()
+        guard lstat(url.path, &mine) == 0, lstat(other.path, &theirs) == 0 else { return false }
+        return mine.st_dev == theirs.st_dev && mine.st_ino == theirs.st_ino
+    }
+
+    private static func isConfirmedCaseInsensitive(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?.volumeSupportsCaseSensitiveNames == false
+    }
+
+    private static func sameVolume(_ a: URL, _ b: URL) -> Bool {
+        let keys: Set<URLResourceKey> = [.volumeIdentifierKey]
+        guard let x = try? a.resourceValues(forKeys: keys).volumeIdentifier as? NSObject,
+              let y = try? b.resourceValues(forKeys: keys).volumeIdentifier as? NSObject else { return false }
+        return x.isEqual(y)
+    }
+
     func record(_ id: UUID) -> RecoveryRecord? { NoteRecovery.load(id: id, vaultID: location.vaultID) }
 
-    func discardRecord(_ id: UUID) { NoteRecovery.remove(id: id, vaultID: location.vaultID) }
+    func discardRecord(_ id: UUID) {
+        NoteRecovery.remove(id: id, vaultID: location.vaultID)
+        onClaimChange?()
+    }
 }
 
 /// What a finger or the Pencil does on a handwritten page, besides writing with the picked tool.
@@ -317,7 +356,9 @@ public final class InkNoteModel: NoteEditor {
     public var recoveryOffer: RecoveryOffer? { recoveryOffers.first }
     public var recoveryOfferCount: Int { recoveryOffers.count }
     public var hasUnsavedChanges: Bool { dirty }
-    public var recordID: UUID? { storage.recordID }
+    public var recordID: UUID? { _ = claimTick; return storage.recordID }
+    private var claimTick = 0
+    public var relativePath: String { storage.location.relativePath }
     private var refusesEdits: Bool { isReadOnly || missingOnDisk }
     public var isGone: Bool { missingOnDisk || saveProblem?.isGone == true }
     /// Whether typing and drawing reach this editor. A clean editor whose file is gone refuses edits, so the view must too.
@@ -340,6 +381,7 @@ public final class InkNoteModel: NoteEditor {
     public init(url: URL, location: NoteLocation? = nil) {
         self.url = url
         storage = NoteStorage(url: url, location: location)
+        storage.onClaimChange = { [weak self] in self?.claimTick &+= 1 }
         reloadFromDisk(force: true)
     }
 
@@ -371,10 +413,8 @@ public final class InkNoteModel: NoteEditor {
 
     /// Takes over an unsaved edit from another editor (a closed window, or a recovery record) as this
     /// editor's own unsaved change.
-    public func adopt(_ edit: PendingEdit) { _ = tryAdopt(edit) }
-
-    /// `adopt`, reporting whether the edit was taken. Nothing changes when it was refused.
-    private func tryAdopt(_ edit: PendingEdit) -> Bool {
+    @discardableResult
+    public func adopt(_ edit: PendingEdit) -> Bool {
         guard !detached, !isReadOnly, apply(edit.content) else { return false }
         storage.base = edit.base
         storage.recordID = edit.recordID
@@ -412,8 +452,11 @@ public final class InkNoteModel: NoteEditor {
 
     /// Loads the offered record as an unsaved edit against the file state it was written from, and saves it
     /// at once: newer disk content goes to a conflict copy, and a missing file is not recreated.
-    public func restoreRecovery(claimed: Set<UUID> = []) {
-        guard let offer = recoveryOffer, !claimed.contains(offer.id), !detached, !isReadOnly else { return }
+    public func restoreRecovery(offer id: UUID? = nil, claimed: Set<UUID> = []) {
+        guard let offer = id == nil ? recoveryOffer : recoveryOffers.first(where: { $0.id == id }),
+              !detached, !isReadOnly else { return }
+        // Another window took this record since it was offered: the offer is stale.
+        guard !claimed.contains(offer.id) else { recoveryOffers.removeAll { $0.id == offer.id }; return }
         if dirty {
             guard saveProblem == nil, saveNow() == .clean else { return }
         }
@@ -421,15 +464,16 @@ public final class InkNoteModel: NoteEditor {
             recoveryOffers.removeAll { $0.id == offer.id }
             return
         }
-        guard tryAdopt(PendingEdit(content: record.content, base: record.base, recordID: record.id,
-                                   relativePath: record.relativePath, created: record.created)) else { return }
+        guard adopt(PendingEdit(content: record.content, base: record.base, recordID: record.id,
+                                relativePath: record.relativePath, created: record.created)) else { return }
         recoveryOffers.removeAll { $0.id == offer.id }
         saveNow()
     }
 
-    public func discardRecovery() {
-        guard let offer = recoveryOffer else { return }
-        storage.discardRecord(offer.id)
+    public func discardRecovery(offer id: UUID? = nil, claimed: Set<UUID> = []) {
+        guard let offer = id == nil ? recoveryOffer : recoveryOffers.first(where: { $0.id == id }) else { return }
+        // A record another window holds protects that window's draft; never delete it from here.
+        if !claimed.contains(offer.id) { storage.discardRecord(offer.id) }
         recoveryOffers.removeAll { $0.id == offer.id }
     }
 
@@ -708,7 +752,9 @@ public final class MarkdownNoteModel: NoteEditor {
     public var recoveryOffer: RecoveryOffer? { recoveryOffers.first }
     public var recoveryOfferCount: Int { recoveryOffers.count }
     public var hasUnsavedChanges: Bool { dirty }
-    public var recordID: UUID? { storage.recordID }
+    public var recordID: UUID? { _ = claimTick; return storage.recordID }
+    private var claimTick = 0
+    public var relativePath: String { storage.location.relativePath }
     public var isGone: Bool { missingOnDisk || saveProblem?.isGone == true }
     /// Whether typing and drawing reach this editor. A clean editor whose file is gone refuses edits, so the view must too.
     public var isEditable: Bool { !isReadOnly && !(isGone && !hasUnsavedChanges) }
@@ -719,6 +765,7 @@ public final class MarkdownNoteModel: NoteEditor {
     public init(url: URL, location: NoteLocation? = nil) {
         self.url = url
         storage = NoteStorage(url: url, location: location)
+        storage.onClaimChange = { [weak self] in self?.claimTick &+= 1 }
         reloadFromDisk(force: true)
     }
 
@@ -750,8 +797,9 @@ public final class MarkdownNoteModel: NoteEditor {
 
     /// Takes over an unsaved edit (from a closed window, or a recovery record) as this editor's own
     /// unsaved change, written against the file state the edit started from.
-    public func adopt(_ edit: PendingEdit) {
-        guard !detached, !isReadOnly, let adopted = String(data: edit.content, encoding: .utf8) else { return }
+    @discardableResult
+    public func adopt(_ edit: PendingEdit) -> Bool {
+        guard !detached, !isReadOnly, let adopted = String(data: edit.content, encoding: .utf8) else { return false }
         loadedText = adopted
         baseText = nil
         storage.base = edit.base
@@ -759,6 +807,7 @@ public final class MarkdownNoteModel: NoteEditor {
         storage.recordCreated = edit.created
         dirty = true
         scheduleSave()
+        return true
     }
 
     /// Looks for unsaved content kept by earlier failed saves and offers it. Called by the view
@@ -770,8 +819,11 @@ public final class MarkdownNoteModel: NoteEditor {
 
     /// Loads the offered record as an unsaved edit against the file state it was written from, and saves it
     /// at once: newer disk content goes to a conflict copy, and a missing file is not recreated.
-    public func restoreRecovery(claimed: Set<UUID> = []) {
-        guard let offer = recoveryOffer, !claimed.contains(offer.id), !detached, !isReadOnly else { return }
+    public func restoreRecovery(offer id: UUID? = nil, claimed: Set<UUID> = []) {
+        guard let offer = id == nil ? recoveryOffer : recoveryOffers.first(where: { $0.id == id }),
+              !detached, !isReadOnly else { return }
+        // Another window took this record since it was offered: the offer is stale.
+        guard !claimed.contains(offer.id) else { recoveryOffers.removeAll { $0.id == offer.id }; return }
         if dirty {
             guard saveProblem == nil, saveNow() == .clean else { return }
         }
@@ -786,9 +838,10 @@ public final class MarkdownNoteModel: NoteEditor {
         saveNow()
     }
 
-    public func discardRecovery() {
-        guard let offer = recoveryOffer else { return }
-        storage.discardRecord(offer.id)
+    public func discardRecovery(offer id: UUID? = nil, claimed: Set<UUID> = []) {
+        guard let offer = id == nil ? recoveryOffer : recoveryOffers.first(where: { $0.id == id }) else { return }
+        // A record another window holds protects that window's draft; never delete it from here.
+        if !claimed.contains(offer.id) { storage.discardRecord(offer.id) }
         recoveryOffers.removeAll { $0.id == offer.id }
     }
 
