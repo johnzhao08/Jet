@@ -34,6 +34,8 @@ struct MarkdownReader: ReaderRepresentable {
     let fontSize: CGFloat
     let jump: MarkdownHeadingJump?
     let output: MarkdownOutputRequest?
+    /// Called after a checkbox toggle changed the note.
+    var onUserEdit: () -> Void = {}
 
     #if os(macOS)
     var wordCountID: UUID? = nil
@@ -229,7 +231,7 @@ struct MarkdownReader: ReaderRepresentable {
             let session = parent.session
             switch action {
             case "toggle":
-                if let line = body["value"] as? Int { parent.model.toggleTask(atLine: line) }
+                if let line = body["value"] as? Int { parent.model.toggleTask(atLine: line, onUserEdit: parent.onUserEdit) }
             case "tag":
                 if let tag = body["value"] as? String { session.sidebarQuery = "#" + tag }
             case "open", "embed":

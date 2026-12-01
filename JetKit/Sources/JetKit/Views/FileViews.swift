@@ -191,6 +191,23 @@ struct CompositionConflictNotice: Equatable {
     mutating func userEdited() { dismiss() }
 }
 
+/// Reading-mode edits change the note directly, bypassing the editor, so they report themselves.
+extension MarkdownNoteModel {
+    /// Flips a task checkbox and reports it when the note really changed.
+    func toggleTask(atLine line: Int, onUserEdit: () -> Void) {
+        let before = text
+        toggleTask(atLine: line)
+        if text != before { onUserEdit() }
+    }
+
+    /// Appends a picture's embed at the end of the note and reports it when the note really changed.
+    func appendEmbed(_ embed: String, onUserEdit: () -> Void) {
+        let before = text
+        text = TextInsertion.appending(embed, to: text)
+        if text != before { onUserEdit() }
+    }
+}
+
 struct CompositionConflictBanner: View {
     let dismiss: () -> Void
 

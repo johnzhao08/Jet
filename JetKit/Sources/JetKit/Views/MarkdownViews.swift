@@ -41,7 +41,8 @@ struct MarkdownNoteView: View {
         Group {
             if reading || !model.isEditable {
                 MarkdownReader(session: session, model: model, path: path, text: model.text, version: session.contentVersion,
-                               fontSize: fontSize, jump: session.headingJump, output: output, follow: follow) { result in
+                               fontSize: fontSize, jump: session.headingJump, output: output,
+                               onUserEdit: { compositionNotice.userEdited() }, follow: follow) { result in
                     switch result {
                     case .success(let data): pdf = MarkdownPDFDocument(data); exporting = true
                     case .failure(let error): message = error.localizedDescription
@@ -260,7 +261,7 @@ struct MarkdownNoteView: View {
         guard model.isEditable else { return }
         let embed = "![[\(session.linkTarget(for: imagePath))]]"
         if reading {
-            model.text = TextInsertion.appending(embed, to: model.text)
+            model.appendEmbed(embed) { compositionNotice.userEdited() }
         } else {
             insertion = embed
         }

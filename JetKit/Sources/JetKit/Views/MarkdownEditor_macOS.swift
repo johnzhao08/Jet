@@ -164,7 +164,8 @@ struct MarkdownTextView: NSViewRepresentable {
             // A redraw repeats the last committed value. A newer binding value is a deferred reload:
             // replay what the user composed onto it rather than discarding either side.
             if finishedComposition, parent.text != synchronizedText {
-                let merged = CompositionMerge.merge(base: base, local: textView.string, external: parent.text)
+                let localText = textView.string
+                let merged = CompositionMerge.merge(base: base, local: localText, external: parent.text)
                 if textView.string != merged.text {
                     textView.string = merged.text
                     textView.setSelectedRange(NSRange(location: min(merged.cursor, merged.text.utf16.count), length: 0))
@@ -175,6 +176,9 @@ struct MarkdownTextView: NSViewRepresentable {
                 // Only when the user's text was appended and the note really took it.
                 if CompositionConflictNotice.shouldRaise(merged, external: external), parent.text == merged.text {
                     parent.onCompositionConflict()
+                } else if !merged.conflicted, localText != base, parent.text == merged.text {
+                    // The user's composition went into the note beside the reload: they edited it.
+                    parent.onUserEdit()
                 }
             } else {
                 if textView.string != synchronizedText { parent.onUserEdit() }

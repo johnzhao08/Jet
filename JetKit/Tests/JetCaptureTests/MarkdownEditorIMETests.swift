@@ -77,14 +77,49 @@ final class MarkdownEditorIMETests: XCTestCase {
         XCTAssertEqual(conflicts, 1)
     }
 
+    @MainActor
+    func testExternalReloadKeepsNoticeUntilUserEdits() {
+        var notice = CompositionConflictNotice()
+        notice.conflicted()
+        let (view, editor, coordinator) = makeEditor(onUserEdit: { notice.userEdited() })
+
+        editor.text = "# reloaded"
+        coordinator.update(editor)
+        XCTAssertEqual(view.string, "# reloaded")
+        XCTAssertTrue(notice.isShown)
+
+        view.insertText("a", replacementRange: NSRange(location: view.string.utf16.count, length: 0))
+        XCTAssertEqual(editor.text, "# reloadeda")
+        XCTAssertFalse(notice.isShown)
+    }
+
+    @MainActor
+    func testAcceptedNonConflictingMergeWithUserTextClearsNotice() {
+        var notice = CompositionConflictNotice()
+        notice.conflicted()
+        var conflicts = 0
+        let (view, editor, coordinator) = makeEditor(text: "# \n\ntail", onConflict: { conflicts += 1 },
+                                                     onUserEdit: { notice.userEdited() })
+        view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: implicitRange)
+        editor.text = "# \n\ntail more"
+        coordinator.update(editor)
+        XCTAssertTrue(notice.isShown)
+
+        view.insertText("你", replacementRange: implicitRange)
+        XCTAssertEqual(editor.text, "# 你\n\ntail more")
+        XCTAssertEqual(conflicts, 0)
+        XCTAssertFalse(notice.isShown)
+    }
+
     private let implicitRange = NSRange(location: NSNotFound, length: 0)
 
     @MainActor
-    private func makeEditor(text initial: String = "# ", onConflict: @escaping () -> Void = {}) -> (MarkdownNSTextView, MarkdownTextView, MarkdownTextView.Coordinator) {
+    private func makeEditor(text initial: String = "# ", onConflict: @escaping () -> Void = {},
+                            onUserEdit: @escaping () -> Void = {}) -> (MarkdownNSTextView, MarkdownTextView, MarkdownTextView.Coordinator) {
         _ = NSApplication.shared
         var text = initial
         let editor = MarkdownTextView(text: Binding(get: { text }, set: { text = $0 }), insertion: .constant(nil),
-                                  onCompositionConflict: onConflict) { _ in [] }
+                                  onCompositionConflict: onConflict, onUserEdit: onUserEdit) { _ in [] }
         let coordinator = editor.makeCoordinator()
         let view = MarkdownNSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 200))
         view.string = text
@@ -242,10 +277,28 @@ final class CompositionConflictNoticeTests: XCTestCase {
         XCTAssertFalse(CompositionConflictNotice.message.contains("device"))
     }
 
-    func testExternalReloadDoesNotClearNotice() {
+    @MainActor
+    func testReadingToggleAndPictureAppendReportUserEdit() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("n.md")
+        try "- [ ] a\n".write(to: url, atomically: true, encoding: .utf8)
+        let model = MarkdownNoteModel(url: url)
         var notice = CompositionConflictNotice()
+
         notice.conflicted()
-        // A reload changes the note's text but is not reported as a user edit.
+        model.toggleTask(atLine: 0) { notice.userEdited() }
+        XCTAssertTrue(model.text.hasPrefix("- [x] a"))
+        XCTAssertFalse(notice.isShown)
+
+        notice.conflicted()
+        model.appendEmbed("![[p.png]]") { notice.userEdited() }
+        XCTAssertTrue(model.text.contains("![[p.png]]"))
+        XCTAssertFalse(notice.isShown)
+
+        notice.conflicted()
+        model.toggleTask(atLine: 99) { notice.userEdited() }
         XCTAssertTrue(notice.isShown)
     }
 
