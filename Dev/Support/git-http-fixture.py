@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import ssl
 import subprocess
 import sys
 import threading
@@ -13,6 +14,7 @@ from urllib.parse import urlsplit
 # Repositories named "private-*" require Basic auth jet:secret. "/old/<repo>" redirects to "/<repo>" on the
 # same host; "/away/<repo>" redirects to the other server (127.0.0.1 vs localhost, a different host).
 # "/__log" returns one JSON line per request so a test can see which server received an Authorization header.
+# With a certificate and key as argv[2] and argv[3] the same two servers also run over TLS on other ports.
 USER_PASS = "jet:secret"
 log = []
 log_lock = threading.Lock()
@@ -21,6 +23,7 @@ ports = {}
 
 class GitHandler(BaseHTTPRequestHandler):
     name = ""
+    scheme = "http"
 
     def do_GET(self):
         self.serve_git()
@@ -57,9 +60,9 @@ class GitHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload)
             return
         with log_lock:
-            log.append({"server": self.name, "method": self.command, "path": target.path, "auth": auth is not None})
+            log.append({"server": self.name, "method": self.command, "path": target.path, "auth": auth is not None, "scheme": self.scheme})
         query = "?" + target.query if target.query else ""
-        for prefix, base in (("/old/", ""), ("/away/", "http://localhost:%d" % ports["other"])):
+        for prefix, base in (("/old/", ""), ("/away/", "%s://localhost:%d" % (self.scheme, ports[self.scheme + "-other"]))):
             if target.path.startswith(prefix):
                 self.reply(308, [("Location", base + "/" + target.path[len(prefix):] + query)])
                 return
@@ -97,18 +100,35 @@ class GitHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-class NumericHandler(GitHandler):
-    name = "numeric"
+def handlers(scheme):
+    class Numeric(GitHandler):
+        name = "numeric"
+
+    class Localhost(GitHandler):
+        name = "localhost"
+
+    Numeric.scheme = Localhost.scheme = scheme
+    return Numeric, Localhost
 
 
-class LocalhostHandler(GitHandler):
-    name = "localhost"
+def serve(scheme, tls):
+    numeric_handler, localhost_handler = handlers(scheme)
+    servers = [ThreadingHTTPServer(("127.0.0.1", 0), handler) for handler in (numeric_handler, localhost_handler)]
+    if tls:
+        for server in servers:
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
+    ports[scheme + "-numeric"] = servers[0].server_port
+    ports[scheme + "-other"] = servers[1].server_port
+    return servers
 
 
-numeric = ThreadingHTTPServer(("127.0.0.1", 0), NumericHandler)
-localhost = ThreadingHTTPServer(("127.0.0.1", 0), LocalhostHandler)
-ports["numeric"] = numeric.server_port
-ports["other"] = localhost.server_port
-threading.Thread(target=localhost.serve_forever, daemon=True).start()
-print(numeric.server_port, localhost.server_port, flush=True)
-numeric.serve_forever()
+context = None
+if len(sys.argv) > 3:
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(sys.argv[2], sys.argv[3])
+groups = [serve("http", None)] + ([serve("https", context)] if context else [])
+print(*[server.server_port for group in groups for server in group], flush=True)
+for group in groups:
+    for server in group:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+threading.Event().wait()
