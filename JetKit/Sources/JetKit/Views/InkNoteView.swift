@@ -30,7 +30,9 @@ struct InkNoteView: View {
         @Bindable var model = model
         content
             .safeAreaInset(edge: .top, spacing: 0) {
-                if model.isReadOnly { NoteReadOnlyBanner() }
+                VStack(spacing: 0) {
+                    NoteBanners(editor: model, claimed: { [] })
+                }
             }
             .toolbar {
                 #if os(iOS)

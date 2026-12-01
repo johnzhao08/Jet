@@ -69,8 +69,9 @@ public struct SaveProblem: Equatable, Sendable {
     public let backedUp: Bool
 
     /// What a clean editor shows when its note was moved or deleted.
-    static let missing = SaveProblem(message: "This note was moved or deleted. What you see is the last version Jet saw.",
-                                     isGone: true, backedUp: true)
+    /// Nothing is backed up because there is nothing unsaved.
+    static let missing = SaveProblem(message: "This note was moved or deleted. No unsaved changes.",
+                                     isGone: true, backedUp: false)
 }
 
 /// An unsaved edit that moves between editors: its bytes, the file it was written against, and the
@@ -99,6 +100,8 @@ public protocol NoteEditor: AnyObject {
     var problem: SaveProblem? { get }
     var recoveryOffer: RecoveryOffer? { get }
     var recoveryOfferCount: Int { get }
+    /// Whether there is an unsaved edit. Cheap: unlike `pendingEdit` it serializes nothing.
+    var hasUnsavedChanges: Bool { get }
     /// The unsaved edit, if there is one.
     var pendingEdit: PendingEdit? { get }
     /// The bytes the note would be saved as now (for Save a Copy).
@@ -110,6 +113,17 @@ public protocol NoteEditor: AnyObject {
     func discardChanges()
     func restoreRecovery(claimed: Set<UUID>)
     func discardRecovery()
+}
+
+extension NoteEditor {
+    /// After Save a Copy exported `exported`: throws the unsaved edit away only when the note still holds
+    /// exactly that content, so anything typed while the save panel was open is kept. Returns whether it did.
+    @discardableResult
+    public func discardChanges(ifStill exported: Data) -> Bool {
+        guard copyData == exported else { return false }
+        discardChanges()
+        return true
+    }
 }
 
 /// Everything the two note models share about keeping a file safe: where it lives, the file state the
@@ -306,6 +320,19 @@ public final class InkNoteModel: NoteEditor {
     public var recordID: UUID? { storage.recordID }
     private var refusesEdits: Bool { isReadOnly || missingOnDisk }
     public var isGone: Bool { missingOnDisk || saveProblem?.isGone == true }
+    /// Whether typing and drawing reach this editor. A clean editor whose file is gone refuses edits, so the view must too.
+    public var isEditable: Bool { !isReadOnly && !(isGone && !hasUnsavedChanges) }
+    /// Whether an open canvas must re-derive its gestures and tools. Editability can change (the file went
+    /// missing, or came back) without the drawing being replaced, so this cannot wait for a new `generation`.
+    public static func canvasNeedsEditStateRefresh(appliedEditable: Bool?, editable: Bool) -> Bool {
+        appliedEditable != editable
+    }
+    /// Whether the canvas must close its open text editor without committing: it lost editability (the note
+    /// went missing) while text was being typed, and the model refuses further drafts, so the editor would
+    /// otherwise keep taking keystrokes that go nowhere.
+    public static func canvasShouldCloseTextEditor(editable: Bool, editorOpen: Bool) -> Bool {
+        editorOpen && !editable
+    }
     public var problem: SaveProblem? { saveProblem ?? (missingOnDisk ? .missing : nil) }
 
     /// Opens the note. Reads only the file: it registers nothing and picks up no earlier edits
@@ -420,7 +447,10 @@ public final class InkNoteModel: NoteEditor {
         // and the last saved page stays on screen. Rechecked on every reload, so a brief gap recovers.
         let gone = data == nil && storage.base != .absent
         missingOnDisk = gone
-        if gone && !force { return }
+        if gone && !force {
+            foldSavedTextDraft()
+            return
+        }
         let source = gone ? storage.baseData : data
         guard force || isReadOnly || FileBase.of(source) != storage.base else { return }
         let document = InkDocument.decodeRecoveringElements(source ?? Data())
@@ -436,6 +466,20 @@ public final class InkNoteModel: NoteEditor {
         generation += 1
         reconcileTextDraft()
         drawingReloaded()
+    }
+
+    /// The note went missing with nothing waiting to save, so an open text draft was already written.
+    /// Edits are refused from now on, which would orphan the draft (the editor's close can't clear it)
+    /// and let a later draft overwrite the saved wording; so it moves into `texts`, as saving would
+    /// write it. Nothing is scheduled and the base and dirty state stay as they are.
+    private func foldSavedTextDraft() {
+        guard !dirty, textDraft != nil else { return }
+        texts = textsForSaving
+        textDraft = nil
+        editingTextID = nil
+        // Close the canvas's text editor now, without committing: if the file returns with other
+        // wording before the canvas refreshes, a stale editor must not write its old text back.
+        textDraftReloaded(nil)
     }
 
     /// After a reload, the file is the truth for the open editor's text too: a reload only happens
@@ -666,6 +710,8 @@ public final class MarkdownNoteModel: NoteEditor {
     public var hasUnsavedChanges: Bool { dirty }
     public var recordID: UUID? { storage.recordID }
     public var isGone: Bool { missingOnDisk || saveProblem?.isGone == true }
+    /// Whether typing and drawing reach this editor. A clean editor whose file is gone refuses edits, so the view must too.
+    public var isEditable: Bool { !isReadOnly && !(isGone && !hasUnsavedChanges) }
     public var problem: SaveProblem? { saveProblem ?? (missingOnDisk ? .missing : nil) }
 
     /// Opens the note. Reads only the file: it registers nothing and picks up no earlier edits

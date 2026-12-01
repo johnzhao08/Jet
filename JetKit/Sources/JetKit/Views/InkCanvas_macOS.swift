@@ -31,6 +31,8 @@ struct InkSurface: NSViewRepresentable {
     let dark: Bool
     /// Changes when the note was reloaded from disk, which ends the undo history.
     let generation: Int
+    /// Whether the note accepts edits; losing it closes an open text editor.
+    let editable: Bool
 
     /// Reads the toolbar's choices from the model, so the page redraws the surface when they change.
     init(writer model: InkNoteModel, scale: CGFloat, origin: CGPoint, dark: Bool) {
@@ -42,6 +44,7 @@ struct InkSurface: NSViewRepresentable {
         swatch = model.surfaceTool == .highlighter ? model.highlighterSwatch : model.penSwatch
         thickness = model.thickness
         generation = model.generation
+        editable = model.isEditable
     }
 
     func makeNSView(context: Context) -> InkSurfaceView {
@@ -58,7 +61,7 @@ struct InkSurface: NSViewRepresentable {
 
     func updateNSView(_ view: InkSurfaceView, context: Context) {
         view.configure(scale: scale, origin: origin, tool: tool, swatch: swatch, thickness: thickness,
-                       dark: dark, generation: generation)
+                       dark: dark, generation: generation, editable: editable)
     }
 }
 
@@ -142,7 +145,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     // MARK: Configuration
 
     func configure(scale: CGFloat, origin: CGPoint, tool: InkSurfaceTool, swatch: InkSwatch,
-                   thickness: InkThickness, dark: Bool, generation: Int) {
+                   thickness: InkThickness, dark: Bool, generation: Int, editable: Bool = true) {
         let scale = max(scale, 0.01)
         if !samples.isEmpty, scale != self.scale || origin != self.origin || dark != self.dark {
             needsDisplay = true
@@ -155,6 +158,9 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         self.thickness = thickness
         self.dark = dark
         reconcileGeneration(generation)
+        if InkNoteModel.canvasShouldCloseTextEditor(editable: editable, editorOpen: textEditor != nil) {
+            endTextEditing(commit: false)
+        }
         if toolChanged {
             if tool != .text { endTextEditing() }
             refreshCursor()
@@ -410,7 +416,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     override func mouseDown(with event: NSEvent) {
         reconcileGeneration(model.generation)
-        if model.isReadOnly || effectiveTool == .hand {
+        if !model.isEditable || effectiveTool == .hand {
             // Moving around only: no text editing or ink (choosing the Hand closed any open editor).
             window?.makeFirstResponder(self)
             beginPan(at: event.locationInWindow)
@@ -505,7 +511,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         activeTool = nil
         drawingBefore = nil
         strokeGeneration = nil
-        guard !model.isReadOnly else { clearPreview(); return }
+        guard model.isEditable else { clearPreview(); return }
         if finished == .eraser {
             if sameGeneration, let beforeGesture, model.drawing != beforeGesture {
                 record(from: beforeGesture, to: model.drawing, name: "Erase")
@@ -544,7 +550,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = sample(from: event).location
-        guard !model.isReadOnly, textEditor == nil, let text = model.text(at: point) else { return super.menu(for: event) }
+        guard model.isEditable, textEditor == nil, let text = model.text(at: point) else { return super.menu(for: event) }
         let menu = NSMenu()
         let edit = NSMenuItem(title: "Edit Text", action: #selector(editTextFromMenu(_:)), keyEquivalent: "")
         edit.representedObject = text.id
@@ -804,7 +810,7 @@ struct InkSurfaceToolbar: ToolbarContent {
 
     var body: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
-            if model.isReadOnly {
+            if !model.isEditable {
                 Label(NoteReadOnlyBanner.message, systemImage: "exclamationmark.triangle")
             } else {
                 ForEach(InkSurfaceTool.allCases.filter { allowsText || $0 != .text }) { tool in

@@ -30,7 +30,7 @@ struct InkCanvasRepresentable: View {
     var zoom: CGFloat = 0
 
     var body: some View {
-        Canvas(settings: self, isReadOnly: model.isReadOnly)
+        Canvas(settings: self, isReadOnly: !model.isEditable)
             .safeAreaInset(edge: .top, spacing: 0) {
                 if model.isReadOnly { NoteReadOnlyBanner() }
             }
@@ -46,7 +46,8 @@ struct InkCanvasRepresentable: View {
 
         func updateUIViewController(_ controller: InkCanvasController, context: Context) {
             controller.apply(generation: settings.generation, paper: settings.paper,
-                             showsToolPicker: settings.showsToolPicker && !isReadOnly, tools: settings.tools)
+                             showsToolPicker: settings.showsToolPicker && !isReadOnly, tools: settings.tools,
+                             editable: !isReadOnly)
             controller.apply(zoom: settings.zoom)
         }
     }
@@ -111,6 +112,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private var keyboardObserver: NSObjectProtocol?
 
     private var appliedGeneration = -1
+    /// The editability the gestures were last set for (nil before the first apply).
+    private var appliedEditable: Bool?
     private var pendingToolEnd: Task<Void, Never>?
     private var paper = PaperStyle.lined
     private var pickerWanted = true
@@ -362,13 +365,21 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         }
     }
 
-    func apply(generation: Int, paper: PaperStyle, showsToolPicker: Bool, tools: [InkPickerTool]) {
+    func apply(generation: Int, paper: PaperStyle, showsToolPicker: Bool, tools: [InkPickerTool], editable: Bool) {
         loadViewIfNeeded()
         if tools != self.tools {
             self.tools = tools
             rebuildToolPicker()
         }
         applyDrawing(generation: generation)
+        // Editability changes without a new generation (the note went missing, or the same file came back).
+        if InkNoteModel.canvasNeedsEditStateRefresh(appliedEditable: appliedEditable, editable: editable) {
+            appliedEditable = editable
+            if InkNoteModel.canvasShouldCloseTextEditor(editable: editable, editorOpen: textEditor != nil) {
+                endTextEditing(commit: false, refocus: false)
+            }
+            applyModeState()
+        }
         if paper != self.paper {
             self.paper = paper
             updatePaper()
@@ -583,12 +594,12 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     /// Which gestures are live for the current mode.
     private func applyModeState() {
-        let inserting = !model.isReadOnly && mode == .insertSpace
-        let panning = model.isReadOnly || mode == .pan
+        let inserting = model.isEditable && mode == .insertSpace
+        let panning = !model.isEditable || mode == .pan
         insertSpacePan.isEnabled = inserting
         // No ink while text is being placed or typed: a Pencil touch off the editor only finishes it.
         canvas.drawingGestureRecognizer.isEnabled = !inserting && !panning && !placingText && textEditor == nil
-        lassoWatcher.isEnabled = !model.isReadOnly && mode == .lasso
+        lassoWatcher.isEnabled = model.isEditable && mode == .lasso
         // With the Hand nothing on the page can be picked up, and one finger, the Pencil or a mouse drag scrolls.
         imageLongPress.isEnabled = !panning
         let scroll = canvas.panGestureRecognizer
@@ -762,7 +773,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     /// Puts a picture in the middle of what's on screen, sized to fit comfortably, and selects it.
     private func insertImage(_ path: String, pixelSize: CGSize) {
-        guard !model.isReadOnly else { return }
+        guard model.isEditable else { return }
         let zoom = max(canvas.zoomScale, 0.01)
         let visible = CGRect(x: canvas.contentOffset.x / zoom, y: max(0, canvas.contentOffset.y) / zoom,
                              width: canvas.bounds.width / zoom, height: canvas.bounds.height / zoom)
@@ -899,7 +910,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     /// The Add Text command: wait for a tap to place the text (again: stop waiting, or finish typing).
     private func addTextCommand() {
-        guard !model.isReadOnly else { return }
+        guard model.isEditable else { return }
         if textEditor != nil {
             endTextEditing()
         } else if placingText {
@@ -975,7 +986,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     /// Opens an editor on `text`, or on new text at page point `point`.
     private func beginTextEditing(_ text: InkText?, at point: CGPoint) {
-        guard !model.isReadOnly else { return }
+        guard model.isEditable else { return }
         endTextEditing()
         let editing: InkText
         if let text {

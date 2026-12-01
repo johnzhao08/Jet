@@ -645,6 +645,27 @@ final class NoteSafetyTests: XCTestCase {
     }
 
     @MainActor
+    func testRestoreRefusesNewerFormatInkAndKeepsTheRecord() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.ink")
+            let original = InkDocument(paper: .grid).encoded()
+            try original.write(to: url)
+            let location = loc(root, "Note.ink")
+            let record = RecoveryRecord(id: UUID(), vaultID: location.vaultID, relativePath: "Note.ink",
+                                        base: .of(original), content: try newerInk(), reason: "test")
+            try NoteRecovery.store(record)
+            let note = InkNoteModel(url: url, location: location)
+            note.checkForRecovery()
+            XCTAssertEqual(note.recoveryOfferCount, 1)
+            note.restoreRecovery()
+            XCTAssertEqual(note.recoveryOfferCount, 1)
+            XCTAssertFalse(note.hasUnsavedChanges)
+            XCTAssertEqual(try Data(contentsOf: url), original)
+            XCTAssertNotNil(NoteRecovery.load(id: record.id, vaultID: location.vaultID))
+        }
+    }
+
+    @MainActor
     func testRestoreAfterExternalDeleteDoesNotRecreateNote() throws {
         try withDirectory { root in
             let url = root.appendingPathComponent("Note.md")
@@ -676,6 +697,9 @@ final class NoteSafetyTests: XCTestCase {
             XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
             XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Moved.md")), Data("Original".utf8))
             XCTAssertTrue(note.isGone)
+            XCTAssertTrue(note.isEditable)
+            XCTAssertTrue(NoteBanners<MarkdownNoteModel>.problemText(try XCTUnwrap(note.problem), hasUnsavedEdit: note.pendingEdit != nil)
+                .contains("Your changes are kept."))
             XCTAssertEqual(recoveryFiles().count, 1)
             XCTAssertEqual(note.saveNow(allowCreate: true), .clean)
             XCTAssertEqual(try Data(contentsOf: url), Data("X".utf8))
@@ -685,23 +709,112 @@ final class NoteSafetyTests: XCTestCase {
     }
 
     @MainActor
-    func testRestoreRefusesNewerFormatInkAndKeepsTheRecord() throws {
+    func testInkEditabilityChangesWithoutANewGenerationAndRefreshesTheCanvas() throws {
         try withDirectory { root in
             let url = root.appendingPathComponent("Note.ink")
-            let original = InkDocument(paper: .grid).encoded()
-            try original.write(to: url)
-            let location = loc(root, "Note.ink")
-            let record = RecoveryRecord(id: UUID(), vaultID: location.vaultID, relativePath: "Note.ink",
-                                        base: .of(original), content: try newerInk(), reason: "test")
-            try NoteRecovery.store(record)
-            let note = InkNoteModel(url: url, location: location)
-            note.checkForRecovery()
-            XCTAssertEqual(note.recoveryOfferCount, 1)
-            note.restoreRecovery()
-            XCTAssertEqual(note.recoveryOfferCount, 1)
-            XCTAssertFalse(note.hasUnsavedChanges)
-            XCTAssertEqual(try Data(contentsOf: url), original)
-            XCTAssertNotNil(NoteRecovery.load(id: record.id, vaultID: location.vaultID))
+            let bytes = InkDocument(paper: .grid).encoded()
+            try bytes.write(to: url)
+            let note = InkNoteModel(url: url, location: loc(root, "Note.ink"))
+            let generation = note.generation
+            XCTAssertTrue(note.isEditable)
+            XCTAssertTrue(InkNoteModel.canvasNeedsEditStateRefresh(appliedEditable: nil, editable: note.isEditable))
+            XCTAssertFalse(InkNoteModel.canvasNeedsEditStateRefresh(appliedEditable: true, editable: note.isEditable))
+            try FileManager.default.removeItem(at: url)
+            note.reloadIfChangedOnDisk()
+            XCTAssertFalse(note.isEditable)
+            XCTAssertEqual(note.generation, generation)
+            XCTAssertTrue(InkNoteModel.canvasNeedsEditStateRefresh(appliedEditable: true, editable: note.isEditable))
+            // Identical contents returning make it editable again, still without a new drawing.
+            try bytes.write(to: url)
+            note.reloadIfChangedOnDisk()
+            XCTAssertTrue(note.isEditable)
+            XCTAssertEqual(note.generation, generation)
+            XCTAssertTrue(InkNoteModel.canvasNeedsEditStateRefresh(appliedEditable: false, editable: note.isEditable))
+        }
+    }
+
+    @MainActor
+    func testLosingEditabilityClosesTheTextEditorAndRefusesFurtherDrafts() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.ink")
+            try InkDocument(paper: .grid).encoded().write(to: url)
+            let note = InkNoteModel(url: url, location: loc(root, "Note.ink"))
+            let draft = InkText(id: "t", text: "Typing", origin: .zero, width: 160)
+            note.updateTextDraft(draft)
+            XCTAssertEqual(note.textDraft, draft)
+            XCTAssertEqual(note.saveNow(), .clean)
+            XCTAssertFalse(InkNoteModel.canvasShouldCloseTextEditor(editable: note.isEditable, editorOpen: true))
+            try FileManager.default.removeItem(at: url)
+            note.reloadIfChangedOnDisk()
+            XCTAssertFalse(note.isEditable)
+            XCTAssertTrue(InkNoteModel.canvasShouldCloseTextEditor(editable: note.isEditable, editorOpen: true))
+            XCTAssertFalse(InkNoteModel.canvasShouldCloseTextEditor(editable: note.isEditable, editorOpen: false))
+            let before = note.textDraft
+            note.updateTextDraft(InkText(id: "t", text: "More keystrokes", origin: .zero, width: 160))
+            XCTAssertEqual(note.textDraft, before)
+        }
+    }
+
+    @MainActor
+    func testFoldingASavedDraftClosesTheCanvasEditorBeforeChangedBytesReturn() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.ink")
+            let moved = root.appendingPathComponent("Moved.ink")
+            let boxA = InkText(id: "a", text: "A old", origin: .zero, width: 160)
+            try InkDocument(paper: .grid, texts: [boxA]).encoded().write(to: url)
+            let note = InkNoteModel(url: url, location: loc(root, "Note.ink"))
+            var closes: [InkText?] = []
+            note.textDraftReloaded = { closes.append($0) }
+            var typed = boxA
+            typed.text = "A new"
+            note.updateTextDraft(typed)
+            XCTAssertEqual(note.saveNow(), .clean)
+            try FileManager.default.moveItem(at: url, to: moved)
+            note.reloadIfChangedOnDisk()
+            // The canvas is told to close its editor at once, before any refresh.
+            XCTAssertEqual(closes.count, 1)
+            XCTAssertNil(closes.first ?? InkText(id: "x", text: "", origin: .zero, width: 1))
+            // Another device rewords box A while the file is away; it comes back changed.
+            var remote = boxA
+            remote.text = "A remote"
+            try FileManager.default.removeItem(at: moved)
+            try InkDocument(paper: .grid, texts: [remote]).encoded().write(to: url)
+            note.reloadIfChangedOnDisk()
+            XCTAssertTrue(note.isEditable)
+            note.updateTextDraft(InkText(id: "b", text: "B new", origin: CGPoint(x: 0, y: 80), width: 160))
+            XCTAssertEqual(note.saveNow(), .clean)
+            let onDisk = try XCTUnwrap(InkDocument.decodeRecoveringElements(try Data(contentsOf: url)))
+            XCTAssertEqual((onDisk.texts ?? []).first { $0.id == "a" }?.text, "A remote")
+            XCTAssertEqual((onDisk.texts ?? []).first { $0.id == "b" }?.text, "B new")
+        }
+    }
+
+    @MainActor
+    func testSavedTextDraftSurvivesFileMovedAwayAndBackWithSameBytes() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.ink")
+            let moved = root.appendingPathComponent("Moved.ink")
+            let boxA = InkText(id: "a", text: "A old", origin: .zero, width: 160)
+            try InkDocument(paper: .grid, texts: [boxA]).encoded().write(to: url)
+            let note = InkNoteModel(url: url, location: loc(root, "Note.ink"))
+            var typed = boxA
+            typed.text = "A new"
+            note.updateTextDraft(typed)
+            XCTAssertEqual(note.saveNow(), .clean)
+            let savedBytes = try Data(contentsOf: url)
+            try FileManager.default.moveItem(at: url, to: moved)
+            note.reloadIfChangedOnDisk()
+            XCTAssertFalse(note.isEditable)
+            note.updateTextDraft(nil)
+            try FileManager.default.moveItem(at: moved, to: url)
+            XCTAssertEqual(try Data(contentsOf: url), savedBytes)
+            note.reloadIfChangedOnDisk()
+            XCTAssertTrue(note.isEditable)
+            note.updateTextDraft(InkText(id: "b", text: "B new", origin: CGPoint(x: 0, y: 80), width: 160))
+            XCTAssertEqual(note.saveNow(), .clean)
+            let onDisk = try XCTUnwrap(InkDocument.decodeRecoveringElements(try Data(contentsOf: url)))
+            XCTAssertEqual((onDisk.texts ?? []).first { $0.id == "a" }?.text, "A new")
+            XCTAssertEqual((onDisk.texts ?? []).first { $0.id == "b" }?.text, "B new")
         }
     }
 
@@ -714,6 +827,13 @@ final class NoteSafetyTests: XCTestCase {
             try FileManager.default.removeItem(at: url)
             note.reloadIfChangedOnDisk()
             XCTAssertTrue(note.isGone)
+            XCTAssertFalse(note.isEditable)
+            XCTAssertEqual(note.problem?.isGone, true)
+            XCTAssertEqual(note.problem?.backedUp, false)
+            XCTAssertFalse(note.hasUnsavedChanges)
+            XCTAssertNil(note.pendingEdit)
+            let text = NoteBanners<MarkdownNoteModel>.problemText(try XCTUnwrap(note.problem), hasUnsavedEdit: note.pendingEdit != nil)
+            XCTAssertEqual(text, "This note was moved or deleted. No unsaved changes.")
             XCTAssertEqual(note.text, "A")
             note.text = "ignored"
             XCTAssertEqual(note.text, "A")
@@ -722,6 +842,7 @@ final class NoteSafetyTests: XCTestCase {
             try Data("New".utf8).write(to: url)
             note.reloadIfChangedOnDisk()
             XCTAssertFalse(note.isGone)
+            XCTAssertTrue(note.isEditable)
             XCTAssertEqual(note.text, "New")
         }
     }
@@ -749,6 +870,44 @@ final class NoteSafetyTests: XCTestCase {
             XCTAssertEqual(copies.count, 1)
             XCTAssertEqual(try Data(contentsOf: copies[0]), Data("two".utf8))
             XCTAssertEqual(recoveryFiles().count, 0)
+        }
+    }
+
+    // MARK: Save a Copy
+
+    @MainActor
+    func testDiscardAfterSaveACopyKeepsEditsMadeSinceTheSnapshot() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("Before".utf8).write(to: url)
+            let note = MarkdownNoteModel(url: url)
+            note.text = "Copied"
+            let exported = try XCTUnwrap(note.copyData)
+            note.text = "Copied and more"
+            XCTAssertFalse(note.discardChanges(ifStill: exported))
+            XCTAssertEqual(note.text, "Copied and more")
+            XCTAssertTrue(note.hasUnsavedChanges)
+            note.text = "Copied"
+            XCTAssertTrue(note.discardChanges(ifStill: exported))
+            XCTAssertEqual(note.text, "Before")
+            XCTAssertFalse(note.hasUnsavedChanges)
+        }
+    }
+
+    @MainActor
+    func testInkDiscardAfterSaveACopyChecksTheSnapshot() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Page.ink")
+            try InkDocument().encoded().write(to: url)
+            let note = InkNoteModel(url: url)
+            let text = try XCTUnwrap(note.addText("One", at: .zero))
+            let exported = try XCTUnwrap(note.copyData)
+            note.updateText(text.id, to: "Two")
+            XCTAssertFalse(note.discardChanges(ifStill: exported))
+            XCTAssertEqual(note.texts.map(\.text), ["Two"])
+            let again = try XCTUnwrap(note.copyData)
+            XCTAssertTrue(note.discardChanges(ifStill: again))
+            XCTAssertTrue(note.texts.isEmpty)
         }
     }
 
