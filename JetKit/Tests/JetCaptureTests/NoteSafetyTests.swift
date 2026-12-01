@@ -788,6 +788,44 @@ final class NoteSafetyTests: XCTestCase {
         }
     }
 
+    // MARK: Save a Copy
+
+    @MainActor
+    func testDiscardAfterSaveACopyKeepsEditsMadeSinceTheSnapshot() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Note.md")
+            try Data("Before".utf8).write(to: url)
+            let note = MarkdownNoteModel(url: url)
+            note.text = "Copied"
+            let exported = try XCTUnwrap(note.copyData)
+            note.text = "Copied and more"
+            XCTAssertFalse(note.discardChanges(ifStill: exported))
+            XCTAssertEqual(note.text, "Copied and more")
+            XCTAssertTrue(note.hasUnsavedChanges)
+            note.text = "Copied"
+            XCTAssertTrue(note.discardChanges(ifStill: exported))
+            XCTAssertEqual(note.text, "Before")
+            XCTAssertFalse(note.hasUnsavedChanges)
+        }
+    }
+
+    @MainActor
+    func testInkDiscardAfterSaveACopyChecksTheSnapshot() throws {
+        try withDirectory { root in
+            let url = root.appendingPathComponent("Page.ink")
+            try InkDocument().encoded().write(to: url)
+            let note = InkNoteModel(url: url)
+            let text = try XCTUnwrap(note.addText("One", at: .zero))
+            let exported = try XCTUnwrap(note.copyData)
+            note.updateText(text.id, to: "Two")
+            XCTAssertFalse(note.discardChanges(ifStill: exported))
+            XCTAssertEqual(note.texts.map(\.text), ["Two"])
+            let again = try XCTUnwrap(note.copyData)
+            XCTAssertTrue(note.discardChanges(ifStill: again))
+            XCTAssertTrue(note.texts.isEmpty)
+        }
+    }
+
     // MARK: Annotation export
 
     func testAnnotationExportRefusesNewerVersionInsteadOfEmptyPage() throws {

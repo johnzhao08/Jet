@@ -69,16 +69,43 @@ struct NoteBanners<Editor: NoteEditor>: View {
     let editor: Editor
     let claimed: () -> Set<UUID>
     @State private var copying = false
+    /// The bytes being exported, taken when Save a Copy is pressed (not on every redraw).
+    @State private var exported = Data()
+    @State private var copyFailed = false
 
     var body: some View {
         VStack(spacing: 0) {
             if let problem = editor.problem { problemBanner(problem) }
+            if copyFailed { copyFailedBanner }
             if let offer = editor.recoveryOffer { offerBanner(offer) }
         }
-        .fileExporter(isPresented: $copying, document: NoteCopyDocument(data: editor.copyData ?? Data()),
+        .fileExporter(isPresented: $copying, document: NoteCopyDocument(data: exported),
                       contentType: .data, defaultFilename: editor.url.lastPathComponent) { result in
-            if case .success = result { editor.discardChanges() }
+            if case .success = result { editor.discardChanges(ifStill: exported) }
+            exported = Data()
         }
+    }
+
+    private func saveCopy() {
+        guard let data = editor.copyData else {
+            copyFailed = true
+            return
+        }
+        copyFailed = false
+        exported = data
+        copying = true
+    }
+
+    private var copyFailedBanner: some View {
+        HStack(spacing: 8) {
+            Label("Jet couldn’t prepare a copy of this note. Your changes are still here.", systemImage: "exclamationmark.triangle")
+                .font(.callout)
+            Spacer(minLength: 8)
+            Button("Dismiss") { copyFailed = false }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.bar)
     }
 
     /// The banner text. A gone note with nothing unsaved says so instead of claiming changes are kept.
@@ -90,7 +117,7 @@ struct NoteBanners<Editor: NoteEditor>: View {
     }
 
     private func problemBanner(_ problem: SaveProblem) -> some View {
-        let hasEdit = editor.pendingEdit != nil
+        let hasEdit = editor.hasUnsavedChanges
         return HStack(spacing: 8) {
             Label(Self.problemText(problem, hasUnsavedEdit: hasEdit), systemImage: "exclamationmark.triangle")
                 .font(.callout)
@@ -100,7 +127,7 @@ struct NoteBanners<Editor: NoteEditor>: View {
             } else {
                 Button("Retry") { editor.saveNow(allowCreate: false) }
             }
-            Button("Save a Copy…") { copying = true }
+            Button("Save a Copy…") { saveCopy() }
             if hasEdit { Button("Discard", role: .destructive) { editor.discardChanges() } }
         }
         .padding(8)

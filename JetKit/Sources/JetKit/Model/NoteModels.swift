@@ -100,6 +100,8 @@ public protocol NoteEditor: AnyObject {
     var problem: SaveProblem? { get }
     var recoveryOffer: RecoveryOffer? { get }
     var recoveryOfferCount: Int { get }
+    /// Whether there is an unsaved edit. Cheap: unlike `pendingEdit` it serializes nothing.
+    var hasUnsavedChanges: Bool { get }
     /// The unsaved edit, if there is one.
     var pendingEdit: PendingEdit? { get }
     /// The bytes the note would be saved as now (for Save a Copy).
@@ -111,6 +113,17 @@ public protocol NoteEditor: AnyObject {
     func discardChanges()
     func restoreRecovery(claimed: Set<UUID>)
     func discardRecovery()
+}
+
+extension NoteEditor {
+    /// After Save a Copy exported `exported`: throws the unsaved edit away only when the note still holds
+    /// exactly that content, so anything typed while the save panel was open is kept. Returns whether it did.
+    @discardableResult
+    public func discardChanges(ifStill exported: Data) -> Bool {
+        guard copyData == exported else { return false }
+        discardChanges()
+        return true
+    }
 }
 
 /// Everything the two note models share about keeping a file safe: where it lives, the file state the
