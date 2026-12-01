@@ -61,7 +61,9 @@ func checkGitHTTPSRedirects(work: URL, fixture: GitHTTPFixture, author: GitAutho
                    "HTTPS fetch refuses a self-signed certificate that is not pinned with a trust error (\(error.localizedDescription))")
         }
         var wrongPin = Array(fixture.certificateSHA256)
-        wrongPin[1] = wrongPin[1] == "0" ? "1" : "0"  // flip the lowest bit of the first digest byte
+        // Flip exactly the lowest bit of the first digest byte (the low hex nibble XOR 1).
+        let nibble = Int(String(wrongPin[1]), radix: 16)! ^ 1
+        wrongPin[1] = Character(String(nibble, radix: 16))
         TestTrust.trustedCertificateSHA256 = [String(wrongPin)]
         do {
             try untrusted.fetch(credentials: creds, approvedRemote: direct)
