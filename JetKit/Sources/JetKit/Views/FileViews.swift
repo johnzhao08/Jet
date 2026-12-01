@@ -81,11 +81,18 @@ struct NoteBanners<Editor: NoteEditor>: View {
         }
     }
 
-    private func problemBanner(_ problem: SaveProblem) -> some View {
+    /// The banner text. A gone note with nothing unsaved says so instead of claiming changes are kept.
+    static func problemText(_ problem: SaveProblem, hasUnsavedEdit: Bool) -> String {
+        if problem.isGone, !hasUnsavedEdit { return "This note was moved or deleted. No unsaved changes." }
         let safety = problem.backedUp ? "Your changes are kept." : "Your changes are only in memory and are not backed up."
         let headline = problem.isGone ? "This note was moved or deleted." : "Jet couldn’t save this note."
+        return "\(headline) \(safety) \(problem.isGone ? "" : problem.message)"
+    }
+
+    private func problemBanner(_ problem: SaveProblem) -> some View {
+        let hasEdit = editor.pendingEdit != nil
         return HStack(spacing: 8) {
-            Label("\(headline) \(safety) \(problem.isGone ? "" : problem.message)", systemImage: "exclamationmark.triangle")
+            Label(Self.problemText(problem, hasUnsavedEdit: hasEdit), systemImage: "exclamationmark.triangle")
                 .font(.callout)
             Spacer(minLength: 8)
             if problem.isGone {
@@ -94,7 +101,7 @@ struct NoteBanners<Editor: NoteEditor>: View {
                 Button("Retry") { editor.saveNow(allowCreate: false) }
             }
             Button("Save a Copy…") { copying = true }
-            Button("Discard", role: .destructive) { editor.discardChanges() }
+            if hasEdit { Button("Discard", role: .destructive) { editor.discardChanges() } }
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)

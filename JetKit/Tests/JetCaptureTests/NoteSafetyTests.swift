@@ -698,6 +698,8 @@ final class NoteSafetyTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("Moved.md")), Data("Original".utf8))
             XCTAssertTrue(note.isGone)
             XCTAssertTrue(note.isEditable)
+            XCTAssertTrue(NoteBanners<MarkdownNoteModel>.problemText(try XCTUnwrap(note.problem), hasUnsavedEdit: note.pendingEdit != nil)
+                .contains("Your changes are kept."))
             XCTAssertEqual(recoveryFiles().count, 1)
             XCTAssertEqual(note.saveNow(allowCreate: true), .clean)
             XCTAssertEqual(try Data(contentsOf: url), Data("X".utf8))
@@ -744,6 +746,9 @@ final class NoteSafetyTests: XCTestCase {
             XCTAssertEqual(note.problem?.isGone, true)
             XCTAssertEqual(note.problem?.backedUp, false)
             XCTAssertFalse(note.hasUnsavedChanges)
+            XCTAssertNil(note.pendingEdit)
+            let text = NoteBanners<MarkdownNoteModel>.problemText(try XCTUnwrap(note.problem), hasUnsavedEdit: note.pendingEdit != nil)
+            XCTAssertEqual(text, "This note was moved or deleted. No unsaved changes.")
             XCTAssertEqual(note.text, "A")
             note.text = "ignored"
             XCTAssertEqual(note.text, "A")
