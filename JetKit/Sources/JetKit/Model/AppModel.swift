@@ -42,7 +42,10 @@ public final class AppModel {
         if let value = ProcessInfo.processInfo.environment["JET_UI_TEST_VAULT"], let id = UUID(uuidString: value) {
             let name = "JetUITest-\(id.uuidString)"
             #if os(macOS)
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+            // The sandboxed UI test runner passes its own temp folder so it can read the files back.
+            let parent = ProcessInfo.processInfo.environment["JET_UI_TEST_DIR"].map { URL(fileURLWithPath: $0) }
+                ?? FileManager.default.temporaryDirectory
+            let root = parent.appendingPathComponent(name)
             let ref = VaultRef(id: id, name: name, location: root.path)
             #else
             let ref = VaultRef(id: id, name: name, location: name)
@@ -60,6 +63,16 @@ public final class AppModel {
                     try "# Root\n".write(to: root.appendingPathComponent("Root.md"), atomically: true, encoding: .utf8)
                     try "# Another\n".write(to: root.appendingPathComponent("Another.md"), atomically: true, encoding: .utf8)
                     try "# Nested\n".write(to: root.appendingPathComponent("Folder/Nested.md"), atomically: true, encoding: .utf8)
+                }
+                // A failed save left unsaved text for Root.md: it is offered for Restore when the note opens.
+                // Recovery storage moves to a throwaway folder; only this Debug-only vault does that.
+                if let text = ProcessInfo.processInfo.environment["JET_UI_TEST_RECOVERY"] {
+                    NoteRecovery.baseDirectory = root.deletingLastPathComponent().appendingPathComponent("JetUITestRecovery-\(id.uuidString)")
+                    try? FileManager.default.removeItem(at: NoteRecovery.baseDirectory)
+                    let base = try Data(contentsOf: root.appendingPathComponent("Root.md"))
+                    try NoteRecovery.store(RecoveryRecord(
+                        id: id, vaultID: id, relativePath: "Root.md", base: FileBase.of(base),
+                        content: Data(text.utf8), reason: "UI test"))
                 }
                 vaults = [ref]
                 session = VaultSession(ref: ref)
