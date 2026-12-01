@@ -23,7 +23,7 @@ struct InkNoteView: View {
         self.path = path
         self.pdf = pdf
         let notes = pdf == nil ? path : VaultSession.annotationsPath(for: path)
-        _model = State(initialValue: InkNoteModel(url: session.url(for: notes)))
+        _model = State(initialValue: InkNoteModel(url: session.url(for: notes), location: session.location(for: notes)))
     }
 
     var body: some View {
@@ -124,6 +124,7 @@ struct InkNoteView: View {
             }
             .onAppear {
                 model.onWrite = { session.didWriteFile() }
+                model.checkForRecovery()
                 editorID = session.registerEditor { model.saveNow() }
             }
             .onDisappear {

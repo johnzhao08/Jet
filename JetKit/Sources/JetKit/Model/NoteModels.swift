@@ -2,7 +2,12 @@ import Foundation
 import Observation
 import PencilKit
 
-private enum NoteFile {
+/// The file was moved or deleted after the note was opened: saving would recreate it, so it refuses.
+struct NoteGone: LocalizedError {
+    var errorDescription: String? { "This note was moved or deleted, so Jet did not recreate it." }
+}
+
+enum NoteFile {
     static func read(_ url: URL) throws -> Data? {
         do {
             return try Data(contentsOf: url)
@@ -11,6 +16,182 @@ private enum NoteFile {
         }
     }
 
+    /// Writes `data` next to `url` as `"<name> (<suffix>[ n]).<ext>"`, never overwriting anything.
+    @discardableResult
+    static func writeSibling(_ data: Data, beside url: URL, suffix stamp: String) throws -> URL {
+        let ext = url.pathExtension
+        let base = url.deletingPathExtension().lastPathComponent
+        var number = 1
+        while true {
+            let suffix = stamp + (number == 1 ? "" : " \(number)")
+            let name = "\(base) (\(suffix))" + (ext.isEmpty ? "" : ".\(ext)")
+            let copy = url.deletingLastPathComponent().appendingPathComponent(name)
+            do {
+                try data.write(to: copy, options: .withoutOverwriting)
+                return copy
+            } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                number += 1
+            }
+        }
+    }
+
+    /// The one way a note is written. Under the vault lock: nothing is written when the file already holds
+    /// `data`; a file that was moved or deleted since `base` is never recreated (`NoteGone`) unless
+    /// `allowCreate`; a file changed since `base` is first kept as a conflict copy. Returns whether it wrote.
+    static func commit(_ data: Data, at url: URL, base: FileBase, lock: NSLock, allowCreate: Bool) throws -> Bool {
+        try lock.withLock {
+            let disk = try read(url)
+            guard disk != data else { return false }
+            if let disk {
+                if FileBase.of(disk) != base { try writeSibling(disk, beside: url, suffix: SyncEngine.conflictSuffix()) }
+            } else if base != .absent, !allowCreate {
+                throw NoteGone()
+            }
+            try data.write(to: url, options: .atomic)
+            return true
+        }
+    }
+}
+
+/// How a save ended: the edit is on disk, in a durable recovery record, or only in memory.
+public enum SaveOutcome: Int, Comparable, Sendable {
+    case clean, protected, unprotected
+
+    public static func < (lhs: SaveOutcome, rhs: SaveOutcome) -> Bool { lhs.rawValue < rhs.rawValue }
+}
+
+/// Why the last save failed, and whether the edit is safely backed up.
+public struct SaveProblem: Equatable, Sendable {
+    public let message: String
+    /// The note was moved or deleted (as opposed to a write that failed).
+    public let isGone: Bool
+    /// The edit is in a recovery record. False: it is only in memory.
+    public let backedUp: Bool
+
+    /// What a clean editor shows when its note was moved or deleted.
+    static let missing = SaveProblem(message: "This note was moved or deleted. What you see is the last version Jet saw.",
+                                     isGone: true, backedUp: true)
+}
+
+/// An unsaved edit that moves between editors: its bytes, the file it was written against, and the
+/// recovery record that already protects it (if any).
+public struct PendingEdit: Equatable, Sendable {
+    public var content: Data
+    public var base: FileBase
+    public var recordID: UUID?
+    public var relativePath: String
+    public var created: Date?
+
+    public init(content: Data, base: FileBase, recordID: UUID? = nil, relativePath: String = "", created: Date? = nil) {
+        self.content = content
+        self.base = base
+        self.recordID = recordID
+        self.relativePath = relativePath
+        self.created = created
+    }
+}
+
+/// What the vault session needs from an open note editor.
+@MainActor
+public protocol NoteEditor: AnyObject {
+    var url: URL { get }
+    var recordID: UUID? { get }
+    var problem: SaveProblem? { get }
+    var recoveryOffer: RecoveryOffer? { get }
+    var recoveryOfferCount: Int { get }
+    /// The unsaved edit, if there is one.
+    var pendingEdit: PendingEdit? { get }
+    /// The bytes the note would be saved as now (for Save a Copy).
+    var copyData: Data? { get }
+    @discardableResult func saveNow(allowCreate: Bool) -> SaveOutcome
+    func adopt(_ edit: PendingEdit)
+    /// Stops this editor for good (its note was deleted or moved). Never touches recovery records.
+    func detach()
+    func discardChanges()
+    func restoreRecovery(claimed: Set<UUID>)
+    func discardRecovery()
+}
+
+/// Everything the two note models share about keeping a file safe: where it lives, the file state the
+/// edit started from, and the recovery record that protects the edit when a save fails.
+@MainActor
+final class NoteStorage {
+    let url: URL
+    let location: NoteLocation
+    /// What the file held when this editor last loaded or saved it.
+    var base: FileBase = .absent
+    /// Those bytes (nil when it was missing), so a discard can show them even if the file is now gone.
+    var baseData: Data?
+    var recordID: UUID?
+    var recordCreated: Date?
+
+    init(url: URL, location: NoteLocation?) {
+        self.url = url
+        self.location = location ?? .standalone(url)
+    }
+
+    func setBase(_ data: Data?) {
+        base = .of(data)
+        baseData = data
+    }
+
+    struct Result {
+        let outcome: SaveOutcome
+        let problem: SaveProblem?
+        let wrote: Bool
+    }
+
+    func commit(_ data: Data, allowCreate: Bool) -> Result {
+        do {
+            let wrote = try NoteFile.commit(data, at: url, base: base,
+                                            lock: VaultIO.forVault(path: location.root.path).lock, allowCreate: allowCreate)
+            setBase(data)
+            removeOwnRecord()
+            return Result(outcome: .clean, problem: nil, wrote: wrote)
+        } catch {
+            let id = recordID ?? UUID()
+            recordID = id
+            let created = recordCreated ?? Date()
+            recordCreated = created
+            let message = error.localizedDescription
+            let record = RecoveryRecord(id: id, vaultID: location.vaultID, relativePath: location.relativePath,
+                                        base: base, content: data, reason: message, created: created)
+            do {
+                try NoteRecovery.store(record)
+                return Result(outcome: .protected, problem: SaveProblem(message: message, isGone: error is NoteGone, backedUp: true),
+                              wrote: false)
+            } catch let storeError {
+                let full = "\(message) \(storeError.localizedDescription)"
+                return Result(outcome: .unprotected, problem: SaveProblem(message: full, isGone: error is NoteGone, backedUp: false),
+                              wrote: false)
+            }
+        }
+    }
+
+    func removeOwnRecord() {
+        if let id = recordID { NoteRecovery.remove(id: id, vaultID: location.vaultID) }
+        recordID = nil
+        recordCreated = nil
+    }
+
+    /// Records for this note that are not claimed, newest first. Ones equal to what is on disk are deleted.
+    func unclaimedOffers(excluding claimed: Set<UUID>) -> [RecoveryOffer] {
+        let disk = try? NoteFile.read(url)
+        var offers: [RecoveryOffer] = []
+        for record in NoteRecovery.records(vaultID: location.vaultID)
+        where record.relativePath == location.relativePath && record.id != recordID && !claimed.contains(record.id) {
+            if let disk, record.content == disk {
+                NoteRecovery.remove(id: record.id, vaultID: location.vaultID)
+            } else {
+                offers.append(RecoveryOffer(id: record.id, date: record.updated))
+            }
+        }
+        return offers
+    }
+
+    func record(_ id: UUID) -> RecoveryRecord? { NoteRecovery.load(id: id, vaultID: location.vaultID) }
+
+    func discardRecord(_ id: UUID) { NoteRecovery.remove(id: id, vaultID: location.vaultID) }
 }
 
 /// What a finger or the Pencil does on a handwritten page, besides writing with the picked tool.
@@ -29,15 +210,16 @@ public enum InkMode: Equatable, Sendable {
 /// so git only sees a change when a stroke actually changed.
 @MainActor
 @Observable
-public final class InkNoteModel {
+public final class InkNoteModel: NoteEditor {
     public let url: URL
     public private(set) var isReadOnly = false
+    /// Whether the file on disk was made by a newer version of Jet than this one.
     public private(set) var isFromNewerVersion = false
     private var loadedPaper: PaperStyle = .lined
     public var paper: PaperStyle {
         get { loadedPaper }
         set {
-            guard !isReadOnly, newValue != loadedPaper else { return }
+            guard !refusesEdits, newValue != loadedPaper else { return }
             loadedPaper = newValue
             dirty = true
             saveNow()
@@ -104,15 +286,124 @@ public final class InkNoteModel {
     @ObservationIgnored var drawingReloaded: () -> Void = {}
     @ObservationIgnored public var onWrite: () -> Void = {}
 
-    @ObservationIgnored private var lastSaved: Data?
+    @ObservationIgnored private let storage: NoteStorage
     @ObservationIgnored private var dirty = false
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored var isUsingCanvasTool = false
     @ObservationIgnored private var reloadDeferred = false
+    /// Set once the note was deleted or moved away: nothing is saved or recovered after that.
+    @ObservationIgnored private var detached = false
+    /// Why the last save failed, until a save works or the changes are discarded. The edit stays in memory
+    /// and is also kept in a recovery record outside the vault.
+    private var saveProblem: SaveProblem?
+    /// The file was moved or deleted while this editor was open (and had no unsaved edit).
+    public private(set) var missingOnDisk = false
+    /// Unsaved edits from earlier sessions that this note can restore, newest first.
+    public private(set) var recoveryOffers: [RecoveryOffer] = []
+    public var recoveryOffer: RecoveryOffer? { recoveryOffers.first }
+    public var recoveryOfferCount: Int { recoveryOffers.count }
+    public var hasUnsavedChanges: Bool { dirty }
+    public var recordID: UUID? { storage.recordID }
+    private var refusesEdits: Bool { isReadOnly || missingOnDisk }
+    public var isGone: Bool { missingOnDisk || saveProblem?.isGone == true }
+    public var problem: SaveProblem? { saveProblem ?? (missingOnDisk ? .missing : nil) }
 
-    public init(url: URL) {
+    /// Opens the note. Reads only the file: it registers nothing and picks up no earlier edits
+    /// (the view calls `checkForRecovery(excluding:)` once it appears).
+    public init(url: URL, location: NoteLocation? = nil) {
         self.url = url
+        storage = NoteStorage(url: url, location: location)
         reloadFromDisk(force: true)
+    }
+
+    /// Throws away the unsaved edit (and its recovery record) and shows what is on disk.
+    public func discardChanges() {
+        saveTask?.cancel()
+        dirty = false
+        saveProblem = nil
+        storage.removeOwnRecord()
+        reloadFromDisk(force: true)
+    }
+
+    public func detach() {
+        detached = true
+        saveTask?.cancel()
+        dirty = false
+        saveProblem = nil
+        recoveryOffers = []
+        storage.recordID = nil
+    }
+
+    public var pendingEdit: PendingEdit? {
+        guard dirty, !detached, let data = snapshot() else { return nil }
+        return PendingEdit(content: data, base: storage.base, recordID: storage.recordID,
+                           relativePath: storage.location.relativePath, created: storage.recordCreated)
+    }
+
+    public var copyData: Data? { snapshot() }
+
+    /// Takes over an unsaved edit from another editor (a closed window, or a recovery record) as this
+    /// editor's own unsaved change.
+    public func adopt(_ edit: PendingEdit) { _ = tryAdopt(edit) }
+
+    /// `adopt`, reporting whether the edit was taken. Nothing changes when it was refused.
+    private func tryAdopt(_ edit: PendingEdit) -> Bool {
+        guard !detached, !isReadOnly, apply(edit.content) else { return false }
+        storage.base = edit.base
+        storage.recordID = edit.recordID
+        storage.recordCreated = edit.created
+        scheduleSave()
+        return true
+    }
+
+    /// The content as a document this version can show and write back whole: strict decoding refuses a
+    /// newer format or skipped elements, and the drawing must decode. Saving anything else would drop fields.
+    private static func restorable(_ content: Data) -> (document: InkDocument, drawing: PKDrawing)? {
+        guard let document = InkDocument.decode(content), let drawing = document.decodedDrawing else { return nil }
+        return (document, drawing)
+    }
+
+    /// Loads recovered or adopted content into the page. False when it cannot be shown whole.
+    private func apply(_ content: Data) -> Bool {
+        guard let (document, restored) = Self.restorable(content) else { return false }
+        loadedPaper = document.paper
+        drawing = restored
+        images = document.images ?? []
+        texts = document.texts ?? []
+        textDraft = nil
+        generation += 1
+        drawingReloaded()
+        return true
+    }
+
+    /// Looks for unsaved content kept by earlier failed saves and offers it. Called by the view
+    /// after it appears; it never changes the note by itself.
+    public func checkForRecovery(excluding claimed: Set<UUID> = []) {
+        guard !detached, !isReadOnly, !dirty else { return }
+        recoveryOffers = storage.unclaimedOffers(excluding: claimed)
+    }
+
+    /// Loads the offered record as an unsaved edit against the file state it was written from, and saves it
+    /// at once: newer disk content goes to a conflict copy, and a missing file is not recreated.
+    public func restoreRecovery(claimed: Set<UUID> = []) {
+        guard let offer = recoveryOffer, !claimed.contains(offer.id), !detached, !isReadOnly else { return }
+        if dirty {
+            guard saveProblem == nil, saveNow() == .clean else { return }
+        }
+        guard let record = storage.record(offer.id) else {
+            recoveryOffers.removeAll { $0.id == offer.id }
+            return
+        }
+        guard tryAdopt(PendingEdit(content: record.content, base: record.base, recordID: record.id,
+                                   relativePath: record.relativePath, created: record.created)) else { return }
+        recoveryOffers.removeAll { $0.id == offer.id }
+        saveNow()
+    }
+
+    public func discardRecovery() {
+        guard let offer = recoveryOffer else { return }
+        storage.discardRecord(offer.id)
+        recoveryOffers.removeAll { $0.id == offer.id }
     }
 
     private func reloadFromDisk(force: Bool = false) {
@@ -125,16 +416,22 @@ public final class InkNoteModel {
             drawingReloaded()
             return
         }
-        guard force || isReadOnly || data != lastSaved else { return }
-        let document = InkDocument.decodeRecoveringElements(data ?? Data())
+        // A note that existed when this editor loaded it and is now missing is gone: edits are refused,
+        // and the last saved page stays on screen. Rechecked on every reload, so a brief gap recovers.
+        let gone = data == nil && storage.base != .absent
+        missingOnDisk = gone
+        if gone && !force { return }
+        let source = gone ? storage.baseData : data
+        guard force || isReadOnly || FileBase.of(source) != storage.base else { return }
+        let document = InkDocument.decodeRecoveringElements(source ?? Data())
         let loadedDrawing = document?.decodedDrawing
+        isReadOnly = document?.skippedElements != false || document?.isNewerVersion == true || loadedDrawing == nil
         isFromNewerVersion = document?.isNewerVersion == true
-        isReadOnly = isFromNewerVersion || document?.skippedElements != false || loadedDrawing == nil
         loadedPaper = document?.paper ?? .lined
         drawing = loadedDrawing ?? PKDrawing()
         images = document?.images ?? []
         texts = document?.texts ?? []
-        lastSaved = data
+        if !gone { storage.setBase(data) }
         dirty = false
         generation += 1
         reconcileTextDraft()
@@ -164,21 +461,21 @@ public final class InkNoteModel {
     }
 
     public func drawingChanged(_ newDrawing: PKDrawing) {
-        guard !isReadOnly, newDrawing != drawing else { return }
+        guard !refusesEdits, newDrawing != drawing else { return }
         drawing = newDrawing
         revision += 1
         scheduleSave()
     }
 
     public func imagesChanged(_ newImages: [InkImage]) {
-        guard !isReadOnly, newImages != images else { return }
+        guard !refusesEdits, newImages != images else { return }
         images = newImages
         scheduleSave()
     }
 
     /// Replaces the page's typed text as is (undo and redo, live dragging). Blank entries are dropped.
     public func textsChanged(_ newTexts: [InkText]) {
-        guard !isReadOnly else { return }
+        guard !refusesEdits else { return }
         let kept = newTexts.filter { !$0.isBlank }
         guard kept != texts else { return }
         texts = kept
@@ -189,7 +486,7 @@ public final class InkNoteModel {
     /// Returns nil, adding nothing, when the text is blank.
     @discardableResult
     public func addText(_ string: String, at point: CGPoint, id: String = UUID().uuidString) -> InkText? {
-        guard !isReadOnly else { return nil }
+        guard !refusesEdits else { return nil }
         let placement = InkText.placement(at: point)
         let text = InkText(id: id, text: string, origin: placement.origin, width: placement.width)
         guard !text.isBlank else { return nil }
@@ -234,7 +531,7 @@ public final class InkNoteModel {
     /// Sets the open editor's text as typed so far (nil when the editor closes). The draft is saved
     /// with the note after the usual pause, so what is being typed survives a crash or a sync.
     public func updateTextDraft(_ draft: InkText?) {
-        guard !isReadOnly, draft != textDraft else { return }
+        guard !refusesEdits, draft != textDraft else { return }
         textDraft = draft
         // Also when it closes, so a draft saved earlier never outlives an editor that was emptied.
         scheduleSave()
@@ -267,6 +564,7 @@ public final class InkNoteModel {
     }
 
     private func scheduleSave() {
+        guard !detached else { return }
         dirty = true
         saveTask?.cancel()
         saveTask = Task { [weak self] in
@@ -284,19 +582,34 @@ public final class InkNoteModel {
         return result.filter { !$0.isBlank }
     }
 
-    public func saveNow() {
-        saveTask?.cancel()
-        guard !isReadOnly, dirty else { return }
+    private func snapshot() -> Data? {
         let data = InkDocument(paper: paper, drawing: drawing.dataRepresentation(), images: images,
                                texts: textsForSaving).encoded()
-        guard !data.isEmpty else { return }
-        guard data != lastSaved else { dirty = false; return }
-        do {
-            try data.write(to: url, options: .atomic)
-            lastSaved = data
+        return data.isEmpty ? nil : data
+    }
+
+    /// Writes now and waits for it (closing the note, quitting, a drawing tool finishing, and the
+    /// debounced autosave). A failed save keeps the edit in memory and in a recovery record outside the
+    /// vault; the result says whether that record could be written.
+    @discardableResult
+    public func saveNow(allowCreate: Bool = false) -> SaveOutcome {
+        saveTask?.cancel()
+        guard !detached, !isReadOnly, dirty || (allowCreate && missingOnDisk), let data = snapshot() else { return .clean }
+        if !missingOnDisk && FileBase.of(data) == storage.base { markClean(); return .clean }
+        let result = storage.commit(data, allowCreate: allowCreate)
+        saveProblem = result.problem
+        if result.outcome == .clean {
+            missingOnDisk = false
             dirty = false
-            onWrite()
-        } catch { /* Keep the edit pending. */ }
+            if result.wrote { onWrite() }
+        }
+        return result.outcome
+    }
+
+    private func markClean() {
+        dirty = false
+        saveProblem = nil
+        storage.removeOwnRecord()
     }
 
     public func reloadIfChangedOnDisk() {
@@ -319,34 +632,128 @@ public final class InkNoteModel {
 /// An open Markdown note.
 @MainActor
 @Observable
-public final class MarkdownNoteModel {
+public final class MarkdownNoteModel: NoteEditor {
     public let url: URL
     public private(set) var isReadOnly = false
     private var loadedText = ""
     public var text: String {
         get { loadedText }
         set {
-            guard !isReadOnly, newValue != loadedText else { return }
+            guard !isReadOnly, !missingOnDisk, newValue != loadedText else { return }
+            guard !detached else { return }
             loadedText = newValue
-            dirty = true
-            saveTask?.cancel()
-            saveTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled else { return }
-                self?.saveNow()
-            }
+            scheduleSave()
         }
     }
 
     @ObservationIgnored public var onWrite: () -> Void = {}
-    @ObservationIgnored private var lastSaved: Data?
-    @ObservationIgnored private var lastSavedText = ""
+    @ObservationIgnored private let storage: NoteStorage
+    /// The text the file held when this editor last loaded or saved it (nil after adopting an edit).
+    @ObservationIgnored private var baseText: String?
     @ObservationIgnored private var dirty = false
     @ObservationIgnored private var saveTask: Task<Void, Never>?
+    /// Set once the note was deleted or moved away: nothing is saved or recovered after that.
+    @ObservationIgnored private var detached = false
+    /// Why the last save failed, until a save works or the changes are discarded. The edit stays in memory
+    /// and is also kept in a recovery record outside the vault.
+    private var saveProblem: SaveProblem?
+    /// The file was moved or deleted while this editor was open (and had no unsaved edit).
+    public private(set) var missingOnDisk = false
+    /// Unsaved edits from earlier sessions that this note can restore, newest first.
+    public private(set) var recoveryOffers: [RecoveryOffer] = []
+    public var recoveryOffer: RecoveryOffer? { recoveryOffers.first }
+    public var recoveryOfferCount: Int { recoveryOffers.count }
+    public var hasUnsavedChanges: Bool { dirty }
+    public var recordID: UUID? { storage.recordID }
+    public var isGone: Bool { missingOnDisk || saveProblem?.isGone == true }
+    public var problem: SaveProblem? { saveProblem ?? (missingOnDisk ? .missing : nil) }
 
-    public init(url: URL) {
+    /// Opens the note. Reads only the file: it registers nothing and picks up no earlier edits
+    /// (the view calls `checkForRecovery(excluding:)` once it appears).
+    public init(url: URL, location: NoteLocation? = nil) {
         self.url = url
+        storage = NoteStorage(url: url, location: location)
         reloadFromDisk(force: true)
+    }
+
+    /// Throws away the unsaved edit (and its recovery record) and shows what is on disk.
+    public func discardChanges() {
+        saveTask?.cancel()
+        dirty = false
+        saveProblem = nil
+        storage.removeOwnRecord()
+        reloadFromDisk(force: true)
+    }
+
+    public func detach() {
+        detached = true
+        saveTask?.cancel()
+        dirty = false
+        saveProblem = nil
+        recoveryOffers = []
+        storage.recordID = nil
+    }
+
+    public var pendingEdit: PendingEdit? {
+        guard dirty, !detached else { return nil }
+        return PendingEdit(content: Data(text.utf8), base: storage.base, recordID: storage.recordID,
+                           relativePath: storage.location.relativePath, created: storage.recordCreated)
+    }
+
+    public var copyData: Data? { Data(text.utf8) }
+
+    /// Takes over an unsaved edit (from a closed window, or a recovery record) as this editor's own
+    /// unsaved change, written against the file state the edit started from.
+    public func adopt(_ edit: PendingEdit) {
+        guard !detached, !isReadOnly, let adopted = String(data: edit.content, encoding: .utf8) else { return }
+        loadedText = adopted
+        baseText = nil
+        storage.base = edit.base
+        storage.recordID = edit.recordID
+        storage.recordCreated = edit.created
+        dirty = true
+        scheduleSave()
+    }
+
+    /// Looks for unsaved content kept by earlier failed saves and offers it. Called by the view
+    /// after it appears; it never changes the note by itself.
+    public func checkForRecovery(excluding claimed: Set<UUID> = []) {
+        guard !detached, !isReadOnly, !dirty else { return }
+        recoveryOffers = storage.unclaimedOffers(excluding: claimed)
+    }
+
+    /// Loads the offered record as an unsaved edit against the file state it was written from, and saves it
+    /// at once: newer disk content goes to a conflict copy, and a missing file is not recreated.
+    public func restoreRecovery(claimed: Set<UUID> = []) {
+        guard let offer = recoveryOffer, !claimed.contains(offer.id), !detached, !isReadOnly else { return }
+        if dirty {
+            guard saveProblem == nil, saveNow() == .clean else { return }
+        }
+        guard let record = storage.record(offer.id) else {
+            recoveryOffers.removeAll { $0.id == offer.id }
+            return
+        }
+        guard String(data: record.content, encoding: .utf8) != nil else { return }
+        recoveryOffers.removeAll { $0.id == offer.id }
+        adopt(PendingEdit(content: record.content, base: record.base, recordID: record.id,
+                          relativePath: record.relativePath, created: record.created))
+        saveNow()
+    }
+
+    public func discardRecovery() {
+        guard let offer = recoveryOffer else { return }
+        storage.discardRecord(offer.id)
+        recoveryOffers.removeAll { $0.id == offer.id }
+    }
+
+    private func scheduleSave() {
+        dirty = true
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled else { return }
+            self?.saveNow()
+        }
     }
 
     private func reloadFromDisk(force: Bool = false) {
@@ -357,12 +764,18 @@ public final class MarkdownNoteModel {
             isReadOnly = true
             return
         }
-        guard force || isReadOnly || data != lastSaved else { return }
-        let disk = Self.decodeText(data ?? Data())
+        // A note that existed when this editor loaded it and is now missing is gone: edits are refused,
+        // and the last saved text stays on screen. Rechecked on every reload, so a brief gap recovers.
+        let gone = data == nil && storage.base != .absent
+        missingOnDisk = gone
+        if gone && !force { return }
+        let source = gone ? storage.baseData : data
+        guard force || isReadOnly || FileBase.of(source) != storage.base else { return }
+        let disk = Self.decodeText(source ?? Data())
         isReadOnly = disk == nil
         loadedText = disk ?? ""
-        lastSaved = data
-        lastSavedText = text
+        if !gone { storage.setBase(data) }
+        baseText = loadedText
         dirty = false
     }
 
@@ -386,18 +799,30 @@ public final class MarkdownNoteModel {
         return nil
     }
 
-    public func saveNow() {
+    /// Writes now and waits for it (closing the note, quitting, and the debounced autosave). A failed save
+    /// keeps the edit in memory and in a recovery record outside the vault; the result says whether that
+    /// record could be written.
+    @discardableResult
+    public func saveNow(allowCreate: Bool = false) -> SaveOutcome {
         saveTask?.cancel()
-        guard !isReadOnly, dirty else { return }
-        guard text != lastSavedText else { dirty = false; return }
-        let data = Data(text.utf8)
-        do {
-            try data.write(to: url, options: .atomic)
-            lastSaved = data
-            lastSavedText = text
+        guard !detached, !isReadOnly, dirty || (allowCreate && missingOnDisk) else { return .clean }
+        let written = text, data = Data(written.utf8)
+        if !missingOnDisk && (written == baseText || FileBase.of(data) == storage.base) { markClean(); return .clean }
+        let result = storage.commit(data, allowCreate: allowCreate)
+        saveProblem = result.problem
+        if result.outcome == .clean {
+            missingOnDisk = false
+            baseText = written
             dirty = false
-            onWrite()
-        } catch { /* Keep the edit pending. */ }
+            if result.wrote { onWrite() }
+        }
+        return result.outcome
+    }
+
+    private func markClean() {
+        dirty = false
+        saveProblem = nil
+        storage.removeOwnRecord()
     }
 
     public func reloadIfChangedOnDisk() {

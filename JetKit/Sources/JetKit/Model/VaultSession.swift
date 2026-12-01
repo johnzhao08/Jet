@@ -215,6 +215,10 @@ public final class VaultSession {
 
     public func url(for path: String) -> URL { root.appendingPathComponent(path) }
 
+    public func location(for path: String) -> NoteLocation {
+        NoteLocation(vaultID: ref.id, root: root, relativePath: path)
+    }
+
     public func isDirectory(_ path: String) -> Bool {
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: url(for: path).path, isDirectory: &isDir) && isDir.boolValue
