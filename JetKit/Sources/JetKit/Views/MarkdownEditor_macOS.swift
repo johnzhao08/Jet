@@ -65,36 +65,21 @@ struct MarkdownTextView: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        let coordinator = context.coordinator
-        let resized = coordinator.parent.fontSize != fontSize
-        coordinator.parent = self
-        guard let textView = coordinator.textView else { return }
-        if textView.string != text {
-            // Changed on disk (a sync, another app): keep the cursor where it was, as far as it goes.
-            let selection = textView.selectedRange()
-            textView.string = text
-            let length = (text as NSString).length
-            textView.setSelectedRange(NSRange(location: min(selection.location, length), length: 0))
-            coordinator.restyle()
-        }
-        if resized { coordinator.restyle() }
-        if let action, coordinator.lastAction != action.id {
-            coordinator.lastAction = action.id
-            DispatchQueue.main.async { coordinator.perform(action) }
-        }
-        if let snippet = insertion {
-            DispatchQueue.main.async {
-                insertion = nil
-                coordinator.insertOnOwnLine(snippet)
-            }
-        }
+        context.coordinator.update(self)
     }
 
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: MarkdownTextView
-        var lastAction: UUID?
         weak var textView: MarkdownNSTextView?
+        private var lastAction: UUID?
+        private var synchronizedText: String
+        private var composing = false
+        /// The text as it was when composition began.
+        private var compositionBase: String?
+        /// Called when a composed edit overlapped a reload and was appended to the end of the note.
+        /// The UI hook is pending; nothing sets this yet.
+        var onCompositionConflict: (() -> Void)?
         /// The paragraphs the cursor touches, whose hidden markup is shown.
         private var editingRange = NSRange(location: NSNotFound, length: 0)
         /// Pictures shown under their embeds, by file (loaded once; reloaded when the file changes).
@@ -109,16 +94,93 @@ struct MarkdownTextView: NSViewRepresentable {
             return image
         }
 
-        init(_ parent: MarkdownTextView) { self.parent = parent }
+        init(_ parent: MarkdownTextView) {
+            self.parent = parent
+            synchronizedText = parent.text
+        }
+
+        func update(_ parent: MarkdownTextView) {
+            let resized = self.parent.fontSize != parent.fontSize
+            self.parent = parent
+            guard let textView else { return }
+            if textView.hasMarkedText() { beginComposition() }
+            guard !composing else { return }
+            if applyExternalText(to: textView) || resized { restyle() }
+            scheduleActions(in: textView)
+        }
+
+        private func beginComposition() {
+            if !composing { compositionBase = synchronizedText }
+            composing = true
+        }
+
+        @discardableResult
+        private func applyExternalText(to view: NSTextView) -> Bool {
+            let text = parent.text
+            synchronizedText = text
+            guard view.string != text else { return false }
+            // Changed on disk (a sync, another app): keep the cursor where it was, as far as it goes.
+            let selection = view.selectedRange()
+            view.string = text
+            view.setSelectedRange(NSRange(location: min(selection.location, text.utf16.count), length: 0))
+            return true
+        }
+
+        private func scheduleActions(in view: MarkdownNSTextView) {
+            if let action = parent.action, lastAction != action.id {
+                DispatchQueue.main.async {
+                    guard !view.hasMarkedText(), self.lastAction != action.id else { return }
+                    self.lastAction = action.id
+                    self.perform(action)
+                }
+            }
+            if let snippet = parent.insertion {
+                DispatchQueue.main.async {
+                    guard !view.hasMarkedText(), self.parent.insertion == snippet else { return }
+                    self.parent.insertion = nil
+                    self.insertOnOwnLine(snippet)
+                }
+            }
+        }
+
+        /// AppKit can clear the marked range without another text change; commit what was composed.
+        func finishComposition(in view: NSTextView) {
+            guard !view.hasMarkedText(), composing || view.string != synchronizedText else { return }
+            beginComposition()
+            textDidChange(Notification(name: NSText.didChangeNotification, object: view))
+        }
 
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
-            parent.text = textView.string
+            guard !textView.hasMarkedText() else {
+                beginComposition()
+                return
+            }
+            let finishedComposition = composing
+            composing = false
+            let base = compositionBase ?? synchronizedText
+            compositionBase = nil
+            // A redraw repeats the last committed value. A newer binding value is a deferred reload:
+            // replay what the user composed onto it rather than discarding either side.
+            if finishedComposition, parent.text != synchronizedText {
+                let merged = CompositionMerge.merge(base: base, local: textView.string, external: parent.text)
+                if textView.string != merged.text {
+                    textView.string = merged.text
+                    textView.setSelectedRange(NSRange(location: min(merged.cursor, merged.text.utf16.count), length: 0))
+                }
+                if merged.conflicted { onCompositionConflict?() }
+                synchronizedText = merged.text
+                parent.text = merged.text
+            } else {
+                synchronizedText = textView.string
+                parent.text = textView.string
+            }
             restyle()
+            if finishedComposition { scheduleActions(in: textView) }
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
-            guard let textView else { return }
+            guard let textView, !textView.hasMarkedText() else { return }
             let paragraphs = (textView.string as NSString).paragraphRange(for: textView.selectedRange())
             if paragraphs != editingRange { restyle() }
             let next = MarkdownCompletion.at(textView.selectedRange(), in: textView.string)
@@ -140,7 +202,7 @@ struct MarkdownTextView: NSViewRepresentable {
 
         /// Restyles the whole note. Notes are small; past about 300,000 characters it stays plain.
         func restyle() {
-            guard let textView, let storage = textView.textStorage else { return }
+            guard let textView, !textView.hasMarkedText(), let storage = textView.textStorage else { return }
             let ns = textView.string as NSString
             editingRange = ns.paragraphRange(for: textView.selectedRange())
             guard ns.length < 300_000 else { return }
@@ -180,6 +242,17 @@ final class MarkdownNSTextView: NSTextView {
     /// The widest the text column gets; wider windows centre it, like a page.
     static let columnWidth: CGFloat = 720
     private var pictureDrag = false
+
+    override func unmarkText() {
+        let wasMarked = hasMarkedText()
+        super.unmarkText()
+        if wasMarked {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                coordinator?.finishComposition(in: self)
+            }
+        }
+    }
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
