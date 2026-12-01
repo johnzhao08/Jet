@@ -206,6 +206,22 @@ final class NoteSafetyTests: XCTestCase {
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: elsewhere.path).isEmpty)
     }
 
+    func testLoadNeverFollowsASymlinkAtARecordPath() throws {
+        let vault = UUID()
+        let record = RecoveryRecord(id: UUID(), vaultID: vault, relativePath: "A.md", base: .absent,
+                                    content: Data("x".utf8), reason: "test")
+        try NoteRecovery.store(record)
+        XCTAssertEqual(NoteRecovery.load(id: record.id, vaultID: vault)?.id, record.id)
+        let folder = recoveryBase.appendingPathComponent(vault.uuidString)
+        let real = folder.appendingPathComponent("\(record.id.uuidString).jetrecovery")
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.moveItem(at: real, to: copy)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        try FileManager.default.createSymbolicLink(at: real, withDestinationURL: copy)
+        XCTAssertNil(NoteRecovery.load(id: record.id, vaultID: vault))
+        XCTAssertTrue(NoteRecovery.records(vaultID: vault).isEmpty)
+    }
+
     func testOldFormatRecoveryFilesAreIgnored() throws {
         let hashDirectory = recoveryBase.appendingPathComponent(String(repeating: "ab", count: 16))
         try FileManager.default.createDirectory(at: hashDirectory, withIntermediateDirectories: true)

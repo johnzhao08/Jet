@@ -210,7 +210,13 @@ public enum NoteRecovery {
     }
 
     private static func decode(_ url: URL) -> RecoveryRecord? {
-        guard let data = try? Data(contentsOf: url),
+        // Never follow a symlink or open a non-regular file named like a record.
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { return nil }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { close(descriptor); return nil }
+        let data = try? FileHandle(fileDescriptor: descriptor, closeOnDealloc: true).readToEnd()
+        guard let data,
               let record = try? PropertyListDecoder().decode(RecoveryRecord.self, from: data),
               record.format == 1 else { return nil }
         return record
