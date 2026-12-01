@@ -20,6 +20,8 @@ struct MarkdownTextView: NSViewRepresentable {
     var image: (String) -> URL? = { _ in nil }
     /// Called when composed text overlapped a reload and was kept at the end of the note.
     var onCompositionConflict: () -> Void = {}
+    /// Called when the user edits the note themselves.
+    var onUserEdit: () -> Void = {}
     /// Saves dropped picture files in the vault and returns the embeds to insert for them.
     let embedPictures: ([URL]) -> [String]
 
@@ -167,10 +169,15 @@ struct MarkdownTextView: NSViewRepresentable {
                     textView.string = merged.text
                     textView.setSelectedRange(NSRange(location: min(merged.cursor, merged.text.utf16.count), length: 0))
                 }
-                if merged.conflicted { parent.onCompositionConflict() }
+                let external = parent.text
                 synchronizedText = merged.text
                 parent.text = merged.text
+                // Only when the user's text was appended and the note really took it.
+                if CompositionConflictNotice.shouldRaise(merged, external: external), parent.text == merged.text {
+                    parent.onCompositionConflict()
+                }
             } else {
+                if textView.string != synchronizedText { parent.onUserEdit() }
                 synchronizedText = textView.string
                 parent.text = textView.string
             }

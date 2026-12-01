@@ -10,6 +10,8 @@ struct MarkdownPadEditor: UIViewRepresentable {
     let completion: (MarkdownCompletion?) -> Void
     /// Called when composed text overlapped a reload and was kept at the end of the note.
     var onCompositionConflict: () -> Void = {}
+    /// Called when the user edits the note themselves.
+    var onUserEdit: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -123,10 +125,15 @@ struct MarkdownPadEditor: UIViewRepresentable {
                     view.text = merged.text
                     view.selectedRange = NSRange(location: min(merged.cursor, merged.text.utf16.count), length: 0)
                 }
-                if merged.conflicted { parent.onCompositionConflict() }
+                let external = parent.text
                 synchronizedText = merged.text
                 parent.text = merged.text
+                // Only when the user's text was appended and the note really took it.
+                if CompositionConflictNotice.shouldRaise(merged, external: external), parent.text == merged.text {
+                    parent.onCompositionConflict()
+                }
             } else {
+                if view.text != synchronizedText { parent.onUserEdit() }
                 synchronizedText = view.text
                 parent.text = view.text
             }

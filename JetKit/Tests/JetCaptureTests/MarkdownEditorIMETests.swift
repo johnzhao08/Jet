@@ -223,25 +223,43 @@ final class CompositionMergeTests: XCTestCase {
 }
 
 final class CompositionConflictNoticeTests: XCTestCase {
-    func testConflictShowsNoticeAndKeptTextWriteDoesNotClearIt() {
+    func testDeletionOnlyOverlapDoesNotRaiseNotice() {
+        let merged = CompositionMerge.merge(base: "abc", local: "ac", external: "aBc")
+        XCTAssertTrue(merged.conflicted)
+        XCTAssertEqual(merged.text, "aBc")
+        XCTAssertFalse(CompositionConflictNotice.shouldRaise(merged, external: "aBc"))
+    }
+
+    func testAppendingConflictRaisesNotice() {
+        let merged = CompositionMerge.merge(base: "# \n\ntail", local: "# 你\n\ntail", external: "# X\n\ntail")
+        XCTAssertTrue(CompositionConflictNotice.shouldRaise(merged, external: "# X\n\ntail"))
         var notice = CompositionConflictNotice()
-        XCTAssertFalse(notice.isShown)
         notice.conflicted()
-        XCTAssertTrue(notice.isShown)
-        notice.textChanged()
         XCTAssertTrue(notice.isShown)
     }
 
-    func testNextEditOrDismissClearsNotice() {
+    func testMessageDoesNotClaimAnotherDevice() {
+        XCTAssertFalse(CompositionConflictNotice.message.contains("device"))
+    }
+
+    func testExternalReloadDoesNotClearNotice() {
         var notice = CompositionConflictNotice()
         notice.conflicted()
-        notice.textChanged()
-        notice.textChanged()
+        // A reload changes the note's text but is not reported as a user edit.
+        XCTAssertTrue(notice.isShown)
+    }
+
+    func testUserEditClearsNotice() {
+        var notice = CompositionConflictNotice()
+        notice.conflicted()
+        notice.userEdited()
         XCTAssertFalse(notice.isShown)
+    }
+
+    func testDismissClearsNotice() {
+        var notice = CompositionConflictNotice()
         notice.conflicted()
         notice.dismiss()
-        XCTAssertFalse(notice.isShown)
-        notice.textChanged()
         XCTAssertFalse(notice.isShown)
     }
 }

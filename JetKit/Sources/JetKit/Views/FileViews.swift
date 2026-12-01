@@ -171,28 +171,24 @@ struct NoteBanners<Editor: NoteEditor>: View {
 }
 
 /// Whether to tell the user that composed (Chinese, Japanese) text was kept at the end of the note after
-/// the note changed underneath it. It never blocks typing: dismissing, or the next edit, clears it.
+/// the note changed underneath it. It never blocks typing: dismissing, or the user's next edit, clears it.
+/// An external reload of the note does not clear it.
 struct CompositionConflictNotice: Equatable {
-    static let message = "This note changed on another device while you were typing. What you typed was kept at the end of the note."
+    static let message = "This note changed while you were typing. What you typed was kept at the end of the note."
     private(set) var isShown = false
-    /// The kept text is written to the note right after the notice is raised; that write is not a new edit.
-    private var awaitingMerge = false
 
-    mutating func conflicted() {
-        isShown = true
-        awaitingMerge = true
+    /// The notice is only true when the composed text was appended to a different note: if the merge
+    /// just took the external text, nothing was kept.
+    static func shouldRaise(_ merged: CompositionMerge.Result, external: String) -> Bool {
+        merged.conflicted && merged.text != external
     }
 
-    mutating func dismiss() {
-        isShown = false
-        awaitingMerge = false
-    }
+    mutating func conflicted() { isShown = true }
 
-    /// The note's text changed.
-    mutating func textChanged() {
-        guard isShown else { return }
-        if awaitingMerge { awaitingMerge = false } else { dismiss() }
-    }
+    mutating func dismiss() { isShown = false }
+
+    /// The user typed or edited the note themselves.
+    mutating func userEdited() { dismiss() }
 }
 
 struct CompositionConflictBanner: View {
@@ -205,6 +201,7 @@ struct CompositionConflictBanner: View {
             Spacer(minLength: 8)
             Button("Dismiss", action: dismiss)
         }
+        .onAppear { AccessibilityNotification.Announcement(CompositionConflictNotice.message).post() }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.bar)

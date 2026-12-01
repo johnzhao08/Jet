@@ -60,7 +60,8 @@ struct MarkdownNoteView: View {
                     guard let file = session.embeddedFile(embed, inNote: path),
                           FileKind(path: file) == .image else { return nil }
                     return session.url(for: file)
-                }, onCompositionConflict: { compositionNotice.conflicted() }) { files in
+                }, onCompositionConflict: { compositionNotice.conflicted() },
+                                 onUserEdit: { compositionNotice.userEdited() }) { files in
                     files.compactMap { url in
                         guard let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image),
                               let data = try? Data(contentsOf: url),
@@ -72,7 +73,8 @@ struct MarkdownNoteView: View {
                 #else
                 MarkdownPadEditor(text: $model.text, insertion: $insertion, action: action,
                                   fontSize: fontSize, completion: { completion = $0 },
-                                  onCompositionConflict: { compositionNotice.conflicted() })
+                                  onCompositionConflict: { compositionNotice.conflicted() },
+                                  onUserEdit: { compositionNotice.userEdited() })
                 #endif
             }
         }
@@ -83,7 +85,6 @@ struct MarkdownNoteView: View {
                 NoteBanners(editor: model, claimed: { session.claimedRecordIDs }, offers: { session.visibleOffers(for: model) })
             }
         }
-        .onChange(of: model.text) { compositionNotice.textChanged() }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !reading, model.isEditable, let completion, !suggestions(for: completion).isEmpty {
                 ScrollView(.horizontal) {
