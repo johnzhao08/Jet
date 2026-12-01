@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import libgit2
 import JetGitSupport
 
@@ -116,12 +117,41 @@ private let credentialsCallback: git_credential_acquire_cb = { out, url, _, allo
     return git_credential_userpass_plaintext_new(out, creds.username, creds.password)
 }
 
-private let certificateCallback: git_transport_certificate_check_cb = { _, _, host, payload in
+#if DEBUG
+/// Test seam: SHA-256 fingerprints (lowercase hex of the DER certificate) of self-signed certificates that
+/// the HTTPS redirect self-test may trust. This whole block is compiled only into DEBUG builds, which is how
+/// the dev tools (`swift build` for Dev/jet-selftest) and `swift test` build JetKit. Release builds, including
+/// the shipped apps, contain no such code, so no vault, config file, environment variable or UserDefaults
+/// value can make Jet accept an untrusted certificate. Only an exact fingerprint match is accepted, and the
+/// host check in `certificateCallback` still runs first.
+enum TestTrust {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var fingerprints: Set<String> = []
+
+    static var trustedCertificateSHA256: Set<String> {
+        get { lock.lock(); defer { lock.unlock() }; return fingerprints }
+        set { lock.lock(); defer { lock.unlock() }; fingerprints = newValue }
+    }
+
+    static func trusts(_ cert: UnsafePointer<git_cert>) -> Bool {
+        guard cert.pointee.cert_type == GIT_CERT_X509 else { return false }
+        let x509 = UnsafeRawPointer(cert).assumingMemoryBound(to: git_cert_x509.self).pointee
+        guard let data = x509.data else { return false }
+        let digest = SHA256.hash(data: Data(bytes: data, count: x509.len))
+        return trustedCertificateSHA256.contains(digest.map { String(format: "%02x", $0) }.joined())
+    }
+}
+#endif
+
+private let certificateCallback: git_transport_certificate_check_cb = { cert, valid, host, payload in
     guard let payload, let host else { return GIT_ECERTIFICATE.rawValue }
     let box = Unmanaged<CallbackBox>.fromOpaque(payload).takeUnretainedValue()
     // The HTTP credential callback receives the original URL, even after libgit2 redirects.
     // Enforce the host on the new TLS connection before libgit2 can send any HTTP headers.
     guard String(cString: host).lowercased() == box.endpoint.host else { return refuseRedirect() }
+    #if DEBUG
+    if valid == 0, let cert, TestTrust.trusts(cert) { return 0 }
+    #endif
     return GIT_PASSTHROUGH.rawValue
 }
 
