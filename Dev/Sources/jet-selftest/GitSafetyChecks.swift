@@ -126,6 +126,7 @@ func checkGitRedirects(work: URL, fixture: GitHTTPFixture, author: GitAuthor) {
 
 func checkGitSafety(work: URL, remote: GitRemoteEndpoints, author: GitAuthor) {
     checkGitRedirects(work: work, fixture: gitHTTP, author: author)
+    checkGitHTTPSRedirects(work: work, fixture: gitHTTP, author: author)
     print("Git sync safety")
     func rejection(_ expected: String, _ label: String, _ action: () throws -> Void) {
         do {
