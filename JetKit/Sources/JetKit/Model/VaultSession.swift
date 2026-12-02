@@ -128,6 +128,16 @@ public final class VaultSession {
     public var syncState: SyncState = .idle
     public var lastSync: Date?
     public var lastSyncSummary = ""
+    /// A plain-language note about the last sync (an unfinished update, or copies kept), until dismissed.
+    public var syncNotice: String?
+    /// Sync stopped on purpose to protect the notes; automatic syncs wait until the person taps Sync.
+    public private(set) var syncPaused = false
+    /// The last sync failed in a way that may clear up by itself (an update cut short, or a brief refusal).
+    public private(set) var needsRetry = false
+    @ObservationIgnored private var transientFailures = 0
+    /// The pause message that replaced the "unfinished update" banner, so a later success can remove it.
+    @ObservationIgnored private var pauseBanner: String?
+    @ObservationIgnored private var retryAfter = Date.distantPast
     public private(set) var lastConflictPaths: [String] = []
     public var pendingChanges = 0
     public private(set) var remoteURL = ""
@@ -1115,7 +1125,7 @@ public final class VaultSession {
         }
     }
 
-    public func sync(author: GitAuthor) async {
+    public func sync(author: GitAuthor, userInitiated: Bool = false) async {
         guard syncState != .syncing else { return }
         let approvedRemote: GitRemoteEndpoints?
         do { approvedRemote = try checkSyncSetup() } catch { return }
@@ -1129,10 +1139,17 @@ public final class VaultSession {
         do {
             let report = try await Task.detached(priority: .userInitiated) {
                 try SyncEngine.sync(vaultPath: path, credentials: credentials, author: author, deviceName: device,
-                                    approvedRemote: approvedRemote)
+                                    approvedRemote: approvedRemote, userInitiated: userInitiated)
             }.value
             lastSync = Date()
             lastSyncSummary = report.summary
+            syncPaused = false
+            needsRetry = false
+            transientFailures = 0
+            // An update that was cut short has now finished: its banner no longer applies.
+            if syncNotice == SyncInterrupted.notice || (pauseBanner != nil && syncNotice == pauseBanner) { syncNotice = nil }
+            pauseBanner = nil
+            if let notice = report.notice { syncNotice = notice }
             if !report.conflicts.isEmpty {
                 lastConflictPaths = Array(Set(report.conflicts)).sorted()
                 defaults.set(lastConflictPaths, forKey: key("lastConflicts"))
@@ -1143,9 +1160,61 @@ public final class VaultSession {
                 contentVersion += 1
             }
         } catch {
+            syncPaused = error is SyncPaused
+            if error is SyncPaused {
+                needsRetry = false
+                transientFailures = 0
+                // The retrying is over: say why, instead of promising that sync will finish by itself.
+                if syncNotice == SyncInterrupted.notice {
+                    syncNotice = error.localizedDescription
+                    pauseBanner = syncNotice
+                }
+            } else if error is SyncInterrupted || error is SyncRetry {
+                needsRetry = true
+                transientFailures += 1
+                retryAfter = Date().addingTimeInterval(Self.retryDelay(afterFailures: transientFailures))
+            } else {
+                // An ordinary failure (network, sign-in) has its own pace; an old retry deadline must not drive it.
+                needsRetry = false
+                if hasUnfinishedUpdate {
+                    transientFailures += 1
+                    retryAfter = Date().addingTimeInterval(Self.retryDelay(afterFailures: transientFailures))
+                } else {
+                    transientFailures = 0
+                }
+            }
+            if error is SyncInterrupted {
+                // Some files were written: show them, and tell the person it will finish by itself.
+                syncNotice = SyncInterrupted.notice
+                refreshTree()
+                contentVersion += 1
+            }
             syncState = .failed(error.localizedDescription)
         }
         refreshStatus()
+    }
+
+    /// Seconds to wait before retrying a failure that may clear up: 20, 40, 80, then every 120.
+    static func retryDelay(afterFailures count: Int) -> TimeInterval {
+        min(120, 20 * pow(2, Double(max(count, 1) - 1)))
+    }
+
+    /// An update that was cut short is still recorded in the vault (also true after the app was restarted).
+    private var hasUnfinishedUpdate: Bool {
+        var info = stat()
+        return lstat(root.appendingPathComponent(".git/jet-pending-update").path, &info) == 0
+    }
+
+    /// Whether the loop should sync now. An unfinished update or a transient failure retries on its own
+    /// (with a growing wait), whether or not any note changed; a pause waits for the person.
+    func autoSyncDue(now: Date = Date()) -> Bool {
+        guard autoSync, hasRemote, syncSetupError == nil, syncState != .syncing else { return false }
+        let editsSettled = now.timeIntervalSince(lastLocalWrite) > 45
+        let stale = lastSync.map { now.timeIntervalSince($0) > 300 } ?? true
+        // While a recovery or a transient retry is waiting, its deadline decides everything: settled edits or
+        // an old last sync must not start network and sign-in attempts before it.
+        if !syncPaused, needsRetry || hasUnfinishedUpdate { return now >= retryAfter }
+        return (pendingChanges > 0 && editsSettled && !syncPaused) || (stale && syncState == .idle)
     }
 
     /// Runs for as long as the vault is on screen: syncs on open, after edits settle, and periodically to pull.
@@ -1153,12 +1222,8 @@ public final class VaultSession {
         if hasRemote, autoSync { await sync(author: author()) }
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(20))
-            guard !Task.isCancelled, autoSync, hasRemote, syncSetupError == nil, syncState != .syncing else { continue }
-            let editsSettled = Date().timeIntervalSince(lastLocalWrite) > 45
-            let stale = lastSync.map { Date().timeIntervalSince($0) > 300 } ?? true
-            if (pendingChanges > 0 && editsSettled) || (stale && syncState == .idle) {
-                await sync(author: author())
-            }
+            guard !Task.isCancelled else { break }
+            if autoSyncDue() { await sync(author: author()) }
         }
     }
 }

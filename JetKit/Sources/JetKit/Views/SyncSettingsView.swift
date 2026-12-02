@@ -113,7 +113,7 @@ struct SyncSettingsView: View {
         if !authorEmail.isEmpty { app.authorEmail = authorEmail }
         dismiss()
         if session.hasRemote {
-            Task { await session.sync(author: GitAuthor(name: app.authorName, email: app.authorEmail)) }
+            Task { await session.sync(author: GitAuthor(name: app.authorName, email: app.authorEmail), userInitiated: true) }
         }
     }
 }

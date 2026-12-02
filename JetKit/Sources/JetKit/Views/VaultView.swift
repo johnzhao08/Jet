@@ -92,6 +92,19 @@ struct VaultView: View {
                 .background(.bar)
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let notice = session.syncNotice {
+                HStack(spacing: 8) {
+                    Label(notice, systemImage: "info.circle")
+                        .font(.callout)
+                    Spacer(minLength: 8)
+                    Button("Dismiss") { session.syncNotice = nil }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.bar)
+            }
+        }
         .alert(
             "Kept unsaved changes",
             isPresented: Binding(get: { session.asksAboutStrandedRecords }, set: { if !$0 { session.asksAboutStrandedRecords = false } })
@@ -981,7 +994,7 @@ private struct SyncBar: View {
         HStack(spacing: 10) {
             Button {
                 if session.hasRemote, session.syncSetupError == nil {
-                    Task { await session.sync(author: GitAuthor(name: app.authorName, email: app.authorEmail)) }
+                    Task { await session.sync(author: GitAuthor(name: app.authorName, email: app.authorEmail), userInitiated: true) }
                 } else {
                     showSyncSettings = true
                 }

@@ -82,9 +82,9 @@ private final class Rig {
         git(scratch, "push", "-q", "origin", "HEAD:refs/heads/main")
     }
 
-    func sync(_ dir: URL? = nil) throws -> SyncReport {
+    func sync(_ dir: URL? = nil, manual: Bool = true) throws -> SyncReport {
         try SyncEngine.sync(vaultPath: (dir ?? b).path, credentials: nil, author: author, deviceName: "b",
-                            approvedRemote: remote)
+                            approvedRemote: remote, userInitiated: manual)
     }
 
     /// Fetch and integrate without committing local work first.
@@ -152,6 +152,90 @@ func checkGitUpdates(work: URL, author: GitAuthor) {
         return rig
     }
 
+    scenario("1. Failure partway is finished by the next sync") {
+        let rig = try makeRig("ff1")
+        try rig.advance(incoming)
+        try rig.write("Other.md", "local\n")
+        chmod(rig.file("zz").path, 0o555)
+        let ref = VaultRef(name: "ff1", location: rig.b.path)
+        defer { UserDefaults.standard.removeObject(forKey: "vault.\(ref.id.uuidString).approvedRemotes") }
+        let session = VaultSession(ref: ref)
+        try session.setRemote(rig.remote.fetch.value, approvedRemote: rig.remote)
+        awaitMain { await session.sync(author: author, userInitiated: true) }
+        chmod(rig.file("zz").path, 0o755)
+        expect(session.lastSync == nil && session.syncNotice == SyncInterrupted.notice, "interrupted: notice shown, lastSync unchanged")
+        expect(rig.hasRecord && rig.file("Note.md").contents == "from remote\n", "interrupted: record kept, written file stays")
+        expect(pauseReason { try GitRepository.open(at: rig.b.path).commitAll(message: "x", author: author) } != nil,
+               "committing is refused while the record exists")
+        let report = try rig.sync()
+        expect(report.pushed && !rig.hasRecord, "next sync finishes the update and pushes the local edit")
+        expect(rig.file("zz/New.md").contents == "new\n", "the missing file is written")
+        let other = work.appendingPathComponent("ff1-other")
+        _ = try GitRepository.clone(from: rig.remote.fetch.value, to: other.path, credentials: nil, allowHTTP: true)
+        expect(other.appendingPathComponent("Other.md").contents == "local\n" && other.appendingPathComponent("zz/New.md").contents == "new\n",
+               "the other device gets everything")
+    }
+
+    scenario("2. A half-written file is overwritten by the retry") {
+        let rig = try interruptedRig("ff2")
+        try rig.write("Note.md", "from")
+        let report = try rig.sync()
+        expect(rig.file("Note.md").contents == "from remote\n" && report.notice == nil, "half-written file completed, no copy")
+        expect(rig.listing.allSatisfy { !$0.contains("(conflict") }, "no conflict copy exists")
+    }
+
+    for victim in ["Note.md", "zz/Zed.md"] {
+        scenario("3. Outside edit to \(victim) during the failure window") {
+            let rig = try interruptedRig("ff3-" + (victim.hasPrefix("zz") ? "unwritten" : "written"))
+            try rig.write(victim, "mine\n")
+            let report = try rig.sync()
+            let copies = rig.listing.filter { $0.contains("(conflict") }
+            expect(rig.file(victim).contents == "mine\n", "the edit is never overwritten")
+            expect(copies.count == 1 && rig.file(copies[0]).contents == (victim == "Note.md" ? "from remote\n" : "zed from remote\n"),
+                   "the incoming version is saved as a copy")
+            expect(report.notice == "1 note was edited on two devices. Both versions were kept.", "the notice says 1")
+            expect(git(rig.b, "show", "HEAD:\(victim)") == "mine", "the edit is committed afterwards")
+        }
+    }
+
+    scenario("4. Branch move failing leaves files alone; retry moves the ref") {
+        let rig = try makeRig("ff4")
+        try rig.advance(incoming)
+        GitRepository.beforeRefMove = { throw JetError("injected") }
+        defer { GitRepository.beforeRefMove = nil }
+        expect(interrupted { _ = try rig.sync() } && rig.hasRecord, "failure before the branch moves is an interruption")
+        GitRepository.beforeRefMove = nil
+        let note = rig.file("Note.md")
+        let before = try fm.attributesOfItem(atPath: note.path)[.modificationDate] as? Date
+        _ = try rig.sync()
+        let after = try fm.attributesOfItem(atPath: note.path)[.modificationDate] as? Date
+        expect(after == before, "retry leaves written files untouched")
+        expect(!rig.hasRecord && git(rig.b, "rev-parse", "HEAD") == git(rig.bare, "rev-parse", "refs/heads/main"), "retry moves the branch")
+    }
+
+    scenario("11. The branch moving under us") {
+        let rig = try makeRig("ff11a")
+        try rig.advance(incoming)
+        let start = git(rig.b, "rev-parse", "HEAD")
+        GitRepository.beforeRefMove = {
+            let tree = git(rig.b, "rev-parse", "HEAD^{tree}")
+            git(rig.b, "update-ref", "refs/heads/main", git(rig.b, "commit-tree", tree, "-p", start, "-m", "other app"))
+        }
+        defer { GitRepository.beforeRefMove = nil }
+        expect(interrupted { _ = try rig.sync() }, "a branch that moved makes the update stop")
+        GitRepository.beforeRefMove = nil
+        expect(pauseReason { _ = try rig.sync() }?.contains("changed by another app") == true && rig.hasRecord, "the next sync pauses")
+
+        let same = try makeRig("ff11b")
+        try same.advance(incoming)
+        let target = git(same.bare, "rev-parse", "refs/heads/main")
+        GitRepository.beforeRefMove = { git(same.b, "update-ref", "refs/heads/main", target) }
+        expect(interrupted { _ = try same.sync() }, "the update stops when the CAS fails")
+        GitRepository.beforeRefMove = nil
+        _ = try same.sync()
+        expect(!same.hasRecord && git(same.b, "rev-parse", "HEAD") == target, "a branch already at the target clears the record")
+    }
+
     scenario("12. A damaged record pauses and touches nothing") {
         for (kind, make) in [("garbage", { (url: URL) throws in try Data("hello\n".utf8).write(to: url) }),
                              ("folder", { (url: URL) throws in try fm.createDirectory(at: url, withIntermediateDirectories: false) }),
@@ -189,6 +273,67 @@ func checkGitUpdates(work: URL, author: GitAuthor) {
         expect(pauseReason { try repo.writePending(long) } != nil && !rig.hasRecord, "a name with a line break is refused")
     }
 
+    scenario("29. A branch already at the target is checked again before the record is cleared") {
+        for kind in ["a branch switch", "a ref that moved"] {
+            let rig = try interruptedRig("ff29-\(kind.hasSuffix("switch") ? "s" : "m")")
+            let target = git(rig.bare, "rev-parse", "refs/heads/main")
+            git(rig.b, "update-ref", "refs/heads/main", target)
+            try rig.write("Other.md", "local\n")
+            GitRepository.beforeRefMove = {
+                if kind.hasSuffix("switch") {
+                    git(rig.b, "symbolic-ref", "HEAD", "refs/heads/other")
+                } else {
+                    let tree = git(rig.b, "rev-parse", "HEAD^{tree}")
+                    git(rig.b, "update-ref", "refs/heads/main", git(rig.b, "commit-tree", tree, "-p", target, "-m", "other app"))
+                }
+            }
+            defer { GitRepository.beforeRefMove = nil }
+            expect(interrupted { _ = try rig.sync() } && rig.hasRecord, "\(kind): the update stops and keeps its record")
+            GitRepository.beforeRefMove = nil
+            expect(pauseReason { _ = try rig.sync() } != nil && rig.hasRecord, "\(kind): the next sync pauses, record kept")
+            expect(git(rig.b, "rev-parse", "--verify", "-q", "refs/heads/other", status: kind.hasSuffix("switch") ? 1 : 1) == "",
+                   "\(kind): nothing was committed onto a new branch")
+            expect(git(rig.b, "ls-tree", "--name-only", "refs/heads/main").contains("Other.md") == false, "\(kind): the local edit was not committed")
+        }
+    }
+
+    scenario("30. Any exit after the record is saved removes it, and a cleanup failure is reported") {
+        let rig = try makeRig("ff30")
+        try rig.advance(incoming)
+        GitRepository.beforeCheckout = { chmod(rig.file("Note.md").path, 0) }
+        defer { GitRepository.beforeCheckout = nil; chmod(rig.file("Note.md").path, 0o644) }
+        expect(pauseReason { _ = try rig.integrate() }?.contains("can't be read") == true && !rig.hasRecord, "an unreadable file stops the update and removes the record")
+        chmod(rig.file("Note.md").path, 0o644)
+        expect(rig.file("Note.md").contents == "base\n" && !fm.fileExists(atPath: rig.file("zz/New.md").path), "nothing was written")
+
+        let stuck = try makeRig("ff30b")
+        try stuck.advance(incoming)
+        GitRepository.beforeCheckout = {
+            chmod(stuck.file("Note.md").path, 0)
+            chmod(stuck.b.appendingPathComponent(".git").path, 0o555)
+        }
+        var message = ""
+        do { _ = try stuck.integrate() } catch let error as SyncRetry { message = error.reason } catch {}
+        chmod(stuck.b.appendingPathComponent(".git").path, 0o755)
+        chmod(stuck.file("Note.md").path, 0o644)
+        GitRepository.beforeCheckout = nil
+        expect(message.contains("couldn't finish saving") && stuck.hasRecord, "a record that can't be removed is reported, and kept")
+        _ = try stuck.sync()
+        expect(stuck.file("Note.md").contents == "from remote\n" && !stuck.hasRecord, "the next sync finishes the update")
+    }
+
+    scenario("31. A failed ignore lookup stops the update") {
+        let rig = try makeRig("ff31", seed: baseSeed + [Rig.put(".gitignore", "zzNever.md\n")])
+        try rig.advance([Rig.put("Added.md", "theirs\n")])
+        try rig.write("Added.md", "mine\n")
+        GitRepository.failIgnoreLookup = true
+        defer { GitRepository.failIgnoreLookup = false }
+        var message = ""
+        do { _ = try rig.integrate() } catch let error as SyncRetry { message = error.reason } catch let error as SyncPaused { message = error.reason } catch {}
+        expect(message.contains("excluded from sync") && message.contains("check"), "an ignore lookup that fails is not read as not ignored (\(message))")
+        expect(rig.file("Added.md").contents == "mine\n" && !rig.hasRecord, "the file is intact, no record")
+    }
+
     scenario("35. Copy and place lines are checked on read, and records are compared byte for byte on write") {
         let rig = try makeRig("ff35")
         let head = "jet-pending-update 1\nbranch refs/heads/main\nold none\ntarget \(String(repeating: "a", count: 40))\n"
@@ -217,6 +362,21 @@ func checkGitUpdates(work: URL, author: GitAuthor) {
             record.keptBoth = [name]
             expect(pauseReason { try repo.writePending(record) } != nil && !rig.hasRecord, "\(name.debugDescription) is never saved")
         }
+    }
+
+    scenario("36. A copy is only ever the file reserved for it") {
+        let rig = try interruptedRig("ff36")
+        try rig.write("Note.md", "mine\n")
+        let user = ["Note (conflict 2020-01-01 00.00).md", "Note (conflict old).md"]
+        try rig.write(user[0], "from remote\n")
+        try rig.write(user[1], "from remote\n")
+        try rig.write(".gitignore", "Note (conflict old).md\n")
+        let report = try rig.sync()
+        let fresh = rig.listing.filter { $0.contains("(conflict") && !user.contains($0) }
+        expect(fresh.count == 1 && rig.file(fresh[0]).contents == "from remote\n", "a new copy was written beside equal-byte files that are not it")
+        expect(report.notice == "1 note was edited on two devices. Both versions were kept.", "the notice says 1")
+        let tracked = git(rig.b, "ls-tree", "-r", "--name-only", "HEAD")
+        expect(tracked.contains(fresh[0]) && tracked.contains(user[0]) && !tracked.contains(user[1]), "the copy is committed, an ignored file is not")
     }
 }
 
