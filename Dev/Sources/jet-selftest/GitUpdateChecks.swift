@@ -213,6 +213,66 @@ func checkGitUpdates(work: URL, author: GitAuthor) {
         expect(!rig.hasRecord && git(rig.b, "rev-parse", "HEAD") == git(rig.bare, "rev-parse", "refs/heads/main"), "retry moves the branch")
     }
 
+    // Cases 5, 6, 7 (added), 8: pause with a plain reason, local files intact, no record.
+    let outside = work.appendingPathComponent("ff6-outside.txt")
+    let pauseCases: [(String, [Rig.Put], [Rig.Put], (Rig) throws -> Void, String, (Rig) -> Bool)] = [
+        ("5. An ignored file at an incoming path", baseSeed + [Rig.put(".gitignore", "Private.md\n")], [Rig.put("Private.md", "theirs\n")],
+         { try $0.write("Private.md", "mine\n") }, "excluded from sync", { $0.file("Private.md").contents == "mine\n" }),
+        ("6. A hard-linked file", baseSeed, incoming,
+         { try Data("base\n".utf8).write(to: outside); try fm.removeItem(at: $0.file("Note.md")); try fm.linkItem(at: outside, to: $0.file("Note.md")) },
+         "linked", { _ in outside.contents == "base\n" }),
+        ("7. An added gitlink", baseSeed, [Rig.put("sub", "", mode: "160000")], { _ in }, "submodule", { !fm.fileExists(atPath: $0.file("sub").path) }),
+        ("8. An incoming symlink", baseSeed, [Rig.put("Link.md", "Note.md", mode: "120000")], { _ in }, "link",
+         { !fm.fileExists(atPath: $0.file("Link.md").path) }),
+    ]
+    for (index, (title, base, update, local, reason, intact)) in pauseCases.enumerated() {
+        scenario("\(title) pauses") {
+            let rig = try makeRig("ff5-\(index)", seed: base)
+            try local(rig)
+            try rig.advance(update)
+            expect(pauseReason { _ = try rig.sync() }?.contains(reason) == true && intact(rig) && !rig.hasRecord, "paused, local files intact, no record")
+        }
+    }
+
+    scenario("7b. Removing a gitlink pauses and leaves its populated folder") {
+        let rig = try makeRig("ff7b", seed: baseSeed + [Rig.put("sub", "", mode: "160000")])
+        try rig.write("sub/keep.txt", "precious\n")
+        try rig.advance(remove: ["sub"])
+        expect(pauseReason { _ = try rig.integrate() }?.contains("submodule") == true && rig.file("sub/keep.txt").contents == "precious\n", "paused, folder intact")
+    }
+
+    let filterCases: [(String, [Rig.Put], [Rig.Put], String?, String)] = [
+        ("incoming .gitattributes", baseSeed, [Rig.put(".gitattributes", "* -text\n")], nil, "settings file"),
+        ("filter in the current tree", baseSeed + [Rig.put(".gitattributes", "*.md filter=x\n")], [Rig.put("Note.md", "x\n")], nil, "line-ending"),
+        ("eol=crlf in the tree", baseSeed + [Rig.put(".gitattributes", "*.md text eol=crlf\n")], [Rig.put("Note.md", "x\n")], nil, "line-ending"),
+        ("core.autocrlf=true", baseSeed, [Rig.put("Note.md", "x\n")], "core.autocrlf", "line-ending"),
+    ]
+    for (index, (title, base, update, config, reason)) in filterCases.enumerated() {
+        scenario("9. Filters: \(title)") {
+            let rig = try makeRig("ff9-\(index)", seed: base)
+            if let config { git(rig.b, "config", config, "true") }
+            try rig.advance(update)
+            let before = rig.listing
+            expect(pauseReason { _ = try rig.integrate() }?.contains(reason) == true && rig.listing == before && !rig.hasRecord,
+                   "paused, nothing written")
+        }
+    }
+
+    let nameCases: [(String, [Rig.Put], [String])] = [
+        ("NFC and NFD spellings", [Rig.put("\u{e9}.md", "a\n"), Rig.put("e\u{301}.md", "b\n")], []),
+        ("names differing in case", [Rig.put("Case.md", "a\n"), Rig.put("case.md", "b\n")], []),
+        ("a case-only rename", [Rig.put("note.md", "base\n")], ["Note.md"]),
+    ]
+    for (index, (title, puts, removing)) in nameCases.enumerated() {
+        scenario("10. Names: \(title)") {
+            let rig = try makeRig("ff10-\(index)")
+            try rig.advance(puts, remove: removing)
+            let before = rig.listing
+            expect(pauseReason { _ = try rig.integrate() }?.contains("capital letters or accents") == true && rig.listing == before && rig.file("Note.md").contents == "base\n",
+                   "paused, nothing written")
+        }
+    }
+
     scenario("11. The branch moving under us") {
         let rig = try makeRig("ff11a")
         try rig.advance(incoming)
@@ -250,6 +310,171 @@ func checkGitUpdates(work: URL, author: GitAuthor) {
         }
     }
 
+    scenario("13. A permanent pause is not repeated automatically") {
+        let rig = try makeRig("ff13")
+        try rig.advance([Rig.put("Link.md", "Note.md", mode: "120000")])
+        expect(pauseReason { _ = try rig.sync() } != nil, "first sync pauses")
+        let runs = GitRepository.preflightRuns
+        expect(pauseReason { _ = try rig.sync(manual: false) } != nil && GitRepository.preflightRuns == runs, "automatic sync repeats the pause without work")
+        expect(pauseReason { _ = try rig.sync() } != nil && GitRepository.preflightRuns == runs + 1, "a manual sync checks again")
+    }
+
+    scenario("14. Copies are counted once per note across attempts") {
+        let rig = try makeRig("ff14")
+        try rig.advance([Rig.put("Note.md", "remote 1\n")])
+        try rig.write("Note.md", "local\n")
+        var raced = false
+        GitRepository.beforeRefMove = {
+            guard !raced else { return }
+            raced = true
+            try rig.advance([Rig.put("Note.md", "remote 2\n")])
+        }
+        defer { GitRepository.beforeRefMove = nil }
+        let report = try rig.sync()
+        expect(report.conflicts.count == 2 && report.keptBoth == ["Note.md"], "two merges, one distinct note")
+        expect(report.notice == "1 note was edited on two devices. Both versions were kept.", "the notice says 1")
+        expect(rig.listing.filter { $0.contains("(conflict") }.count == 2, "both incoming versions were kept as copies")
+    }
+
+    scenario("15. First sync into an empty vault fast-forwards from nothing") {
+        let rig = try makeRig("ff15", clone: false)
+        _ = try rig.sync()
+        expect(rig.file("Note.md").contents == "base\n" && git(rig.b, "rev-parse", "HEAD") == git(rig.bare, "rev-parse", "refs/heads/main") && !rig.hasRecord,
+               "files written, branch created, no record left")
+    }
+
+    scenario("16. A branch already at the target still gets its files finished") {
+        let rig = try interruptedRig("ff16")
+        let target = git(rig.bare, "rev-parse", "refs/heads/main")
+        git(rig.b, "update-ref", "refs/heads/main", target)
+        try rig.write("Other.md", "local\n")
+        _ = try rig.sync()
+        expect(rig.file("zz/New.md").contents == "new\n" && rig.file("zz/Zed.md").contents == "zed from remote\n" && !rig.hasRecord,
+               "the missing files are written before anything is committed")
+        expect(git(rig.b, "diff", "--name-only", target, "HEAD") == "Other.md", "only the local edit is committed on top")
+    }
+
+    scenario("17. The edit window: a note that changes after the check stops the update") {
+        let rig = try makeRig("ff17")
+        try rig.advance(incoming)
+        GitRepository.beforeCheckout = { try rig.write("Note.md", "mine\n") }
+        defer { GitRepository.beforeCheckout = nil }
+        var retry = false
+        do { _ = try rig.integrate() } catch is SyncRetry { retry = true } catch {}
+        expect(retry && !rig.hasRecord, "a change since the check is a retry with no record")
+        expect(rig.file("Note.md").contents == "mine\n" && !fm.fileExists(atPath: rig.file("zz/New.md").path), "nothing was written")
+    }
+
+    scenario("18. Two syncs never run the same update") {
+        let rig = try makeRig("ff18")
+        try rig.advance(incoming)
+        // Another process holds the lock file.
+        let holder = Process(), output = Pipe()
+        holder.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        holder.arguments = ["-I", "-c", "import fcntl,sys\nf=open(sys.argv[1],'a')\nfcntl.flock(f,fcntl.LOCK_EX)\nprint('locked',flush=True)\nsys.stdin.read()",
+                            rig.b.appendingPathComponent(".git/jet-sync.lock").path]
+        holder.standardOutput = output
+        holder.standardInput = Pipe()
+        try holder.run()
+        _ = output.fileHandleForReading.availableData
+        var message = ""
+        do { _ = try rig.sync() } catch let error as SyncRetry { message = error.reason } catch {}
+        expect(message.contains("Another Jet window") && rig.file("Note.md").contents == "base\n", "a locked vault waits, nothing written")
+        holder.terminate()
+        holder.waitUntilExit()
+        _ = try rig.sync()
+        expect(rig.file("Note.md").contents == "from remote\n", "after the other process lets go, the sync runs")
+
+        // The record is only ever published when none exists, under a name no one else uses.
+        let repo = try GitRepository.open(at: rig.b.path)
+        let record = GitRepository.PendingUpdate(branch: "refs/heads/main", old: nil, target: git_oid())
+        try repo.writePending(record)
+        var second = ""
+        do { try repo.writePending(record) } catch let error as SyncRetry { second = error.reason } catch {}
+        let stillThere = (try? repo.readPending()) != nil
+        expect(second.contains("still being finished") && stillThere, "a second record is refused, the first stays")
+        expect(((try? fm.contentsOfDirectory(atPath: rig.b.appendingPathComponent(".git").path)) ?? []).allSatisfy { !$0.hasSuffix(".tmp") },
+               "no temporary files are left behind")
+        try repo.clearPending()
+
+        // Two threads in one vault.
+        let vault = work.appendingPathComponent("ff18-local")
+        try fm.createDirectory(at: vault, withIntermediateDirectories: true)
+        try Data("x\n".utf8).write(to: vault.appendingPathComponent("A.md"))
+        _ = try GitRepository.create(at: vault.path)
+        var errors = [String?](repeating: nil, count: 2)
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: 2) { index in
+            do { _ = try SyncEngine.sync(vaultPath: vault.path, credentials: nil, author: author, deviceName: "t\(index)") } catch {
+                lock.withLock { errors[index] = "\(error)" }
+            }
+        }
+        expect(errors.allSatisfy { $0 == nil } && git(vault, "ls-tree", "--name-only", "HEAD") == "A.md", "two concurrent syncs both finish \(errors)")
+    }
+
+    scenario("19. A record that can't be saved stops the update before any file is written") {
+        let rig = try makeRig("ff19")
+        try rig.advance(incoming)
+        let repo = try GitRepository.open(at: rig.b.path)
+        try repo.fetch(credentials: nil, approvedRemote: rig.remote)
+        chmod(rig.b.appendingPathComponent(".git").path, 0o555)
+        var retry = false
+        do { _ = try repo.integrateRemote(author: author, message: "m", conflictSuffix: "c", resolver: SyncEngine.resolve) } catch is SyncRetry { retry = true } catch {}
+        chmod(rig.b.appendingPathComponent(".git").path, 0o755)
+        expect(retry && rig.file("Note.md").contents == "base\n" && !rig.hasRecord, "a retry, with the vault untouched")
+    }
+
+    // Retry must not bypass ignored-file protection.
+    let ignoredSeed = baseSeed + [Rig.put(".gitignore", "zzSecret.md\n")]
+    let ignoredUpdate = incoming + [Rig.put("zzSecret.md", "secret theirs\n")]
+    for (title, text) in [("different bytes", "mine\n"), ("a start of the incoming bytes", "secret")] {
+        scenario("20. A retry still pauses for an ignored file with \(title)") {
+            let rig = try makeRig("ff20-\(text.count)", seed: ignoredSeed)
+            try rig.advance(ignoredUpdate)
+            chmod(rig.file("zz").path, 0o555)
+            expect(interrupted { _ = try rig.sync() }, "the update is cut short")
+            chmod(rig.file("zz").path, 0o755)
+            try rig.write("zzSecret.md", text)
+            expect(pauseReason { _ = try rig.sync() }?.contains("excluded from sync") == true && rig.file("zzSecret.md").contents == text,
+                   "paused, the ignored file is intact")
+        }
+    }
+    for (title, text) in [("equal to", "private theirs\n"), ("a start of", "priv")] {
+        scenario("20b. A retry accepts Jet's own ignored file (\(title) the incoming bytes)") {
+            let rig = try makeRig("ff20b-\(text.count)")
+            try rig.advance(incoming + [Rig.put(".gitignore", "Private.md\n"), Rig.put("Private.md", "private theirs\n")])
+            let target = git(rig.bare, "rev-parse", "refs/heads/main")
+            chmod(rig.file("zz").path, 0o555)
+            expect(interrupted { _ = try rig.sync() }, "the update is cut short")
+            chmod(rig.file("zz").path, 0o755)
+            try rig.write("Private.md", text)
+            try rig.write("Other.md", "local\n")
+            _ = try rig.sync()
+            expect(rig.file("Private.md").contents == "private theirs\n" && !rig.hasRecord, "the file is finished")
+            expect(git(rig.b, "diff", "--name-only", target, "HEAD") == "Other.md", "it stays tracked and is not committed as deleted")
+        }
+    }
+
+    scenario("21. The branch is checked again before it moves") {
+        let rig = try makeRig("ff21")
+        try rig.advance(incoming)
+        GitRepository.beforeRefMove = { git(rig.b, "symbolic-ref", "HEAD", "refs/heads/other") }
+        defer { GitRepository.beforeRefMove = nil }
+        let start = git(rig.b, "rev-parse", "refs/heads/main")
+        expect(interrupted { _ = try rig.sync() } && git(rig.b, "rev-parse", "refs/heads/main") == start, "the moved HEAD stops the update")
+        expect(pauseReason { _ = try rig.sync() }?.contains("branch was changed") == true, "the next sync pauses")
+
+        let repo = try GitRepository.open(at: rig.b.path)
+        expect((try? repo.remoteTrackingRef(for: "refs/heads/feature/x")) == "refs/remotes/origin/feature/x", "the remote branch comes from the captured branch")
+        expect(pauseReason { _ = try repo.remoteTrackingRef(for: "refs/tags/x") } != nil, "a name outside refs/heads/ is refused")
+
+        let fresh = try makeRig("ff21b", clone: false)
+        let foreign = git(fresh.b, "commit-tree", git(fresh.b, "hash-object", "-t", "tree", "-w", "--stdin"), "-m", "other")
+        GitRepository.beforeRefMove = { git(fresh.b, "update-ref", "refs/heads/main", foreign) }
+        expect(interrupted { _ = try fresh.sync() } && git(fresh.b, "rev-parse", "refs/heads/main") == foreign,
+               "a branch created meanwhile is not overwritten when none existed")
+    }
+
     scenario("22. Records are read strictly and checked before they are saved") {
         let rig = try makeRig("ff22")
         let target = String(repeating: "a", count: 40)
@@ -271,6 +496,123 @@ func checkGitUpdates(work: URL, author: GitAuthor) {
         expect(pauseReason { try repo.writePending(long) } != nil && !rig.hasRecord, "a record that couldn't be read back is never saved")
         long.keptBoth = ["two\nlines.md"]
         expect(pauseReason { try repo.writePending(long) } != nil && !rig.hasRecord, "a name with a line break is refused")
+    }
+
+    scenario("23. A mode-only change is applied") {
+        let rig = try makeRig("ff23")
+        try rig.advance([Rig.put("Note.md", "base\n", mode: "100755")])
+        _ = try rig.sync()
+        var info = stat()
+        stat(rig.file("Note.md").path, &info)
+        expect((info.st_mode & S_IXUSR) != 0 && !rig.hasRecord && rig.file("Note.md").contents == "base\n", "the file becomes executable")
+    }
+
+    scenario("23b. A mode-only change is still applied by the retry") {
+        let rig = try makeRig("ff23b", seed: baseSeed + [Rig.put("zzKeep.md", "keep\n")])
+        try rig.advance(incoming + [Rig.put("zzKeep.md", "keep\n", mode: "100755")])
+        chmod(rig.file("zz").path, 0o555)
+        expect(interrupted { _ = try rig.sync() }, "the update is cut short")
+        chmod(rig.file("zz").path, 0o755)
+        _ = try rig.sync()
+        var info = stat()
+        stat(rig.file("zzKeep.md").path, &info)
+        expect((info.st_mode & S_IXUSR) != 0 && !rig.hasRecord, "the retry changes the mode")
+    }
+
+    scenario("24. A copy made before an interruption is reused") {
+        let rig = try interruptedRig("ff24")
+        try rig.write("Note.md", "mine\n")
+        GitRepository.beforeRefMove = { throw JetError("injected") }
+        expect(interrupted { _ = try rig.sync() }, "the retry is cut short after the copy is written")
+        GitRepository.beforeRefMove = nil
+        let report = try rig.sync()
+        expect(rig.listing.filter { $0.contains("(conflict") }.count == 1, "still one copy")
+        expect(report.notice == "1 note was edited on two devices. Both versions were kept.", "the notice is still given")
+    }
+
+    scenario("24b. Copies made by a merge are reported after an interruption") {
+        let rig = try makeRig("ff24b")
+        try rig.advance([Rig.put("Note.md", "remote\n")])
+        try rig.write("Note.md", "local\n")
+        GitRepository.beforeRefMove = { throw JetError("injected") }
+        expect(interrupted { _ = try rig.sync() }, "the merge is cut short")
+        GitRepository.beforeRefMove = nil
+        let report = try rig.sync()
+        expect(report.keptBoth == ["Note.md"] && report.notice == "1 note was edited on two devices. Both versions were kept.", "the notice survives")
+        expect(rig.listing.filter { $0.contains("(conflict") }.count == 1, "one copy")
+    }
+
+    scenario("25. Filters seen through each version's own bytes") {
+        let rig = try makeRig("ff25", seed: [Rig.put("Note.md", "$Id$ base\n")])
+        try Data("*.md ident\n".utf8).write(to: rig.b.appendingPathComponent(".git/info/attributes"))
+        try rig.advance([Rig.put("Note.md", "$Id$ new\n")])
+        expect(pauseReason { _ = try rig.integrate() }?.contains("line-ending") == true && rig.file("Note.md").contents == "$Id$ base\n",
+               "an $Id$ rule pauses")
+        let hidden = try makeRig("ff25b", seed: baseSeed + [Rig.put(".gitattributes", "*.md filter=x\n")])
+        try hidden.write(".gitattributes", "# nothing\n")
+        try hidden.advance([Rig.put("Note.md", "x\n")])
+        expect(pauseReason { _ = try hidden.integrate() }?.contains("line-ending") == true, "a local settings file can't hide committed rules")
+    }
+
+    scenario("26. A copy of a note with a very long name") {
+        let long = String(repeating: "a", count: 245) + ".md"
+        let rig = try makeRig("ff26", seed: baseSeed + [Rig.put(long, "base\n")])
+        try rig.advance([Rig.put(long, "remote\n")])
+        try rig.write(long, "local\n")
+        let report = try rig.sync()
+        let copies = rig.listing.filter { $0.contains("(conflict") }
+        expect(report.keptBoth == [long] && copies.count == 1 && copies[0].utf8.count <= 255 && rig.file(copies[0]).contents == "remote\n",
+               "the copy gets a shortened name and the incoming text")
+    }
+
+    scenario("27. A folder Jet can't look into pauses with a reason") {
+        let rig = try makeRig("ff27", seed: baseSeed + [Rig.put("locked/Note.md", "base\n")])
+        try rig.advance([Rig.put("locked/Note.md", "remote\n")])
+        try rig.write("locked/Note.md", "local\n")
+        git(rig.b, "add", "-A")
+        git(rig.b, "commit", "-q", "-m", "local")
+        chmod(rig.file("locked").path, 0)
+        defer { chmod(rig.file("locked").path, 0o755) }
+        expect(pauseReason { _ = try rig.integrate() }?.contains("can't be read") == true, "paused instead of looping")
+    }
+
+    scenario("28. An unfinished update is retried on its own, then paused after three strikes") {
+        let rig = try makeRig("ff28")
+        try rig.advance(incoming)
+        chmod(rig.file("zz").path, 0o555)
+        defer { chmod(rig.file("zz").path, 0o755) }
+        let ref = VaultRef(name: "ff28", location: rig.b.path)
+        defer { UserDefaults.standard.removeObject(forKey: "vault.\(ref.id.uuidString).approvedRemotes") }
+        let session = VaultSession(ref: ref)
+        try session.setRemote(rig.remote.fetch.value, approvedRemote: rig.remote)
+        awaitMain { await session.sync(author: author, userInitiated: true) }
+        expect(session.needsRetry && session.syncNotice == SyncInterrupted.notice, "the failure is marked as one to retry")
+        session.pendingChanges = 5
+        expect(!session.autoSyncDue(now: Date()) && session.autoSyncDue(now: Date().addingTimeInterval(25)),
+               "settled edits do not bypass the retry wait")
+        session.pendingChanges = 0
+        expect(!session.autoSyncDue(now: Date()) && session.autoSyncDue(now: Date().addingTimeInterval(25)),
+               "with no edits at all, the loop still retries after a wait")
+        expect(VaultSession.retryDelay(afterFailures: 1) == 20 && VaultSession.retryDelay(afterFailures: 3) == 80 && VaultSession.retryDelay(afterFailures: 9) == 120,
+               "the wait grows and is capped")
+
+        var attempts = 1
+        while !session.syncPaused && attempts < 8 {
+            awaitMain { await session.sync(author: author, userInitiated: false) }
+            attempts += 1
+        }
+        expect(attempts == 4 && session.syncPaused && !session.needsRetry, "the third failed retry pauses (sync number \(attempts))")
+        expect(session.syncNotice?.contains("Sync is paused to protect your notes") == true, "the banner now says why it stopped")
+        session.pendingChanges = 5
+        expect(!session.autoSyncDue(now: Date().addingTimeInterval(500)) , "a pause is not retried automatically")
+        let runs = GitRepository.preflightRuns
+        awaitMain { await session.sync(author: author, userInitiated: false) }
+        expect(GitRepository.preflightRuns == runs, "an automatic sync does no work while paused")
+
+        chmod(rig.file("zz").path, 0o755)
+        awaitMain { await session.sync(author: author, userInitiated: true) }
+        expect(session.lastSync != nil && session.syncNotice == nil && !session.syncPaused && !rig.hasRecord && rig.file("zz/New.md").contents == "new\n",
+               "a manual sync finishes the update and clears the banner")
     }
 
     scenario("29. A branch already at the target is checked again before the record is cleared") {
