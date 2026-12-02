@@ -31,8 +31,9 @@ struct GitHTTPFixture {
     }
 
     func makeRemote(_ folder: URL) throws -> GitRemoteEndpoints {
-        shell("init", "--bare", "--initial-branch=main", folder.path)
-        shell("-C", folder.path, "config", "http.receivepack", "true")
+        // Through the checked helper, so a failure to create the remote fails the run instead of passing quietly.
+        git(folder.deletingLastPathComponent(), "init", "-q", "--bare", "--initial-branch=main", folder.path)
+        git(folder, "config", "http.receivepack", "true")
         let url = try GitRemoteURL("http://127.0.0.1:\(port)/\(folder.lastPathComponent)")
         return GitRemoteEndpoints(fetch: url, push: url)
     }
