@@ -18,6 +18,10 @@ struct MarkdownTextView: NSViewRepresentable {
     var follow: (String) -> Void = { _ in }
     /// The picture file an embed (`![[a.png]]`) shows, to draw it under its line.
     var image: (String) -> URL? = { _ in nil }
+    /// Called when composed text overlapped a reload and was kept at the end of the note.
+    var onCompositionConflict: () -> Void = {}
+    /// Called when the user edits the note themselves.
+    var onUserEdit: () -> Void = {}
     /// Saves dropped picture files in the vault and returns the embeds to insert for them.
     let embedPictures: ([URL]) -> [String]
 
@@ -77,9 +81,6 @@ struct MarkdownTextView: NSViewRepresentable {
         private var composing = false
         /// The text as it was when composition began.
         private var compositionBase: String?
-        /// Called when a composed edit overlapped a reload and was appended to the end of the note.
-        /// The UI hook is pending; nothing sets this yet.
-        var onCompositionConflict: (() -> Void)?
         /// The paragraphs the cursor touches, whose hidden markup is shown.
         private var editingRange = NSRange(location: NSNotFound, length: 0)
         /// Pictures shown under their embeds, by file (loaded once; reloaded when the file changes).
@@ -163,15 +164,24 @@ struct MarkdownTextView: NSViewRepresentable {
             // A redraw repeats the last committed value. A newer binding value is a deferred reload:
             // replay what the user composed onto it rather than discarding either side.
             if finishedComposition, parent.text != synchronizedText {
-                let merged = CompositionMerge.merge(base: base, local: textView.string, external: parent.text)
+                let localText = textView.string
+                let merged = CompositionMerge.merge(base: base, local: localText, external: parent.text)
                 if textView.string != merged.text {
                     textView.string = merged.text
                     textView.setSelectedRange(NSRange(location: min(merged.cursor, merged.text.utf16.count), length: 0))
                 }
-                if merged.conflicted { onCompositionConflict?() }
+                let external = parent.text
                 synchronizedText = merged.text
                 parent.text = merged.text
+                // Only when the user's text was appended and the note really took it.
+                if CompositionConflictNotice.shouldRaise(merged, external: external), parent.text == merged.text {
+                    parent.onCompositionConflict()
+                } else if !merged.conflicted, localText != base, parent.text == merged.text {
+                    // The user's composition went into the note beside the reload: they edited it.
+                    parent.onUserEdit()
+                }
             } else {
+                if textView.string != synchronizedText { parent.onUserEdit() }
                 synchronizedText = textView.string
                 parent.text = textView.string
             }

@@ -170,6 +170,61 @@ struct NoteBanners<Editor: NoteEditor>: View {
     }
 }
 
+/// Whether to tell the user that composed (Chinese, Japanese) text was kept at the end of the note after
+/// the note changed underneath it. It never blocks typing: dismissing, or the user's next edit, clears it.
+/// An external reload of the note does not clear it.
+struct CompositionConflictNotice: Equatable {
+    static let message = "This note changed while you were typing. What you typed was kept at the end of the note."
+    private(set) var isShown = false
+
+    /// The notice is only true when the composed text was appended to a different note: if the merge
+    /// just took the external text, nothing was kept.
+    static func shouldRaise(_ merged: CompositionMerge.Result, external: String) -> Bool {
+        merged.conflicted && merged.text != external
+    }
+
+    mutating func conflicted() { isShown = true }
+
+    mutating func dismiss() { isShown = false }
+
+    /// The user typed or edited the note themselves.
+    mutating func userEdited() { dismiss() }
+}
+
+/// Reading-mode edits change the note directly, bypassing the editor, so they report themselves.
+extension MarkdownNoteModel {
+    /// Flips a task checkbox and reports it when the note really changed.
+    func toggleTask(atLine line: Int, onUserEdit: () -> Void) {
+        let before = text
+        toggleTask(atLine: line)
+        if text != before { onUserEdit() }
+    }
+
+    /// Appends a picture's embed at the end of the note and reports it when the note really changed.
+    func appendEmbed(_ embed: String, onUserEdit: () -> Void) {
+        let before = text
+        text = TextInsertion.appending(embed, to: text)
+        if text != before { onUserEdit() }
+    }
+}
+
+struct CompositionConflictBanner: View {
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Label(CompositionConflictNotice.message, systemImage: "info.circle")
+                .font(.callout)
+            Spacer(minLength: 8)
+            Button("Dismiss", action: dismiss)
+        }
+        .onAppear { AccessibilityNotification.Announcement(CompositionConflictNotice.message).post() }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.bar)
+    }
+}
+
 struct NoteReadOnlyBanner: View {
     static let message = "This note couldn’t be fully read, or was made by a newer version of Jet. Editing is disabled to protect it."
 

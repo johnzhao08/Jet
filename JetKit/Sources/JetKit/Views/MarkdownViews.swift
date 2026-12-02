@@ -27,6 +27,8 @@ struct MarkdownNoteView: View {
     @State private var imageSource: ImageSource?
     /// Text waiting to go in at the cursor (a picture's embed).
     @State private var insertion: String?
+    /// Shown after composed text was kept at the end of the note because the note changed underneath it.
+    @State private var compositionNotice = CompositionConflictNotice()
 
     init(session: VaultSession, path: String) {
         self.session = session
@@ -39,7 +41,8 @@ struct MarkdownNoteView: View {
         Group {
             if reading || !model.isEditable {
                 MarkdownReader(session: session, model: model, path: path, text: model.text, version: session.contentVersion,
-                               fontSize: fontSize, jump: session.headingJump, output: output, follow: follow) { result in
+                               fontSize: fontSize, jump: session.headingJump, output: output,
+                               onUserEdit: { compositionNotice.userEdited() }, follow: follow) { result in
                     switch result {
                     case .success(let data): pdf = MarkdownPDFDocument(data); exporting = true
                     case .failure(let error): message = error.localizedDescription
@@ -58,7 +61,8 @@ struct MarkdownNoteView: View {
                     guard let file = session.embeddedFile(embed, inNote: path),
                           FileKind(path: file) == .image else { return nil }
                     return session.url(for: file)
-                }) { files in
+                }, onCompositionConflict: { compositionNotice.conflicted() },
+                                 onUserEdit: { compositionNotice.userEdited() }) { files in
                     files.compactMap { url in
                         guard let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image),
                               let data = try? Data(contentsOf: url),
@@ -69,13 +73,16 @@ struct MarkdownNoteView: View {
                 }
                 #else
                 MarkdownPadEditor(text: $model.text, insertion: $insertion, action: action,
-                                  fontSize: fontSize, completion: { completion = $0 })
+                                  fontSize: fontSize, completion: { completion = $0 },
+                                  onCompositionConflict: { compositionNotice.conflicted() },
+                                  onUserEdit: { compositionNotice.userEdited() })
                 #endif
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             VStack(spacing: 0) {
                 if model.isReadOnly { NoteReadOnlyBanner() }
+                if compositionNotice.isShown { CompositionConflictBanner { compositionNotice.dismiss() } }
                 NoteBanners(editor: model, claimed: { session.claimedRecordIDs }, offers: { session.visibleOffers(for: model) })
             }
         }
@@ -254,7 +261,7 @@ struct MarkdownNoteView: View {
         guard model.isEditable else { return }
         let embed = "![[\(session.linkTarget(for: imagePath))]]"
         if reading {
-            model.text = TextInsertion.appending(embed, to: model.text)
+            model.appendEmbed(embed) { compositionNotice.userEdited() }
         } else {
             insertion = embed
         }
