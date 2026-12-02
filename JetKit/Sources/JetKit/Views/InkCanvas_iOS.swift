@@ -78,6 +78,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private var lassoItem = PKToolPickerLassoItem()
     private var spaceItem = InkCanvasController.makeInsertSpaceItem()
     private var toolPicker: PKToolPicker
+    /// Jet's own Pencil gestures, attached only while the tool picker is hidden: the visible picker handles them.
+    private lazy var pencilInteraction = UIPencilInteraction(delegate: self)
 
     private var mode = InkMode.draw
     /// The selected tool item, the one before it (for the Pencil's "switch to previous tool" while the
@@ -85,10 +87,6 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private var currentItemID = ""
     private var previousItemID = ""
     private var returnItemID = ""
-    /// A Pencil tool switch waiting to see whether the visible picker does it, and when the tool last changed.
-    private var pendingPencilSwitch: DispatchWorkItem?
-    private var lastToolChange: TimeInterval = 0
-    private static let pencilSwitchWait: TimeInterval = 0.15
     /// The lasso's outline (page points) while it has a selection, moved along when the selection is dragged.
     private var lassoSelection: [CGPoint]?
     /// The drawing as it was when an insert-space drag began, the line it started at (page points),
@@ -253,7 +251,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         redoTap.delegate = self
         canvas.addGestureRecognizer(redoTap)
 
-        view.addInteraction(UIPencilInteraction(delegate: self))
+        updatePencilInteraction()
 
         model.toggleTool = { [weak self] tool in self?.toggle(tool) }
         model.undo = { [weak self] in
@@ -480,8 +478,6 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             toolPicker.selectedToolItemIdentifier = toolPicker.toolItems.first?.identifier ?? ""
         }
         currentItemID = toolPicker.selectedToolItemIdentifier
-        cancelPencilSwitch()
-        lastToolChange = 0
         let eraser = toolPicker.toolItems.first { $0 is PKToolPickerEraserItem }?.identifier
         previousItemID = currentItemID == eraser
             ? toolPicker.toolItems.first { $0 is PKToolPickerInkingItem }?.identifier ?? currentItemID
@@ -538,7 +534,6 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private func startPanning() {
         if mode == .lasso || mode == .insertSpace { returnToPreviousTool() }
         guard mode == .draw else { return }
-        cancelPencilSwitch()
         mode = .pan
         lassoSelection = nil
         selectImage(nil)
@@ -549,7 +544,6 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     private func stopPanning() {
         guard mode == .pan else { return }
-        cancelPencilSwitch()
         mode = .draw
         spaceGuide.hint = nil
         applyModeState()
@@ -560,7 +554,6 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         guard !identifier.isEmpty, identifier != toolPicker.selectedToolItemIdentifier else { return }
         toolPicker.selectedToolItemIdentifier = identifier
         toolPickerSelectedToolItemDidChange(toolPicker)
-        lastToolChange = 0  // Jet's own change, not the picker answering the Pencil
     }
 
     /// Goes back to the tool used before the lasso or insert space.
@@ -583,9 +576,6 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         }
         previousItemID = currentItemID
         currentItemID = identifier
-        // Each change answers one gesture: the one waiting, or the one about to arrive.
-        lastToolChange = pendingPencilSwitch == nil ? ProcessInfo.processInfo.systemUptime : 0
-        cancelPencilSwitch()
 
         let newMode: InkMode = identifier == lassoItem.identifier ? .lasso
             : identifier == spaceItem.identifier ? .insertSpace : .draw
@@ -925,7 +915,6 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     /// The Add Text command: wait for a tap to place the text (again: stop waiting, or finish typing).
     private func addTextCommand() {
-        cancelPencilSwitch()
         guard model.isEditable else { return }
         if textEditor != nil {
             endTextEditing()
@@ -1156,6 +1145,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private func showToolPicker(_ visible: Bool) {
         toolPicker.setVisible(visible, forFirstResponder: canvas)
         canvas.becomeFirstResponder()
+        updatePencilInteraction()
     }
 
     // MARK: Page geometry
@@ -1254,48 +1244,33 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     // MARK: Apple Pencil double-tap and squeeze
 
+    func toolPickerVisibilityDidChange(_ toolPicker: PKToolPicker) {
+        updatePencilInteraction()
+    }
+
+    /// One handler at a time: Apple's picker while it's visible (tool switches and the squeeze palette),
+    /// Jet while it's hidden.
+    private func updatePencilInteraction() {
+        let attached = pencilInteraction.view != nil
+        if toolPicker.isVisible, attached {
+            view.removeInteraction(pencilInteraction)
+        } else if !toolPicker.isVisible, !attached {
+            view.addInteraction(pencilInteraction)
+        }
+    }
+
     func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveTap tap: UIPencilInteraction.Tap) {
-        handlePencil(UIPencilInteraction.preferredTapAction)
+        guard model.isEditable else { return }
+        perform(UIPencilInteraction.preferredTapAction)
     }
 
     func pencilInteraction(_ interaction: UIPencilInteraction, didReceiveSqueeze squeeze: UIPencilInteraction.Squeeze) {
-        guard squeeze.phase == .ended else { return }
-        handlePencil(UIPencilInteraction.preferredSqueezeAction)
+        guard squeeze.phase == .ended, model.isEditable else { return }
+        perform(UIPencilInteraction.preferredSqueezeAction)
     }
 
-    /// A visible picker may switch tools for the Pencil itself, before or after this callback, but newer
-    /// iPadOS versions don't always. Switch here only if the tool hasn't changed around the gesture.
-    private func handlePencil(_ action: UIPencilPreferredAction) {
-        guard model.isEditable else { return }
-        guard toolPicker.isVisible else {
-            cancelPencilSwitch()
-            return perform(action)
-        }
-        // The visible picker owns the palettes; only tool switches need a fallback.
-        guard action == .switchEraser || action == .switchPrevious else { return }
-        // A second quick gesture settles the first one, so two gestures make two switches.
-        if let pending = pendingPencilSwitch { pending.perform() }
-        guard ProcessInfo.processInfo.systemUptime - lastToolChange > Self.pencilSwitchWait else {
-            lastToolChange = 0
-            return
-        }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.pendingPencilSwitch != nil else { return }
-            self.cancelPencilSwitch()
-            guard self.model.isEditable else { return }
-            self.perform(action)
-        }
-        pendingPencilSwitch = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.pencilSwitchWait, execute: work)
-    }
-
-    private func cancelPencilSwitch() {
-        pendingPencilSwitch?.cancel()
-        pendingPencilSwitch = nil
-    }
-
-    /// Follows what the user chose in Settings > Apple Pencil (used while the tool picker is hidden,
-    /// or when the visible picker left a tool switch undone).
+    /// Follows what the user chose in Settings > Apple Pencil (used while the tool picker is hidden;
+    /// the visible picker handles the Pencil itself, lasso and Insert Space included).
     private func perform(_ action: UIPencilPreferredAction) {
         switch action {
         case .switchEraser:
