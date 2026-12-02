@@ -22,11 +22,12 @@ import UniformTypeIdentifiers
 /// drags (only `hover()`), so that path has no UI harness here.
 final class InkHandTests: XCTestCase {
     private var app: XCUIApplication!
+    private let vault = UUID()
 
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
-        app.launchEnvironment["JET_UI_TEST_VAULT"] = UUID().uuidString
+        app.launchEnvironment["JET_UI_TEST_VAULT"] = vault.uuidString
         #if os(iOS)
         XCUIDevice.shared.orientation = .portrait
         #else
@@ -51,6 +52,7 @@ final class InkHandTests: XCTestCase {
             add(hierarchy)
         }
         app.terminate()
+        removeUITestVault(vault)
     }
 
     // MARK: Helpers shared by both platforms

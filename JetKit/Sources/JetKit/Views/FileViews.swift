@@ -162,7 +162,9 @@ struct NoteBanners<Editor: NoteEditor>: View {
                 .font(.callout)
             Spacer(minLength: 8)
             Button("Restore") { RecoveryOfferActions.perform(.restore, on: offers, editor: editor, claimed: claimed()) }
+                .accessibilityIdentifier("recovery-restore")
             Button("Discard", role: .destructive) { RecoveryOfferActions.perform(.discard, on: offers, editor: editor, claimed: claimed()) }
+                .accessibilityIdentifier("recovery-discard")
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
