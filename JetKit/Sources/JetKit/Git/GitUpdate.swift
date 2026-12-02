@@ -409,8 +409,303 @@ extension GitRepository {
         }
     }
 
+    /// Under the vault lock, before committing and before any network: completes an update that was cut short.
+    /// Returns the notes kept as copies and the copies written, so the caller can count only those that were committed.
+    func finishPendingUpdate(conflictSuffix: String) throws -> (kept: Set<String>, copies: [PlannedCopy]) {
+        guard let record = try readPending() else { return ([], []) }
+        guard sameName(try currentBranchRef(), record.branch) else {
+            throw SyncPaused(reason: "This vault's branch was changed by another app.")
+        }
+        let tip = try branchTip(record.branch)
+        var copies: [PlannedCopy] = []
+        let atTarget = tip.map { oidsEqual($0, record.target) } ?? false
+        // Something else may already have moved the branch to the target. The files may not all be there yet, so
+        // they are finished first; the record is cleared only afterwards.
+        if !atTarget {
+            guard tip.map({ tip in record.old.map { oidsEqual(tip, $0) } ?? false }) ?? (record.old == nil) else {
+                throw SyncPaused(reason: "This vault's history was changed by another app.")
+            }
+        }
+        let kept = try applyUpdate(
+            branch: record.branch, old: record.old, target: record.target, isRetry: true,
+            conflictSuffix: conflictSuffix, keptBoth: record.keptBoth, places: record.places, stale: record.stale,
+            branchAtTarget: atTarget, onCopies: { copies = $0 })
+        return (Set(record.keptBoth).union(kept), copies)
+    }
+
+    /// The originals of copies whose exact file (path and content id) is in HEAD's tree. A copy that an ignore
+    /// rule excluded between the update and the commit is not there; the incoming version is still in history.
+    func committedCopies(_ copies: [PlannedCopy]) throws -> Set<String> {
+        guard !copies.isEmpty, let tip = try branchTip(try currentBranchRef()) else { return [] }
+        var treeId = try treeOid(ofCommit: tip)
+        var tree: OpaquePointer?
+        try gitCheck(git_tree_lookup(&tree, repo, &treeId))
+        defer { git_tree_free(tree) }
+        var found = Set<String>()
+        for copy in copies {
+            var entry: OpaquePointer?
+            var code = git_tree_entry_bypath(&entry, tree, copy.destination)
+            defer { git_tree_entry_free(entry) }
+            #if DEBUG
+            if GitRepository.failCopyTreeRead { code = -1 }
+            #endif
+            if code == GIT_ENOTFOUND.rawValue { continue }
+            try gitCheck(code)
+            let mode = git_tree_entry_filemode(entry)
+            if mode == GIT_FILEMODE_BLOB || mode == GIT_FILEMODE_BLOB_EXECUTABLE, oidsEqual(git_tree_entry_id(entry).pointee, copy.id) { found.insert(copy.original) }
+        }
+        return found
+    }
+
+    // MARK: Applying an update
+
+    /// Writes the difference between `old` (the branch tip, nil when unborn) and `target` into the working tree,
+    /// then moves the branch. Returns the notes that were kept as copies.
+    ///
+    /// Accepted limitation (same as the git command line): an app that saves a note after libgit2 has planned
+    /// its actions and before it writes or removes that file can still lose that save. Right before the real
+    /// checkout every changed file is read again, and the update stops with nothing written if one changed
+    /// since it was settled, which leaves only the few milliseconds of the checkout itself.
+    func applyUpdate(
+        branch: String, old: git_oid?, target: git_oid, isRetry: Bool, conflictSuffix: String,
+        keptBoth: [String] = [], places recorded: [Place] = [], stale recordedStale: [Place] = [], branchAtTarget: Bool = false,
+        onCopies: (([PlannedCopy]) -> Void)? = nil
+    ) throws -> Set<String> {
+        var places = recorded, stale = recordedStale
+        #if DEBUG
+        GitRepository.preflightRuns += 1
+        #endif
+        var oldTree: OpaquePointer?, targetTree: OpaquePointer?, baseline: OpaquePointer?
+        defer { git_tree_free(oldTree); git_tree_free(targetTree); git_tree_free(baseline) }
+        var copies: [(name: String, id: git_oid)] = []
+        var changes: [Change] = []
+        var published = false
+        var plan: [PlannedCopy] = []
+        func planCopies() throws -> [PlannedCopy] {
+            // A recorded place with no copy left (its note was restored) still goes stale, so it is unstaged.
+            guard !copies.isEmpty || !places.isEmpty else { return [] }
+            return try self.planCopies(copies, places: &places, stale: &stale, targetTree: targetTree!, conflictSuffix: conflictSuffix) {
+                try replacePending(PendingUpdate(branch: branch, old: old, target: target, keptBoth: keptBoth, places: $0, stale: $1))
+            }
+        }
+        do {
+            oldTree = try treeOf(commit: old)
+            targetTree = try treeOf(commit: target)
+            changes = try changedPaths(from: oldTree!, to: targetTree!)
+            var inspections: [Inspection] = []
+            let context = InspectContext(isRetry: isRetry, rulesChanged: changes.contains { lastComponentFolds(to: ".gitignore", $0.name) },
+                                         tracksMode: tracksFileMode)
+            if !changes.isEmpty {
+                var rootInfo = stat()
+                guard stat(path, &rootInfo) == 0 else { throw SyncRetry(reason: "Jet couldn't open the vault folder.") }
+                try preflight(changes, oldTree: oldTree!, targetTree: targetTree!, old: old, target: target, rootInfo: rootInfo)
+                inspections = try changes.map { try inspect($0, rootInfo: rootInfo, context) }
+                baseline = try settle(changes, inspections, oldTree: oldTree!, isRetry: isRetry, copies: &copies)
+                try checkout(targetTree!, baseline: baseline!, dryRun: true)
+            }
+            if !isRetry {
+                try writePending(PendingUpdate(branch: branch, old: old, target: target, keptBoth: keptBoth))
+                published = true
+            }
+            #if DEBUG
+            try GitRepository.beforeCheckout?()
+            #endif
+            if !changes.isEmpty {
+                var rootInfo = stat()
+                guard stat(path, &rootInfo) == 0 else { throw SyncRetry(reason: "Jet couldn't open the vault folder.") }
+                let again = try changes.map { try inspect($0, rootInfo: rootInfo, context) }
+                guard again.map(\.fingerprint) == inspections.map(\.fingerprint) else { throw Self.busy }
+            }
+            plan = try planCopies()
+        } catch {
+            // Nothing was written, so the record this attempt published must not outlive it. A record that
+            // can't be removed is reported instead: the next sync then retries it safely.
+            if published { try clearPending() }
+            if error is SyncPaused || error is SyncRetry { throw error }
+            throw SyncRetry(reason: error.localizedDescription)
+        }
+
+        do {
+            if !changes.isEmpty { try checkout(targetTree!, baseline: baseline!, dryRun: false) }
+            // The checkout may have installed ignore rules that exclude a chosen name: choose again (and keep
+            // the record up to date) before anything is written there.
+            plan = try planCopies()
+            for copy in plan { try placeCopy(copy) }
+            try reconcileIndex(changes, copies: plan, stale: stale, targetTree: targetTree!)
+            let kept = Set(plan.map(\.original))
+            onCopies?(plan)
+            #if DEBUG
+            try GitRepository.beforeRefMove?()
+            #endif
+            // Even when the branch is already at the target, it is checked and compared-and-swapped with itself:
+            // a branch switch or a ref that moved during the work must keep the record, not clear it.
+            try moveBranch(branch, from: branchAtTarget ? target : old, to: target)
+            try clearPending()
+            return kept
+        } catch {
+            throw SyncInterrupted()
+        }
+    }
+
+    private static let busy = SyncRetry(reason: "A note is changing on this device, so the update will wait.")
+
     private func lastComponentFolds(to name: String, _ path: String) -> Bool {
         foldKey(Array((path.split(separator: "/", omittingEmptySubsequences: false).last ?? "").utf8)) == Array(name.utf8)
+    }
+
+    private var tracksFileMode: Bool {
+        var config: OpaquePointer?
+        guard git_repository_config_snapshot(&config, repo) == 0 else { return true }
+        defer { git_config_free(config) }
+        var value: Int32 = 1
+        return git_config_get_bool(&value, config, "core.filemode") != 0 || value != 0
+    }
+
+    struct PlannedCopy {
+        var original: String
+        var destination: String
+        var id: git_oid
+    }
+
+    private enum CopyState { case free, matches, taken }
+
+    /// What is at a copy's reserved path. One open (no following of links, never blocking on odd files) and one
+    /// fstat decide: only a plain file with exactly the incoming bytes counts as the copy, and never an ignored one.
+    private func copyState(_ destination: String, _ data: Data) -> CopyState {
+        var flag: Int32 = 0
+        guard let ignored = try? isIgnored(destination, &flag), !ignored else { return .taken }
+        let fd = Darwin.open(path + "/" + destination, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0 { return errno == ENOENT ? .free : .taken }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size == data.count else { return .taken }
+        // End of file at once is an empty file, not an error; a real read error is still "taken".
+        guard let read = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false).readToEnd() ?? Data() else { return .taken }
+        return read == data ? .matches : .taken
+    }
+
+    /// Decides where each incoming version of a note with newer local work goes, and records it before anything
+    /// is written. A place already in the record is reused only while it is still an exact sibling of its note
+    /// (a damaged record can't point elsewhere), clashes with nothing, and its file is absent or exactly the copy.
+    /// A place that is given up is kept in `stale` so Jet's staged entry for it is removed later.
+    private func planCopies(
+        _ copies: [(name: String, id: git_oid)], places: inout [Place], stale: inout [Place], targetTree: OpaquePointer,
+        conflictSuffix: String, save: ([Place], [Place]) throws -> Void
+    ) throws -> [PlannedCopy] {
+        let box = WalkBox()
+        _ = try withExtendedLifetime(box) {
+            try gitCheck(git_tree_walk(targetTree, GIT_TREEWALK_PRE, nameCallback, Unmanaged.passUnretained(box).toOpaque()))
+        }
+        var reserved = box.names
+        for path in places.map(\.destination) + stale.map(\.destination) { Self.reserve(Array(path.utf8), in: &reserved) }
+        func parent(_ path: String) -> ArraySlice<UInt8> {
+            let bytes = Array(path.utf8)
+            return bytes[..<(bytes.lastIndex(of: 0x2F) ?? 0)]
+        }
+        func usable(_ place: Place) -> Bool {
+            let key = foldKey(Array(place.destination.utf8))
+            return parent(place.destination) == parent(place.original) && !box.names.contains(key)
+                && !places.contains { $0.original != place.original && foldKey(Array($0.destination.utf8)) == key }
+                && !stale.contains { foldKey(Array($0.destination.utf8)) == key }
+        }
+        let before = (places, stale)
+        var plan: [PlannedCopy] = []
+        for copy in copies {
+            let data = try blobBytes(copy.id)
+            if let place = places.first(where: { sameName($0.original, copy.name) }) {
+                let valid = usable(place)
+                if valid, copyState(place.destination, data) != .taken {
+                    plan.append(PlannedCopy(original: copy.name, destination: place.destination, id: copy.id))
+                    continue
+                }
+                places.removeAll { sameName($0.original, copy.name) }
+                if valid { stale.append(place) }
+            }
+            let destination = try chooseCopyPath(for: copy.name, conflictSuffix: conflictSuffix, reserved: &reserved)
+            places.append(Place(original: copy.name, destination: destination))
+            plan.append(PlannedCopy(original: copy.name, destination: destination, id: copy.id))
+        }
+        // A place whose note no longer needs a copy is given up the same way.
+        for place in places where !copies.contains(where: { sameName($0.name, place.original) }) {
+            places.removeAll { $0 == place }
+            if usable(place) { stale.append(place) }
+        }
+        if places != before.0 || stale != before.1 { try save(places, stale) }
+        return plan
+    }
+
+    /// Writes the incoming version at its reserved path, never over anything. A file that is already there
+    /// must be exactly that copy (from an earlier, cut-short run), so retries never pile up copies.
+    private func placeCopy(_ copy: PlannedCopy) throws {
+        let data = try blobBytes(copy.id)
+        do {
+            try data.write(to: URL(fileURLWithPath: path).appendingPathComponent(copy.destination), options: .withoutOverwriting)
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+            guard copyState(copy.destination, data) == .matches else { throw error }
+        }
+    }
+
+    /// Makes the index match the update for every changed path, so files that were settled without being
+    /// written again (including ignored ones Jet wrote) are tracked and not committed as deletions.
+    private func reconcileIndex(_ changes: [Change], copies: [PlannedCopy] = [], stale: [Place] = [], targetTree: OpaquePointer) throws {
+        guard !changes.isEmpty || !copies.isEmpty || !stale.isEmpty else { return }
+        var index: OpaquePointer?
+        try gitCheck(git_repository_index(&index, repo))
+        defer { git_index_free(index) }
+        try gitCheck(git_index_read(index, 0))
+        for change in changes {
+            if let new = change.new {
+                if let existing = git_index_get_bypath(index, change.name, 0),
+                   oidsEqual(existing.pointee.id, new.id), existing.pointee.mode == new.mode { continue }
+                var entry = git_index_entry()
+                entry.mode = new.mode
+                entry.id = new.id
+                try change.name.withCString { cPath in
+                    entry.path = cPath
+                    try gitCheck(git_index_add(index, &entry))
+                }
+            } else if git_index_get_bypath(index, change.name, 0) != nil {
+                try gitCheck(git_index_remove_bypath(index, change.name))
+            }
+        }
+        // A copy path this update stopped using: Jet's own staged entry for it goes (the file stays on disk), unless
+        // the entry isn't an incoming version or the target tracks that path.
+        // The index and tree lookups fold case on some volumes, so the entry must match the path byte for byte, the
+        // path must not fold to a target name or another place, and its id must be its own note's incoming version.
+        let walk = WalkBox()
+        _ = try withExtendedLifetime(walk) {
+            try gitCheck(git_tree_walk(targetTree, GIT_TREEWALK_PRE, nameCallback, Unmanaged.passUnretained(walk).toOpaque()))
+        }
+        for place in stale {
+            let key = foldKey(Array(place.destination.utf8))
+            guard !walk.names.contains(key), !copies.contains(where: { foldKey(Array($0.destination.utf8)) == key }),
+                  let entry = git_index_get_bypath(index, place.destination, 0), strcmp(entry.pointee.path, place.destination) == 0,
+                  changes.contains(where: { sameName($0.name, place.original) && ($0.new.map { oidsEqual($0.id, entry.pointee.id) } ?? false) })
+            else { continue }
+            try gitCheck(git_index_remove(index, place.destination, 0))
+        }
+        // Copies are added to the index so the next commit has them. A name that is ignored now was already replaced.
+        for copy in copies {
+            var flag: Int32 = 0
+            guard !(try isIgnored(copy.destination, &flag)) else { throw SyncRetry(reason: "A copy of a note is excluded from sync.") }
+            var entry = git_index_entry()
+            entry.mode = 0o100644
+            entry.id = copy.id
+            try copy.destination.withCString { cPath in
+                entry.path = cPath
+                try gitCheck(git_index_add(index, &entry))
+            }
+        }
+        try gitCheck(git_index_write(index))
+    }
+
+    private func moveBranch(_ branch: String, from old: git_oid?, to target: git_oid) throws {
+        guard sameName(try currentBranchRef(), branch) else { throw GitError(code: -1, message: "Branch changed") }
+        var target = target
+        var expected = old ?? git_oid() // all zero: the branch must not exist yet
+        var ref: OpaquePointer?
+        try gitCheck(git_reference_create_matching(&ref, repo, branch, &target, 1, &expected, "jet: update"))
+        git_reference_free(ref)
     }
 
     private func treeOf(commit: git_oid?) throws -> OpaquePointer {
@@ -686,4 +981,72 @@ extension GitRepository {
     }
 
     // MARK: Settled baseline
+
+    /// Returns the tree checkout should treat as "what was last written". Files the failed run half wrote
+    /// count as old; newer local work is left alone and the incoming version becomes a copy.
+    private func settle(
+        _ changes: [Change], _ inspections: [Inspection], oldTree: OpaquePointer, isRetry: Bool,
+        copies: inout [(name: String, id: git_oid)]
+    ) throws -> OpaquePointer {
+        var updates: [(name: String, id: git_oid?, mode: UInt32)] = []
+        for (change, inspection) in zip(changes, inspections) {
+            func drop() { if change.old != nil { updates.append((change.name, nil, 0)) } }
+            func adopt(_ side: TreeSide) { updates.append((change.name, side.id, side.mode)) }
+            switch inspection.disposition {
+            case .missing:
+                if !isRetry, change.old != nil { throw Self.busy }
+                if isRetry { drop() }
+            case .old:
+                continue
+            case .target:
+                guard isRetry, let new = change.new else { throw Self.busy }
+                adopt(new)
+            case .half(let id, let mode):
+                guard isRetry else { throw Self.busy }
+                updates.append((change.name, id, mode))
+            case .newerLocal:
+                guard isRetry else { throw Self.busy }
+                if let new = change.new {
+                    adopt(new)
+                    copies.append((change.name, new.id))
+                } else {
+                    drop()
+                }
+            }
+        }
+        guard !updates.isEmpty else {
+            var same: OpaquePointer?
+            try gitCheck(git_tree_lookup(&same, repo, git_tree_id(oldTree)))
+            return same!
+        }
+        let names = updates.map { strdup($0.name)! }
+        defer { names.forEach { free($0) } }
+        var list: [git_tree_update] = []
+        for (index, update) in updates.enumerated() {
+            var item = git_tree_update()
+            item.action = update.id == nil ? GIT_TREE_UPDATE_REMOVE : GIT_TREE_UPDATE_UPSERT
+            if let id = update.id { item.id = id }
+            item.filemode = git_filemode_t(rawValue: update.mode)
+            item.path = UnsafePointer(names[index])
+            list.append(item)
+        }
+        var id = git_oid()
+        try gitCheck(git_tree_create_updated(&id, repo, oldTree, list.count, list))
+        var tree: OpaquePointer?
+        try gitCheck(git_tree_lookup(&tree, repo, &id))
+        return tree!
+    }
+
+    private func checkout(_ tree: OpaquePointer, baseline: OpaquePointer, dryRun: Bool) throws {
+        var options = git_checkout_options()
+        try gitCheck(git_checkout_options_init(&options, UInt32(GIT_CHECKOUT_OPTIONS_VERSION)))
+        var strategy = GIT_CHECKOUT_SAFE.rawValue | GIT_CHECKOUT_DONT_OVERWRITE_IGNORED.rawValue
+            | GIT_CHECKOUT_DONT_REMOVE_EXISTING.rawValue
+        if dryRun { strategy |= GIT_CHECKOUT_DRY_RUN.rawValue | GIT_CHECKOUT_DONT_WRITE_INDEX.rawValue }
+        options.checkout_strategy = strategy
+        options.baseline = baseline
+        options.disable_filters = 1
+        options.file_open_flags = O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW
+        try gitCheck(git_checkout_tree(repo, tree, &options), "Could not update files")
+    }
 }

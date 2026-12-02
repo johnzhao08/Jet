@@ -51,7 +51,7 @@ public enum MergeOutcome: Equatable {
     case nothingToMerge
     case upToDate
     case fastForward
-    case merged(conflicts: [String])
+    case merged(conflicts: [String], keptBoth: Set<String>)
 
     public var changedWorkingTree: Bool {
         switch self {
@@ -342,10 +342,14 @@ public final class GitRepository {
         guard let target = git_reference_symbolic_target(ref) else {
             throw GitError(code: -1, message: "HEAD is detached; check out a branch to sync.")
         }
-        return String(cString: target)
+        // Never decode lossily: a name that isn't valid text could end up naming a different branch.
+        guard let name = String(bytes: cBytes(target), encoding: .utf8) else {
+            throw SyncPaused(reason: "This vault's branch has a name Jet can't read.")
+        }
+        return name
     }
 
-    private func oid(forRef name: String) -> git_oid? {
+    func oid(forRef name: String) -> git_oid? {
         var oid = git_oid()
         return git_reference_name_to_id(&oid, repo, name) == 0 ? oid : nil
     }
@@ -355,15 +359,23 @@ public final class GitRepository {
         return git_oid_equal(&a, &b) != 0
     }
 
-    private func remoteTrackingRef() throws -> String {
-        let branch = try currentBranchRef()
-        return "refs/remotes/origin/" + branch.dropFirst("refs/heads/".count)
+    /// Names are compared as exact bytes, because Swift's `String ==` treats NFC and NFD spellings as equal.
+    func sameName(_ a: String, _ b: String) -> Bool { a.utf8.elementsEqual(b.utf8) }
+
+    /// The remote-tracking name for a branch that was read once by the caller.
+    func remoteTrackingRef(for branch: String) throws -> String {
+        let prefix = Array("refs/heads/".utf8), bytes = Array(branch.utf8)
+        guard bytes.count > prefix.count, bytes.starts(with: prefix) else {
+            throw SyncPaused(reason: "This vault is on a branch Jet can't sync.")
+        }
+        return "refs/remotes/origin/" + String(decoding: bytes.dropFirst(prefix.count), as: UTF8.self)
     }
 
     /// True when the local branch has commits the remote-tracking branch does not point at.
     public func needsPush() throws -> Bool {
-        guard let head = oid(forRef: "HEAD") else { return false }
-        guard let remote = oid(forRef: try remoteTrackingRef()) else { return true }
+        let branch = try currentBranchRef()
+        guard let head = oid(forRef: branch) else { return false }
+        guard let remote = oid(forRef: try remoteTrackingRef(for: branch)) else { return true }
         return !oidsEqual(head, remote)
     }
 
@@ -376,13 +388,53 @@ public final class GitRepository {
         defer { git_index_free(index) }
         try gitCheck(git_index_add_all(index, nil, GIT_INDEX_ADD_DEFAULT.rawValue, nil, nil))
         try gitCheck(git_index_update_all(index, nil, nil, nil))
+        try unstageNewIgnored(index)
         try gitCheck(git_index_write(index))
         var tree = git_oid()
         try gitCheck(git_index_write_tree(&tree, index))
         return tree
     }
 
-    private func treeOid(ofCommit oid: git_oid) throws -> git_oid {
+    /// Jet never newly commits an ignored file: an index entry that is added relative to HEAD (including one
+    /// replacing a directory) and ignored is dropped from the index. The file stays on disk. An ignored change
+    /// of kind at a path HEAD has cannot be dropped (that would commit a deletion), so the sync pauses. Any read
+    /// error stops the sync before the index is written; an unknown answer is never "not new".
+    private func unstageNewIgnored(_ index: OpaquePointer?) throws {
+        var head: OpaquePointer?
+        var tip = git_oid()
+        let code = git_reference_name_to_id(&tip, repo, "HEAD")
+        if code != GIT_ENOTFOUND.rawValue && code != GIT_EUNBORNBRANCH.rawValue {
+            try gitCheck(code)
+            var treeId = try treeOid(ofCommit: tip)
+            var lookup = git_tree_lookup(&head, repo, &treeId)
+            #if DEBUG
+            if GitRepository.failHeadTreeRead { lookup = -1 }
+            #endif
+            try gitCheck(lookup)
+        }
+        defer { git_tree_free(head) }
+        var options = git_diff_options()
+        git_diff_options_init(&options, UInt32(GIT_DIFF_OPTIONS_VERSION))
+        options.flags = GIT_DIFF_INCLUDE_TYPECHANGE.rawValue
+        var diff: OpaquePointer?
+        try gitCheck(git_diff_tree_to_index(&diff, repo, head, index, &options))
+        defer { git_diff_free(diff) }
+        var drop: [String] = []
+        for position in 0..<git_diff_num_deltas(diff) {
+            guard let delta = git_diff_get_delta(diff, position)?.pointee,
+                  delta.status == GIT_DELTA_ADDED || delta.status == GIT_DELTA_TYPECHANGE else { continue }
+            var flag: Int32 = 0
+            let path = String(cString: delta.new_file.path)
+            guard try isIgnored(path, &flag) else { continue }
+            if delta.status == GIT_DELTA_TYPECHANGE {
+                throw SyncPaused(reason: "\(path) was changed into a different kind of item that this vault excludes from sync.")
+            }
+            drop.append(path)
+        }
+        for path in drop { try gitCheck(git_index_remove(index, path, 0)) }
+    }
+
+    func treeOid(ofCommit oid: git_oid) throws -> git_oid {
         var oid = oid
         var commit: OpaquePointer?
         try gitCheck(git_commit_lookup(&commit, repo, &oid))
@@ -390,7 +442,10 @@ public final class GitRepository {
         return git_commit_tree_id(commit).pointee
     }
 
-    private func commit(tree treeOid: git_oid, parents parentOids: [git_oid], message: String, author: GitAuthor) throws {
+    @discardableResult
+    private func commit(
+        tree treeOid: git_oid, parents parentOids: [git_oid], message: String, author: GitAuthor, updateRef: String? = "HEAD"
+    ) throws -> git_oid {
         var treeOid = treeOid
         var tree: OpaquePointer?
         try gitCheck(git_tree_lookup(&tree, repo, &treeOid))
@@ -410,9 +465,10 @@ public final class GitRepository {
 
         var newOid = git_oid()
         try gitCheck(
-            git_commit_create(&newOid, repo, "HEAD", signature, signature, nil, message, tree, parents.count, &parents),
+            git_commit_create(&newOid, repo, updateRef, signature, signature, nil, message, tree, parents.count, &parents),
             "Commit failed"
         )
+        return newOid
     }
 
     /// Refuses to continue while an earlier update is unfinished (a recorded one, or a merge started by an
@@ -514,7 +570,45 @@ public final class GitRepository {
 
     // MARK: Merging
 
+    private struct Side {
+        var id: git_oid
+        var mode: UInt32
+        var isRegular: Bool { mode == 0o100644 || mode == 0o100755 }
+    }
+
+    private struct PendingConflict {
+        var path: String
+        var ancestor, ours, theirs: Side?
+    }
+
+    private func isDescendant(_ commit: git_oid, of ancestor: git_oid) throws -> Bool {
+        var commit = commit, ancestor = ancestor
+        return try gitCheck(git_graph_descendant_of(repo, &commit, &ancestor)) == 1
+    }
+
+    /// The target of a branch (nil before its first commit). A symbolic branch is not something Jet moves.
+    func branchTip(_ name: String) throws -> git_oid? {
+        var ref: OpaquePointer?
+        let code = git_reference_lookup(&ref, repo, name)
+        if code == GIT_ENOTFOUND.rawValue { return nil }
+        try gitCheck(code)
+        defer { git_reference_free(ref) }
+        guard git_reference_type(ref) == GIT_REFERENCE_DIRECT, let target = git_reference_target(ref) else {
+            throw SyncPaused(reason: "This vault's branch is set up in a way Jet can't update.")
+        }
+        return target.pointee
+    }
+
+    /// Identifies the next merge attempt (local tip and fetched tip), so a pause is remembered per situation.
+    func integrationKey() throws -> String {
+        let branch = try currentBranchRef()
+        let tip = try branchTip(branch)
+        let theirs = oid(forRef: try remoteTrackingRef(for: branch))
+        return "m:\(tip.map(hexString) ?? "none")>\(theirs.map(hexString) ?? "none")"
+    }
+
     /// Brings the fetched remote branch into the local one. Expects a clean (fully committed) working tree.
+    /// The merge is computed in memory, then written with a safe checkout; the branch moves last.
     public func integrateRemote(
         author: GitAuthor,
         message: String,
@@ -522,131 +616,187 @@ public final class GitRepository {
         resolver: (MergeConflict) -> ConflictResolution
     ) throws -> MergeOutcome {
         try requireIdleRepository()
-        let branchRef = try currentBranchRef()
-        guard var theirOid = oid(forRef: try remoteTrackingRef()) else { return .nothingToMerge }
+        let branch = try currentBranchRef()
+        let tip = try branchTip(branch)
+        guard let theirs = oid(forRef: try remoteTrackingRef(for: branch)) else { return .nothingToMerge }
 
-        var annotated: OpaquePointer?
-        try gitCheck(git_annotated_commit_lookup(&annotated, repo, &theirOid))
-        defer { git_annotated_commit_free(annotated) }
-        var heads: [OpaquePointer?] = [annotated]
-
-        var analysis = git_merge_analysis_t(rawValue: 0)
-        var preference = git_merge_preference_t(rawValue: 0)
-        try gitCheck(git_merge_analysis(&analysis, &preference, repo, &heads, 1))
-
-        if analysis.rawValue & GIT_MERGE_ANALYSIS_UP_TO_DATE.rawValue != 0 {
-            return .upToDate
+        if let tip {
+            let ahead = try isDescendant(tip, of: theirs)
+            if oidsEqual(tip, theirs) || ahead { return .upToDate }
         }
-
-        let canFastForward = analysis.rawValue
-            & (GIT_MERGE_ANALYSIS_FASTFORWARD.rawValue | GIT_MERGE_ANALYSIS_UNBORN.rawValue) != 0
-        if canFastForward {
-            var target: OpaquePointer?
-            try gitCheck(git_object_lookup(&target, repo, &theirOid, GIT_OBJECT_COMMIT))
-            defer { git_object_free(target) }
-            var checkout = git_checkout_options()
-            git_checkout_options_init(&checkout, UInt32(GIT_CHECKOUT_OPTIONS_VERSION))
-            checkout.checkout_strategy = GIT_CHECKOUT_SAFE.rawValue | GIT_CHECKOUT_RECREATE_MISSING.rawValue
-            try gitCheck(git_checkout_tree(repo, target, &checkout), "Could not update files")
-            var newRef: OpaquePointer?
-            try gitCheck(git_reference_create(&newRef, repo, branchRef, &theirOid, 1, "jet: fast-forward"))
-            git_reference_free(newRef)
-            return .fastForward
+        if let tip, !(try isDescendant(theirs, of: tip)) {
+            let merged = try mergeCommit(
+                ours: tip, theirs: theirs, author: author, message: message,
+                conflictSuffix: conflictSuffix, resolver: resolver)
+            let kept = try applyUpdate(branch: branch, old: tip, target: merged.commit, isRetry: false,
+                                       conflictSuffix: conflictSuffix, keptBoth: Array(merged.keptBoth))
+            return .merged(conflicts: merged.conflicts, keptBoth: merged.keptBoth.union(kept))
         }
+        _ = try applyUpdate(branch: branch, old: tip, target: theirs, isRetry: false, conflictSuffix: conflictSuffix)
+        return .fastForward
+    }
 
-        guard let headOid = oid(forRef: "HEAD") else { return .nothingToMerge }
+    /// Merges in memory: nothing on disk and no ref changes. Returns the new merge commit.
+    private func mergeCommit(
+        ours tip: git_oid, theirs: git_oid, author: GitAuthor, message: String,
+        conflictSuffix: String, resolver: (MergeConflict) -> ConflictResolution
+    ) throws -> (commit: git_oid, conflicts: [String], keptBoth: Set<String>) {
+        var tip = tip, theirs = theirs
+        var ourCommit: OpaquePointer?, theirCommit: OpaquePointer?
+        try gitCheck(git_commit_lookup(&ourCommit, repo, &tip))
+        defer { git_commit_free(ourCommit) }
+        try gitCheck(git_commit_lookup(&theirCommit, repo, &theirs))
+        defer { git_commit_free(theirCommit) }
 
-        var mergeOptions = git_merge_options()
-        git_merge_options_init(&mergeOptions, UInt32(GIT_MERGE_OPTIONS_VERSION))
-        var checkout = git_checkout_options()
-        git_checkout_options_init(&checkout, UInt32(GIT_CHECKOUT_OPTIONS_VERSION))
-        checkout.checkout_strategy = GIT_CHECKOUT_SAFE.rawValue | GIT_CHECKOUT_ALLOW_CONFLICTS.rawValue
-        try gitCheck(git_merge(repo, &heads, 1, &mergeOptions, &checkout), "Merge failed")
-        // Keep MERGE_HEAD on failure, even when the index has already been resolved.
+        var options = git_merge_options()
+        try gitCheck(git_merge_options_init(&options, UInt32(GIT_MERGE_OPTIONS_VERSION)))
+        options.flags = 0 // no rename detection: conflicts are same-path triples
         var index: OpaquePointer?
-        try gitCheck(git_repository_index(&index, repo))
+        try gitCheck(git_merge_commits(&index, repo, ourCommit, theirCommit, &options), "Merge failed")
         defer { git_index_free(index) }
 
-        var conflicts: [MergeConflict] = []
+        func side(_ entry: UnsafePointer<git_index_entry>?) -> Side? {
+            entry.map { Side(id: $0.pointee.id, mode: $0.pointee.mode) }
+        }
+        var conflicts: [PendingConflict] = []
         if git_index_has_conflicts(index) != 0 {
             var iterator: OpaquePointer?
             try gitCheck(git_index_conflict_iterator_new(&iterator, index))
             defer { git_index_conflict_iterator_free(iterator) }
-            var ancestor: UnsafePointer<git_index_entry>?
-            var ours: UnsafePointer<git_index_entry>?
-            var theirs: UnsafePointer<git_index_entry>?
+            var ancestor: UnsafePointer<git_index_entry>?, ours: UnsafePointer<git_index_entry>?
+            var theirsEntry: UnsafePointer<git_index_entry>?
             while true {
-                let code = git_index_conflict_next(&ancestor, &ours, &theirs, iterator)
+                let code = git_index_conflict_next(&ancestor, &ours, &theirsEntry, iterator)
                 if code == GIT_ITEROVER.rawValue { break }
                 try gitCheck(code)
-                guard ![ancestor, ours, theirs].contains(where: { $0?.pointee.mode == GIT_FILEMODE_COMMIT.rawValue }) else {
-                    throw JetError("A submodule has a merge conflict. Resolve or abort the Git merge before syncing again.")
+                guard let entry = ours ?? theirsEntry ?? ancestor, let cPath = entry.pointee.path,
+                      let path = String(bytes: cBytes(cPath), encoding: .utf8) else {
+                    throw SyncPaused(reason: "A note has a name Jet can't read, so its changes can't be combined.")
                 }
-                guard let entry = ours ?? theirs ?? ancestor, let cPath = entry.pointee.path else {
-                    throw JetError("Git returned a merge conflict without a path.")
-                }
-                conflicts.append(MergeConflict(
-                    path: String(cString: cPath),
-                    base: try blobData(ancestor),
-                    ours: try blobData(ours),
-                    theirs: try blobData(theirs)
-                ))
+                conflicts.append(PendingConflict(path: path, ancestor: side(ancestor), ours: side(ours), theirs: side(theirsEntry)))
             }
         }
 
-        let root = URL(fileURLWithPath: path)
+        // Names a copy may never take: every path and folder in the merge result, and earlier copies.
+        var reserved = Set<[UInt8]>()
+        for i in 0..<git_index_entrycount(index) {
+            if let path = git_index_get_byindex(index, i)?.pointee.path { Self.reserve(cBytes(path), in: &reserved) }
+        }
+
+        /// `git_index_add` silently drops a file that shares a name with a folder, so refuse that up front.
+        func put(_ path: String, _ side: Side) throws {
+            var prefix = ""
+            for part in path.split(separator: "/", omittingEmptySubsequences: false).dropLast() {
+                prefix += (prefix.isEmpty ? "" : "/") + part
+                if git_index_get_bypath(index, prefix, 0) != nil { throw Self.nameClash }
+            }
+            var position = 0
+            if git_index_find_prefix(&position, index, path + "/") == 0 { throw Self.nameClash }
+            var entry = git_index_entry()
+            entry.mode = side.mode
+            entry.id = side.id
+            try path.withCString { cPath in
+                entry.path = cPath
+                try gitCheck(git_index_add(index, &entry))
+            }
+        }
+        func copyPath(for path: String) throws -> String {
+            try chooseCopyPath(for: path, conflictSuffix: conflictSuffix, reserved: &reserved)
+        }
+
+        var resolved: [String] = []
+        var keptBoth = Set<String>()
         for conflict in conflicts {
-            let fileURL = try root.vaultFile(conflict.path, allowHidden: true)
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            switch (conflict.ours, conflict.theirs) {
-            case let (ours?, theirs?):
-                switch resolver(conflict) {
-                case .write(let merged):
-                    try merged.write(to: fileURL, options: .atomic)
-                case .keepBoth:
-                    try ours.write(to: fileURL, options: .atomic)
-                    let ext = fileURL.pathExtension
-                    let base = fileURL.deletingPathExtension().lastPathComponent
-                    var number = 1
-                    while true {
-                        let suffix = conflictSuffix + (number == 1 ? "" : " \(number)")
-                        let name = "\(base) (\(suffix))" + (ext.isEmpty ? "" : ".\(ext)")
-                        guard !name.contains("/") else { throw CocoaError(.fileWriteInvalidFileName) }
-                        let parent = (conflict.path as NSString).deletingLastPathComponent
-                        let copy = try root.vaultFile(parent.isEmpty ? name : parent + "/" + name, allowHidden: true)
-                        do {
-                            try theirs.write(to: copy, options: .withoutOverwriting)
-                            break
-                        } catch let error as CocoaError where error.code == .fileWriteFileExists {
-                            number += 1
-                        }
-                    }
-                }
-            case let (ours?, nil):
-                // Deleted remotely, edited here: the edit wins.
-                try ours.write(to: fileURL, options: .atomic)
-            case let (nil, theirs?):
-                // Deleted here, edited remotely: the edit wins.
-                try theirs.write(to: fileURL, options: .atomic)
-            case (nil, nil):
-                throw JetError("Git returned a merge conflict without either file.")
+            guard [conflict.ancestor, conflict.ours, conflict.theirs].allSatisfy({ $0?.isRegular ?? true }) else {
+                throw SyncPaused(reason: "A link or folder changed on two devices, so its changes can't be combined.")
             }
             try gitCheck(git_index_conflict_remove(index, conflict.path))
+            switch (conflict.ours, conflict.theirs) {
+            case let (ours?, theirs?):
+                let request = MergeConflict(
+                    path: conflict.path, base: try blobData(conflict.ancestor), ours: try blobData(ours), theirs: try blobData(theirs))
+                switch resolver(request) {
+                case .write(let data):
+                    var id = git_oid()
+                    _ = try data.withUnsafeBytes { try gitCheck(git_blob_create_from_buffer(&id, repo, $0.baseAddress, $0.count)) }
+                    try put(conflict.path, Side(id: id, mode: ours.mode))
+                case .keepBoth:
+                    try put(conflict.path, ours)
+                    try put(try copyPath(for: conflict.path), theirs)
+                    keptBoth.insert(conflict.path)
+                }
+            case let (ours?, nil): try put(conflict.path, ours) // deleted remotely, edited here: the edit wins
+            case let (nil, theirs?): try put(conflict.path, theirs) // deleted here, edited remotely: the edit wins
+            case (nil, nil): throw SyncPaused(reason: "A note has changes Jet can't combine.")
+            }
+            resolved.append(conflict.path)
         }
+        guard git_index_has_conflicts(index) == 0 else { throw SyncPaused(reason: "Some changes can't be combined.") }
 
-        let tree = try stageAll()
-        try commit(tree: tree, parents: [headOid, theirOid], message: message, author: author)
-        try gitCheck(git_repository_state_cleanup(repo), "Could not clear the completed Git merge")
-        return .merged(conflicts: conflicts.map(\.path))
+        var tree = git_oid()
+        try gitCheck(git_index_write_tree_to(&tree, index, repo))
+        let merged = try commit(tree: tree, parents: [tip, theirs], message: message, author: author, updateRef: nil)
+        return (merged, resolved, keptBoth)
     }
 
-    private func blobData(_ entry: UnsafePointer<git_index_entry>?) throws -> Data? {
-        guard let entry else { return nil }
-        var oid = entry.pointee.id
-        var blob: OpaquePointer?
-        try gitCheck(git_blob_lookup(&blob, repo, &oid), "Could not read a merge conflict version")
-        defer { git_blob_free(blob) }
-        guard let raw = git_blob_rawcontent(blob) else { return Data() }
-        return Data(bytes: raw, count: Int(git_blob_rawsize(blob)))
+    /// Marks a path and every folder above it as taken (compared the way a case-insensitive filesystem would).
+    static func reserve(_ path: [UInt8], in reserved: inout Set<[UInt8]>) {
+        var prefix: [UInt8] = []
+        for part in path.split(separator: 0x2F, omittingEmptySubsequences: false) {
+            if !prefix.isEmpty { prefix.append(0x2F) }
+            prefix += part
+            reserved.insert(foldKey(prefix))
+        }
     }
+
+    /// The name for the second version of a note kept on two devices: beside the original, `(conflict ...)`, at
+    /// most 255 bytes a name, never an existing, reserved or ignored name. The one place copies get their names.
+    func chooseCopyPath(for path: String, conflictSuffix: String, reserved: inout Set<[UInt8]>) throws -> String {
+        let root = URL(fileURLWithPath: self.path)
+        let name = (path as NSString).lastPathComponent
+        let folder = (path as NSString).deletingLastPathComponent
+        let ext = (name as NSString).pathExtension
+        let base = (name as NSString).deletingPathExtension
+        let unusable = SyncPaused(reason: "Jet couldn't name the copy of a note.")
+        var limit = 255 // bytes in one name; shrinks if the whole path turns out to be too long
+        for number in 1...1000 {
+            let suffix = conflictSuffix + (number == 1 ? "" : " \(number)")
+            let tail = " (\(suffix))" + (ext.isEmpty ? "" : ".\(ext)")
+            while true {
+                var room = limit - tail.utf8.count
+                guard room >= 1 else { throw unusable }
+                var kept = ""
+                for scalar in base.unicodeScalars {
+                    let size = String(scalar).utf8.count
+                    guard size <= room else { break }
+                    kept.unicodeScalars.append(scalar)
+                    room -= size
+                }
+                let copyName = (kept.isEmpty ? "Note" : kept) + tail
+                guard !copyName.contains("/") else { throw unusable }
+                let full = folder.isEmpty ? copyName : folder + "/" + copyName
+                var info = stat()
+                if lstat(root.appendingPathComponent(full).path, &info) == 0 {
+                    // taken: try the next number
+                } else if errno == ENOENT {
+                    var ignored: Int32 = 0
+                    if !reserved.contains(foldKey(Array(full.utf8))), !(try isIgnored(full, &ignored)) {
+                        Self.reserve(Array(full.utf8), in: &reserved)
+                        return full
+                    }
+                } else if errno == ENAMETOOLONG, limit > 32 {
+                    limit /= 2
+                    continue
+                } else {
+                    throw SyncPaused(reason: "A folder in this vault can't be read, so Jet couldn't keep both versions of a note.")
+                }
+                break
+            }
+        }
+        throw unusable
+    }
+
+    private static let nameClash = SyncPaused(reason: "A note and a folder have the same name on two devices.")
+
+    private func blobData(_ side: Side?) throws -> Data? { try side.map { try blobBytes($0.id) } }
 }
