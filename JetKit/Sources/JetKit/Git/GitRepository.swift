@@ -380,7 +380,7 @@ public final class GitRepository {
         return git_reference_name_to_id(&oid, repo, name) == 0 ? oid : nil
     }
 
-    private func oidsEqual(_ a: git_oid, _ b: git_oid) -> Bool {
+    func oidsEqual(_ a: git_oid, _ b: git_oid) -> Bool {
         var a = a, b = b
         return git_oid_equal(&a, &b) != 0
     }
@@ -445,14 +445,16 @@ public final class GitRepository {
         )
     }
 
-    private func requireIdleRepository() throws {
+    /// Refuses to continue while an earlier update is unfinished (a recorded one, or a merge started by an
+    /// older version or another tool).
+    func requireIdleRepository() throws {
         var index: OpaquePointer?
         try gitCheck(git_repository_index(&index, repo))
         defer { git_index_free(index) }
         try gitCheck(git_index_read(index, 0))
         guard git_repository_state(repo) == GIT_REPOSITORY_STATE_NONE.rawValue,
-              git_index_has_conflicts(index) == 0 else {
-            throw JetError("A Git operation is unfinished. Resolve or abort it before syncing again.")
+              git_index_has_conflicts(index) == 0, try readPending() == nil else {
+            throw SyncPaused(reason: "An earlier update didn't finish.")
         }
     }
 

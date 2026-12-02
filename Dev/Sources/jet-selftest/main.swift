@@ -286,6 +286,7 @@ if CommandLine.arguments.contains("--https") {
 }
 
 checkGitSafety(work: work, remote: remote, author: author)
+MainActor.assumeIsolated { checkGitUpdates(work: work, author: author) }
 try MainActor.assumeIsolated { try checkVaultWriteSafety(work: work) }
 
 print("10. Links, tags and properties")

@@ -223,7 +223,7 @@ func checkGitSafety(work: URL, remote: GitRemoteEndpoints, author: GitAuthor) {
             try Data("base\n".utf8).write(to: upstream.appendingPathComponent(name))
         }
         try upstreamRepo.commitAll(message: "Base", author: author)
-        shell("clone", upstream.path, local.path)
+        git(work, "clone", "-q", upstream.path, local.path)
         let localRepo = try GitRepository.open(at: local.path)
         for name in ["A.md", "B.md"] {
             try Data("upstream\n".utf8).write(to: upstream.appendingPathComponent(name))
@@ -231,22 +231,18 @@ func checkGitSafety(work: URL, remote: GitRemoteEndpoints, author: GitAuthor) {
         }
         try upstreamRepo.commitAll(message: "Remote edits", author: author)
         try localRepo.commitAll(message: "Local edits", author: author)
-        shell("-C", local.path, "fetch", "origin")
-
-        do {
-            _ = try localRepo.integrateRemote(author: author, message: "Merge", conflictSuffix: "invalid/suffix") { _ in .keepBoth }
-            expect(false, "invalid conflict copy path stops the merge")
-        } catch {
-            expect(fm.fileExists(atPath: local.appendingPathComponent(".git/MERGE_HEAD").path),
-                   "failed merge retains Git merge state")
-            expect(read(local.appendingPathComponent("B.md")).contains("<<<<<<<"),
-                   "fixture leaves conflict markers in the working tree")
-            rejection("Git operation is unfinished", "retry cannot commit conflict markers") {
-                _ = try GitRepository.open(at: local.path).commitAll(message: "Retry", author: author)
-            }
-            expect(!fm.fileExists(atPath: local.appendingPathComponent("A (invalid").path),
-                   "invalid conflict suffix creates no directory")
+        // A merge started by an older version or another tool leaves MERGE_HEAD; Jet pauses in plain words.
+        git(local, "fetch", "-q", "origin")
+        git(local, "merge", "origin/main", status: 1)
+        expect(fm.fileExists(atPath: local.appendingPathComponent(".git/MERGE_HEAD").path), "the git CLI left an unfinished merge")
+        let unfinished = "Sync is paused to protect your notes. An earlier update didn't finish."
+        rejection(unfinished, "sync pauses on an unfinished merge") {
+            _ = try localRepo.integrateRemote(author: author, message: "Merge", conflictSuffix: "conflict") { _ in .keepBoth }
         }
+        rejection(unfinished, "committing pauses on an unfinished merge") {
+            _ = try GitRepository.open(at: local.path).commitAll(message: "Retry", author: author)
+        }
+        expect(read(local.appendingPathComponent("B.md")).contains("<<<<<<<"), "the vault is left exactly as the other tool left it")
     } catch {
         expect(false, "merge failure checks threw: \(error.localizedDescription)")
     }
