@@ -60,6 +60,9 @@ struct MarkdownReader: ReaderRepresentable {
         config.userContentController.addScriptMessageHandler(coordinator, contentWorld: .page, name: "note")
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = coordinator
+        // A web view paints opaque white until its page loads, which flashes in Dark Mode; it stays
+        // hidden until the first render.
+        web.isHidden = true
         let url = Bundle.module.url(forResource: "index", withExtension: "html", subdirectory: "MarkdownReader")!
         web.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
         return web
@@ -112,6 +115,7 @@ struct MarkdownReader: ReaderRepresentable {
             web.callAsyncJavaScript("await renderNote(note, size)", arguments: args, in: nil, in: .page) { [weak self] result in
                 guard let self, current == self.generation else { return }
                 self.rendering = false
+                web.isHidden = false
                 if case .failure(let error) = result { self.parent.export(.failure(error)); return }
                 self.deliverActions(web)
             }
