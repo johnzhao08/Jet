@@ -231,6 +231,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
                     guard let self, let manager = note.object as? UndoManager,
                           manager === self.canvas.undoManager else { return }
                     self.cancelSpaceDrag()
+                    // Strokes still on show from a drag just dropped would sit over the undone page.
+                    if self.spaceDrag == nil { self.hideMovingInk() }
                 }
             }
         }
@@ -739,11 +741,11 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             // Keep the lifted strokes showing where they land until the canvas has drawn them there.
             pendingLift = nil
             syncMovingInk()
-            hideMovingInk(afterCanvasRedraws: true)
             let result = PageState(drawing: Self.shifting(drag.original, below: drag.lineY, by: delta),
                                    images: Self.shifting(drag.images, below: drag.lineY, by: delta),
                                    texts: Self.shifting(drag.texts, below: drag.lineY, by: delta))
             apply(result)
+            hideMovingInk(afterCanvasRedraws: true)  // timed from the commit, not before it
             registerUndo(from: PageState(drawing: drag.original, images: drag.images, texts: drag.texts), to: result,
                          name: delta > 0 ? "Insert Space" : "Remove Space")
             updateContentSize()
