@@ -97,8 +97,9 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     /// The strokes below the insert-space line while they're dragged. Lifted off the canvas into
     /// their own read-only layer and slid by scrolling that layer, so they follow the Pencil every frame
     /// without PencilKit redrawing the page (or the note saving) until the drag ends.
-    private let movingInk = PKCanvasView()
-    private let movingInkWatcher = InkRenderWatcher()
+    /// A fresh one for each drag, so a render it reports is always for this drag's strokes.
+    private var movingInk: PKCanvasView?
+    private var movingInkWatcher: InkRenderWatcher?
     /// Counts insert-space drags, so a delayed step of one drag never acts on a later one.
     private var spaceDragID = 0
     /// The canvas without the lifted strokes, put on it once `movingInk` has drawn them (this drag's id).
@@ -125,6 +126,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private lazy var placeTextTap = UITapGestureRecognizer(target: self, action: #selector(handlePlaceTextTap(_:)))
     private lazy var editTextTap = UITapGestureRecognizer(target: self, action: #selector(handleEditTextTap(_:)))
     private var keyboardObserver: NSObjectProtocol?
+    private var undoObservers: [NSObjectProtocol] = []
 
     private var appliedGeneration = -1
     /// The editability the gestures were last set for (nil before the first apply).
@@ -218,20 +220,17 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
         configureToolPicker()
 
-        movingInk.frame = view.bounds
-        movingInk.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        movingInk.backgroundColor = .clear
-        movingInk.isOpaque = false
-        movingInk.isUserInteractionEnabled = false
-        movingInk.drawingPolicy = .pencilOnly
-        movingInk.contentInsetAdjustmentBehavior = .never
-        movingInk.showsVerticalScrollIndicator = false
-        movingInk.showsHorizontalScrollIndicator = false
-        movingInk.isHidden = true
-        movingInk.accessibilityElementsHidden = true
-        movingInk.delegate = movingInkWatcher
-        movingInkWatcher.onFinishRendering = { [weak self] in self?.finishLift() }
-        view.insertSubview(movingInk, aboveSubview: canvas)
+        // Undo and redo (from any gesture, menu or key) end an insert-space drag first, so neither the
+        // undo nor the drag's commit works from a page that's missing the lifted strokes.
+        undoObservers = [Notification.Name.NSUndoManagerWillUndoChange, .NSUndoManagerWillRedoChange].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self, let manager = note.object as? UndoManager,
+                          manager === self.canvas.undoManager else { return }
+                    self.cancelSpaceDrag()
+                }
+            }
+        }
 
         spaceGuide.frame = view.bounds
         spaceGuide.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -303,6 +302,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     deinit {
         if let keyboardObserver { NotificationCenter.default.removeObserver(keyboardObserver) }
+        undoObservers.forEach(NotificationCenter.default.removeObserver)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -749,22 +749,35 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private func liftInk(below lineY: CGFloat, from drawing: PKDrawing) {
         let moving = drawing.strokes.filter { Self.moves($0, below: lineY) }
         guard !moving.isEmpty else { return }
-        movingInk.drawing = PKDrawing(strokes: moving)
-        movingInk.isHidden = false
-        syncMovingInk()
         // Take them off the canvas once the layer has drawn them, so they never blink out (or after a
         // moment, in case PencilKit doesn't say). The canvas's drawing callback ignores this: the note
         // keeps every stroke while the drag lasts.
         let id = spaceDragID
         pendingLift = (id, PKDrawing(strokes: drawing.strokes.filter { !Self.moves($0, below: lineY) }))
+        let layer = PKCanvasView(frame: view.bounds)
+        layer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        layer.backgroundColor = .clear
+        layer.isOpaque = false
+        layer.isUserInteractionEnabled = false
+        layer.drawingPolicy = .pencilOnly
+        layer.contentInsetAdjustmentBehavior = .never
+        layer.showsVerticalScrollIndicator = false
+        layer.showsHorizontalScrollIndicator = false
+        layer.accessibilityElementsHidden = true
+        let watcher = InkRenderWatcher { [weak self] in self?.finishLift(id) }
+        layer.delegate = watcher
+        movingInk = layer
+        movingInkWatcher = watcher
+        view.insertSubview(layer, aboveSubview: canvas)
+        syncMovingInk()
+        layer.drawing = PKDrawing(strokes: moving)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard self?.pendingLift?.id == id else { return }
-            self?.finishLift()
+            self?.finishLift(id)
         }
     }
 
-    private func finishLift() {
-        guard let lift = pendingLift else { return }
+    private func finishLift(_ id: Int) {
+        guard let lift = pendingLift, lift.id == id else { return }
         pendingLift = nil
         guard spaceDrag != nil, lift.id == spaceDragID else { return }
         canvas.drawing = lift.remaining
@@ -795,7 +808,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     /// Lines `movingInk` up with the canvas (zoom and scroll), shifted by the drag so far.
     private func syncMovingInk() {
-        guard !movingInk.isHidden else { return }
+        guard let movingInk else { return }
         let zoom = max(canvas.zoomScale, 0.01)
         if movingInk.minimumZoomScale != zoom || movingInk.maximumZoomScale != zoom {
             movingInk.minimumZoomScale = min(zoom, movingInk.zoomScale)
@@ -814,16 +827,22 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         guard afterCanvasRedraws else {
             pendingLift = nil
             pendingLanding = nil
-            movingInk.isHidden = true
-            movingInk.drawing = PKDrawing()
+            movingInk?.delegate = nil
+            movingInk?.removeFromSuperview()
+            movingInk = nil
+            movingInkWatcher = nil
             return
         }
         // Normally `canvasViewDidFinishRendering` ends it; this is in case PencilKit doesn't say.
+        // Armed a turn later, so a render the canvas finishes from before the commit doesn't count.
         let id = spaceDragID
-        pendingLanding = id
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.spaceDrag == nil, self.spaceDragID == id, self.movingInk != nil else { return }
+            self.pendingLanding = id
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard self?.pendingLanding == id else { return }
-            self?.hideMovingInk()
+            guard let self, self.spaceDrag == nil, self.spaceDragID == id else { return }
+            self.hideMovingInk()
         }
     }
 
@@ -884,6 +903,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     }
 
     private func apply(_ state: PageState) {
+        cancelSpaceDrag()
         endTextEditing()
         if state.drawing != canvas.drawing { canvas.drawing = state.drawing }
         model.textsChanged(state.texts)
@@ -991,6 +1011,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         let zoom = max(canvas.zoomScale, 0.01)
         switch pan.state {
         case .began:
+            cancelSpaceDrag()
             imageDragStart = (images, images[index].frame)
         case .changed:
             guard let start = imageDragStart else { return }
@@ -1012,6 +1033,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         let zoom = max(canvas.zoomScale, 0.01)
         switch pan.state {
         case .began:
+            cancelSpaceDrag()
             imageDragStart = (images, images[index].frame)
         case .changed:
             guard let start = imageDragStart else { return }
@@ -1261,6 +1283,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             return model.text(at: pagePoint(touch.location(in: canvas))) != nil
         }
         if gestureRecognizer === lassoWatcher { lassoWatcher.zoom = canvas.zoomScale }
+        // A picture being moved or resized holds the page as it was; Insert Space waits for it.
+        if gestureRecognizer === insertSpacePan, imageDragStart != nil { return false }
         if gestureRecognizer === insertSpacePan, spaceDrag == nil {
             spaceTouchStart = touch.location(in: canvas)
         }
@@ -1512,7 +1536,8 @@ enum InsertSpaceToolImage {
 /// Tells Insert Space when its layer of moving strokes has finished drawing. (A separate delegate, so the
 /// layer's own scrolling never reaches the controller's scroll callbacks.)
 final class InkRenderWatcher: NSObject, PKCanvasViewDelegate {
-    var onFinishRendering: () -> Void = {}
+    private let onFinishRendering: () -> Void
+    init(onFinishRendering: @escaping () -> Void) { self.onFinishRendering = onFinishRendering }
     func canvasViewDidFinishRendering(_ canvasView: PKCanvasView) { onFinishRendering() }
 }
 
