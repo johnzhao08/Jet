@@ -100,6 +100,20 @@ struct MarkdownReader: ReaderRepresentable {
             render(webView)
         }
 
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            webView.isHidden = false
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            webView.isHidden = false
+        }
+
+        /// A crashed page is reloaded and rendered again, so the reader is never left hidden or blank.
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            loaded = false
+            webView.reload()
+        }
+
         func update(_ next: MarkdownReader, _ web: WKWebView) {
             let changed = next.text != parent.text || next.fontSize != parent.fontSize || next.version != parent.version || next.path != parent.path
             parent = next
