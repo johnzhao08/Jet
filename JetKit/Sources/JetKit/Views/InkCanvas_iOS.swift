@@ -224,6 +224,9 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         // undo nor the drag's commit works from a page that's missing the lifted strokes.
         undoObservers = [Notification.Name.NSUndoManagerWillUndoChange, .NSUndoManagerWillRedoChange].map { name in
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+                // Only this canvas's undo manager matters, and it's used on the main thread; other
+                // managers may post from anywhere.
+                guard Thread.isMainThread else { return }
                 MainActor.assumeIsolated {
                     guard let self, let manager = note.object as? UndoManager,
                           manager === self.canvas.undoManager else { return }
@@ -694,6 +697,12 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         let zoom = max(canvas.zoomScale, 0.01)
         switch pan.state {
         case .began:
+            // A picture being moved holds the page as it was: leave the page alone until it's put down.
+            guard imageDragStart == nil else {
+                pan.isEnabled = false
+                pan.isEnabled = true
+                return
+            }
             let start = spaceTouchStart?.y ?? (pan.location(in: canvas).y - pan.translation(in: canvas).y)
             let lineY = start / zoom
             let drawing = canvas.drawing
@@ -834,9 +843,10 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             return
         }
         // Normally `canvasViewDidFinishRendering` ends it; this is in case PencilKit doesn't say.
-        // Armed a turn later, so a render the canvas finishes from before the commit doesn't count.
+        // Armed a little later, so a render the canvas was still finishing from before the commit (the
+        // page without the lifted strokes) doesn't count as the strokes having landed.
         let id = spaceDragID
-        DispatchQueue.main.async { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
             guard let self, self.spaceDrag == nil, self.spaceDragID == id, self.movingInk != nil else { return }
             self.pendingLanding = id
         }
@@ -949,6 +959,11 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     }
 
     private func selectImage(_ id: String?) {
+        if id != selectedImageID, imageDragStart != nil {
+            // A move or resize under way is dropped: put the picture back where it was.
+            imageDragStart = nil
+            pageContent.setImages(images)
+        }
         selectedImageID = id
         deselectTap.isEnabled = id != nil || textEditor != nil
         updateImageOverlay()
@@ -1007,7 +1022,10 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     }
 
     @objc private func handleImageMove(_ pan: UIPanGestureRecognizer) {
-        guard let id = selectedImageID, let index = images.firstIndex(where: { $0.id == id }) else { return }
+        guard let id = selectedImageID, let index = images.firstIndex(where: { $0.id == id }) else {
+            imageDragStart = nil
+            return
+        }
         let zoom = max(canvas.zoomScale, 0.01)
         switch pan.state {
         case .began:
@@ -1029,7 +1047,10 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     }
 
     @objc private func handleImageResize(_ pan: UIPanGestureRecognizer) {
-        guard let id = selectedImageID, let index = images.firstIndex(where: { $0.id == id }) else { return }
+        guard let id = selectedImageID, let index = images.firstIndex(where: { $0.id == id }) else {
+            imageDragStart = nil
+            return
+        }
         let zoom = max(canvas.zoomScale, 0.01)
         switch pan.state {
         case .began:
@@ -1052,9 +1073,9 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     }
 
     private func finishImageDrag(_ id: String) {
-        guard let start = imageDragStart, let frame = pageContent.frame(ofImage: id),
-              let index = images.firstIndex(where: { $0.id == id }) else { return }
+        guard let start = imageDragStart else { return }
         imageDragStart = nil
+        guard let frame = pageContent.frame(ofImage: id), let index = images.firstIndex(where: { $0.id == id }) else { return }
         guard frame != start.frame else { return }
         var updated = images
         updated[index].frame = frame
