@@ -34,6 +34,8 @@ public struct JetApp: App {
         .defaultSize(width: 1180, height: 760)
         .commands {
             CommandGroup(after: .textEditing) {
+                FindCommands()
+                Divider()
                 Button("Word Count…") { model.session?.wordCountRequest += 1 }
                     .keyboardShortcut("c", modifiers: [.command, .shift])
             }
@@ -184,3 +186,30 @@ extension View {
         #endif
     }
 }
+
+#if os(macOS)
+/// Edit > Find, as in other Mac apps. Each item goes down the responder chain as a text finder action,
+/// so whatever has focus (a note's text view) shows its find bar and does the finding.
+private struct FindCommands: View {
+    var body: some View {
+        Menu("Find") {
+            item("Find…", .showFindInterface, "f")
+            item("Find and Replace…", .showReplaceInterface, "f", [.command, .option])
+            item("Find Next", .nextMatch, "g")
+            item("Find Previous", .previousMatch, "g", [.command, .shift])
+            item("Use Selection for Find", .setSearchString, "e")
+        }
+    }
+
+    private func item(_ title: String, _ action: NSTextFinder.Action, _ key: KeyEquivalent,
+                      _ modifiers: EventModifiers = .command) -> some View {
+        Button(title) {
+            // The text view reads the action from the sender's tag, as it does from a menu item's.
+            let sender = NSMenuItem()
+            sender.tag = action.rawValue
+            NSApp.sendAction(#selector(NSResponder.performTextFinderAction(_:)), to: nil, from: sender)
+        }
+        .keyboardShortcut(key, modifiers: modifiers)
+    }
+}
+#endif
