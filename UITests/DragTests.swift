@@ -165,6 +165,10 @@ final class DragTests: XCTestCase {
         let surface = app.descendants(matching: .any).matching(identifier: "ink-surface").firstMatch
         XCTAssertTrue(surface.waitForExistence(timeout: 5))
         XCTAssertEqual(surface.value as? String, "0 strokes")
+        // Pages open with the Hand; pick the pen to write.
+        let pen = app.descendants(matching: .any).matching(identifier: "ink-tool-pen").firstMatch
+        XCTAssertTrue(pen.waitForExistence(timeout: 5), app.debugDescription)
+        pen.click()
         let window = app.windows.firstMatch
         let start = window.coordinate(withNormalizedOffset: CGVector(dx: 0.64, dy: 0.5))
         let end = window.coordinate(withNormalizedOffset: CGVector(dx: 0.76, dy: 0.55))
