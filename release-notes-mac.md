@@ -1,5 +1,6 @@
-Jet 1.0 for Mac
+Jet 1.0 (6) for Mac
 
-- Adds a Hand tool for panning ink pages without changing page content.
-- Allows right-button drags to pan ink pages on Mac.
-- Opens files in the existing window.
+- Find and replace text in Markdown notes.
+- Search for text in PDFs and jump between matches. Click PDF links to open their destinations.
+- Ink notes and PDFs now open with the Hand tool selected, so you can pan immediately.
+- Markdown notes open without a white flash in the reader.
