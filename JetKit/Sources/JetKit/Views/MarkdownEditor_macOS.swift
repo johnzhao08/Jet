@@ -210,10 +210,11 @@ struct MarkdownTextView: NSViewRepresentable {
         private var finding: Bool { textView?.enclosingScrollView?.isFindBarVisible == true }
 
         func textViewDidChangeSelection(_ notification: Notification) {
-            guard let textView, !textView.hasMarkedText() else { return }
+            guard let textView else { return }
+            parent.finder?.hasSelection = textView.selectedRange().length > 0 && !textView.hasMarkedText()
+            guard !textView.hasMarkedText() else { return }
             let paragraphs = (textView.string as NSString).paragraphRange(for: textView.selectedRange())
             if paragraphs != editingRange, !finding { restyle() }
-            parent.finder?.hasSelection = textView.selectedRange().length > 0
             let next = MarkdownCompletion.at(textView.selectedRange(), in: textView.string)
             DispatchQueue.main.async { self.parent.completion(next) }
         }
