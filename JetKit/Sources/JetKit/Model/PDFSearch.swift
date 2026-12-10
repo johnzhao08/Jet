@@ -37,6 +37,8 @@ final class PDFSearch {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var task: Task<Void, Never>?
 
+    var canNavigate: Bool { results.count > 0 }
+
     func start(_ query: String, in pages: PDFPages) {
         clear()
         guard !query.isEmpty, pages.url != nil else { return }
@@ -73,7 +75,7 @@ final class PDFSearch {
     }
 
     func move(_ step: Int) {
-        guard results.count > 0 else { return }
+        guard canNavigate else { return }
         results.move(step)
         revealRequest += 1
     }

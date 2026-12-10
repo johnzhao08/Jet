@@ -292,14 +292,16 @@ final class TextFinderTarget {
     }
 }
 
+@MainActor
 enum FindTarget {
     case text(TextFinderTarget)
-    case pdf(show: () -> Void, move: (Int) -> Void)
+    case pdf(show: () -> Void, search: PDFSearch)
 
     func supports(_ action: NSTextFinder.Action) -> Bool {
         switch (self, action) {
         case (.text(let finder), .setSearchString): finder.hasSelection
         case (.pdf, .showReplaceInterface), (.pdf, .setSearchString): false
+        case (.pdf(_, let search), .nextMatch), (.pdf(_, let search), .previousMatch): search.canNavigate
         default: true
         }
     }
@@ -307,11 +309,11 @@ enum FindTarget {
     func perform(_ action: NSTextFinder.Action) {
         switch self {
         case .text(let finder): finder.perform(action)
-        case .pdf(let show, let move):
+        case .pdf(let show, let search):
             switch action {
             case .showFindInterface: show()
-            case .nextMatch: move(1)
-            case .previousMatch: move(-1)
+            case .nextMatch: search.move(1)
+            case .previousMatch: search.move(-1)
             default: break
             }
         }

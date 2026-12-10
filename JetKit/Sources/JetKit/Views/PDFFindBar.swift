@@ -31,7 +31,7 @@ struct PDFFindBar: View {
                 Button { search.move(1) } label: { Image(systemName: "chevron.down") }
                     .accessibilityLabel("Next match")
             }
-            .disabled(search.results.count == 0)
+            .disabled(!search.canNavigate)
             Button("Done", action: close)
         }
         .controlSize(.small)

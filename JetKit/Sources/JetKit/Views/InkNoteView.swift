@@ -583,7 +583,7 @@ struct PDFPagesView: View {
             pageViewport
         }
         #if os(macOS)
-        .focusedSceneValue(\.findTarget, pages.url == nil ? nil : .pdf(show: showFind, move: search.move))
+        .focusedSceneValue(\.findTarget, pages.url == nil ? nil : .pdf(show: showFind, search: search))
         .onExitCommand(perform: finding ? closeFind : nil)
         .onAppear { updateSearch() }
         .onDisappear { search.clear() }
