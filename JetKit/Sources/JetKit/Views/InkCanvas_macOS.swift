@@ -111,7 +111,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     /// position then (its clip view's bounds origin).
     private var pan: (start: NSPoint, origin: NSPoint)?
     private var pressedLink: PDFLink?
-    /// A right-button press that hasn't moved yet: moving makes it a pan, releasing it in place a right-click.
+    /// The secondary press owns the gesture until release, even before it becomes a pan.
     private var rightDown: NSEvent?
 
     init(model: InkNoteModel, pdfPages: PDFPages? = nil) {
@@ -473,27 +473,24 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        guard activeTool == nil else { return }
+        guard activeTool == nil, pan == nil, textDrag == nil else { return }
         // Held until it moves (a pan) or is released in place (the context menu, see `rightMouseUp`).
         rightDown = event
     }
 
     override func rightMouseDragged(with event: NSEvent) {
-        guard activeTool == nil else { return }
-        if let down = rightDown {
-            let start = down.locationInWindow, now = event.locationInWindow
-            guard hypot(now.x - start.x, now.y - start.y) >= 3 else { return }
-            rightDown = nil
-            beginPan(at: start)
+        guard let down = rightDown else { return }
+        if pan == nil {
+            guard movedSincePress(event, from: down.locationInWindow) else { return }
+            beginPan(at: down.locationInWindow)
         }
         continuePan(event)
     }
 
     override func rightMouseUp(with event: NSEvent) {
-        guard activeTool == nil else { return }
-        if let down = rightDown {
-            // A right-click without a drag: the context menu, as the press would have opened it.
-            rightDown = nil
+        guard let down = rightDown else { return }
+        rightDown = nil
+        if pan == nil {
             super.rightMouseDown(with: down)
         } else {
             endPan()
@@ -531,6 +528,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     // MARK: Writing
 
     override func mouseDown(with event: NSEvent) {
+        guard rightDown == nil else { return }
         reconcileGeneration(model.generation)
         let local = convert(event.locationInWindow, from: nil)
         if canFollowLink(event.modifierFlags), let pdfLinks {
@@ -569,7 +567,6 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         clearPreview()
         let point = sample(from: event)
         let chosen = effectiveTool
-        rightDown = nil
         activeTool = chosen
         activeSwatch = swatch
         activeThickness = thickness
@@ -587,6 +584,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard rightDown == nil else { return }
         reconcileGeneration(model.generation)
         if let pan {
             if pressedLink != nil {
@@ -627,6 +625,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard rightDown == nil else { return }
         if let pan {
             let link = pressedLink
             pressedLink = nil
