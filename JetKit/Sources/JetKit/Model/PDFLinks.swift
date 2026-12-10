@@ -14,7 +14,10 @@ struct PDFLink: Sendable {
 @MainActor
 final class PDFLinks {
     let pages: PDFPages
-    private var pending: Set<Int> = []
+    private var visiblePages = 0..<0
+    private var nearbyPages = 0..<0
+    private var requestedPage: Int?
+    private var isWorking = false
     var didLoadPage: (() -> Void)?
     private var linksByPage: [Int: [PDFLink]] = [:]
 
@@ -25,32 +28,57 @@ final class PDFLinks {
     func link(at point: CGPoint) -> PDFLink? {
         let index = pages.firstPage(endingAfter: point.y)
         guard pages.frames.indices.contains(index), pages.frames[index].contains(point) else { return nil }
-        load(index)
+        if !isPageLoaded(index) {
+            requestedPage = index
+            loadNextPage()
+        }
         return linksByPage[index]?.first { $0.rect.contains(point) }
+    }
+
+    func isPageLoaded(_ index: Int) -> Bool {
+        linksByPage[index] != nil
     }
 
     func isLoading(at point: CGPoint) -> Bool {
         let index = pages.firstPage(endingAfter: point.y)
-        return pending.contains(index) && pages.frames[index].contains(point)
+        return pages.frames.indices.contains(index) && pages.frames[index].contains(point)
+            && !isPageLoaded(index)
     }
 
     func prefetch(from minY: CGFloat, through maxY: CGFloat) {
-        var index = pages.firstPage(endingAfter: minY)
-        while index < pages.count, pages.frames[index].minY <= maxY {
-            load(index)
-            index += 1
+        let visible = pageRange(from: minY, through: maxY)
+        let nearby = pageRange(from: minY - PDFPages.gap, through: maxY + PDFPages.gap)
+        if visible != visiblePages || nearby != nearbyPages {
+            requestedPage = nil
+            visiblePages = visible
+            nearbyPages = nearby
         }
+        loadNextPage()
     }
 
-    private func load(_ index: Int) {
-        guard linksByPage[index] == nil, pending.insert(index).inserted else { return }
-        pages.withDocument { [weak self, pages] document in
+    private func pageRange(from minY: CGFloat, through maxY: CGFloat) -> Range<Int> {
+        let start = pages.firstPage(endingAfter: minY)
+        let end = pages.firstPage(endingAfter: maxY)
+        let includesEnd = end < pages.count && pages.frames[end].minY <= maxY
+        return start..<(includesEnd ? end + 1 : end)
+    }
+
+    private func loadNextPage() {
+        guard !isWorking else { return }
+        let requested = requestedPage.flatMap { isPageLoaded($0) ? nil : $0 }
+        guard let index = visiblePages.first(where: { !isPageLoaded($0) })
+            ?? requested ?? nearbyPages.first(where: { !isPageLoaded($0) }) else { return }
+        isWorking = true
+        // Pick again on the main thread after each page so scroll updates can replace the wanted range.
+        pages.withDocument { [weak self, weak pages] document in
+            guard let pages else { return }
             let links = Self.links(on: index, in: document, pages: pages)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.pending.remove(index)
                 self.linksByPage[index] = links
+                self.isWorking = false
                 self.didLoadPage?()
+                self.loadNextPage()
             }
         }
     }

@@ -325,8 +325,8 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     private func prefetchPDFLinks() {
         let visible = visibleRect
         guard observedPDFClip != nil, let pdfLinks, !visible.isEmpty else { return }
-        pdfLinks.prefetch(from: origin.y + visible.minY / scale - PDFPages.gap,
-                          through: origin.y + visible.maxY / scale + PDFPages.gap)
+        pdfLinks.prefetch(from: origin.y + visible.minY / scale,
+                          through: origin.y + visible.maxY / scale)
     }
 
     private func handleProximity(_ event: NSEvent) {

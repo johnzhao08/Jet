@@ -10,7 +10,7 @@ func checkPDFLinks(work: URL) throws {
           let context = CGContext(consumer: consumer, mediaBox: &media, nil) else {
         throw CocoaError(.fileWriteUnknown)
     }
-    for _ in 0..<2 {
+    for _ in 0..<3 {
         context.beginPDFPage(nil)
         context.endPDFPage()
     }
@@ -85,6 +85,20 @@ func checkPDFLinks(work: URL) throws {
         links.didLoadPage = nil
         return links
     }
+
+    let scrollingLinks = PDFLinks(pages: pages)
+    var loadedPages: [Int] = []
+    scrollingLinks.didLoadPage = {
+        loadedPages = pages.frames.indices.filter { scrollingLinks.isPageLoaded($0) }
+    }
+    scrollingLinks.prefetch(from: 0, through: pages.frames[1].midY)
+    scrollingLinks.prefetch(from: pages.frames[2].midY, through: pages.frames[2].midY)
+    let deadline = Date().addingTimeInterval(5)
+    while !loadedPages.contains(2), Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    expect(loadedPages == [0, 2], "PDF link prefetch skips queued pages that scrolled out of range")
+    scrollingLinks.didLoadPage = nil
 
     let links = loadLinks(pages)
     let normalScale = pages.frames[0].width / crop.width
