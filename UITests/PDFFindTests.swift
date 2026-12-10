@@ -62,6 +62,7 @@ final class PDFFindTests: XCTestCase {
         checkCount("1 of 2")
         let viewport = window.descendants(matching: .any)["pdf-scroll-area"].firstMatch
         XCTAssertTrue(viewport.exists, app.debugDescription)
+        XCTAssertGreaterThanOrEqual(viewport.frame.minY, field.frame.maxY)
         let firstPageY = surface.frame.minY
         let matchY = firstPageY + 18 * surface.frame.width / page.width
         XCTAssertGreaterThanOrEqual(matchY, viewport.frame.minY)
