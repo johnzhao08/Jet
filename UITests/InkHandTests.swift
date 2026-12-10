@@ -226,7 +226,7 @@ final class InkHandTests: XCTestCase {
         let moved = expectation(for: NSPredicate { _, _ in before - self.pageOffsetY >= atLeast }, evaluatedWith: nil)
         wait(for: [moved], timeout: 8)
         XCTAssertGreaterThanOrEqual(before - pageOffsetY, atLeast, message)
-        XCTAssertEqual(value(of: surface), "0 strokes", "Panning writes nothing. " + message)
+        XCTAssertEqual(value(of: surface).components(separatedBy: ", ").first, "0 strokes", "Panning writes nothing. " + message)
     }
 
     private func handDrag(on kind: String) {

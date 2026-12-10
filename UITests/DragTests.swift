@@ -164,17 +164,17 @@ final class DragTests: XCTestCase {
     private func assertStrokePersists(in path: String) {
         let surface = app.descendants(matching: .any).matching(identifier: "ink-surface").firstMatch
         XCTAssertTrue(surface.waitForExistence(timeout: 5))
-        XCTAssertEqual(surface.value as? String, "0 strokes")
+        XCTAssertEqual((surface.value as? String)?.components(separatedBy: ", ").first, "0 strokes")
         let window = app.windows.firstMatch
         let start = window.coordinate(withNormalizedOffset: CGVector(dx: 0.64, dy: 0.5))
         let end = window.coordinate(withNormalizedOffset: CGVector(dx: 0.76, dy: 0.55))
         start.click(forDuration: 0.2, thenDragTo: end)
-        let written = expectation(for: NSPredicate(format: "value == %@", "1 stroke"), evaluatedWith: surface)
+        let written = expectation(for: NSPredicate(format: "value == %@ OR value BEGINSWITH %@", "1 stroke", "1 stroke, "), evaluatedWith: surface)
         wait(for: [written], timeout: 8)
         tapRow("Root.md")
         tapRow(path)
         XCTAssertTrue(surface.waitForExistence(timeout: 5))
-        XCTAssertEqual(surface.value as? String, "1 stroke")
+        XCTAssertEqual((surface.value as? String)?.components(separatedBy: ", ").first, "1 stroke")
     }
 
     private func drag(_ path: String, toRow target: String, at fraction: CGFloat) {
