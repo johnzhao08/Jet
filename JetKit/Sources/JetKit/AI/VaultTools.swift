@@ -326,7 +326,7 @@ public struct VaultTools {
         let document = InkDocument.decode(notes) ?? InkDocument()
         let drawing = document.pkDrawing
         let images = document.images ?? []
-        let text = PDFDocument(url: url)
+        let text = pages.sourceData.flatMap { PDFDocument(data: $0) }
         let last = min(pages.count, firstPage + Self.pagesPerRead - 1)
 
         var result = Result()
