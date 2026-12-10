@@ -545,10 +545,6 @@ struct PDFPagesView: View {
     @State private var query = ""
     @State private var focusRequest = 0
 
-    private var searchResults: PDFSearchResults {
-        search.pages === pages ? search.results : PDFSearchResults()
-    }
-
     private func showFind() {
         if !finding {
             finding = true
@@ -589,7 +585,6 @@ struct PDFPagesView: View {
         #if os(macOS)
         .focusedSceneValue(\.findTarget, pages.url == nil ? nil : .pdf(show: showFind, move: search.move))
         .onExitCommand(perform: finding ? closeFind : nil)
-        .onChange(of: ObjectIdentifier(pages)) { updateSearch() }
         .onAppear { updateSearch() }
         .onDisappear { search.clear() }
         #endif
@@ -612,7 +607,7 @@ struct PDFPagesView: View {
                                 .shadow(color: .black.opacity(0.15), radius: 3, y: 1)
                                 #if os(macOS)
                                 .overlay {
-                                    if finding, let matches = searchResults.byPage[index] {
+                                    if finding, let matches = search.results.byPage[index] {
                                         highlights(matches, on: pages.frames[index], scale: scale)
                                     }
                                 }
@@ -624,7 +619,7 @@ struct PDFPagesView: View {
                         // Spans the pages and the gaps between them; the first page starts one gap down the page.
                         InkSurface(writer: writer, scale: scale, origin: CGPoint(x: 0, y: PDFPages.gap),
                                    dark: colorScheme == .dark, pdfPages: pages,
-                                   findRect: searchResults.current, findRequest: search.revealRequest,
+                                   findRect: search.results.current, findRequest: search.revealRequest,
                                    closeFind: finding ? closeFind : nil)
                             .frame(width: InkDocument.pageWidth * scale, height: (pages.height - 2 * PDFPages.gap) * scale)
                     }
@@ -654,7 +649,7 @@ struct PDFPagesView: View {
     }
 
     private func highlights(_ matches: PDFSearchResults.PageMatches, on frame: CGRect, scale: CGFloat) -> some View {
-        let selected = searchResults.index
+        let selected = search.results.index
         return Canvas { context, _ in
             for (index, match) in matches.rects.enumerated() {
                 let current = matches.firstIndex + index == selected
@@ -697,7 +692,7 @@ private struct PDFPageTile: View {
                     }
                 }
                 .clipped()
-                .task(id: "\(ObjectIdentifier(pages))-\(generation)-\(pixels)-\(images.count)-\(inkKey)") {
+                .task(id: "\(generation)-\(pixels)-\(images.count)-\(inkKey)") {
                     guard pixels > 0 else { return }
                     image = pages.render(index, drawing: drawing, images: images, root: root, scale: pixels / pages.frames[index].width)
                 }

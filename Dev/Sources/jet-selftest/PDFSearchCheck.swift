@@ -52,15 +52,10 @@ func checkPDFSearch(work: URL) throws {
     guard let replacement = CGContext(replacementURL as CFURL, mediaBox: &media, nil) else {
         throw CocoaError(.fileWriteUnknown)
     }
-    for _ in 0..<pages.count {
-        replacement.beginPDFPage(nil)
-        replacement.endPDFPage()
-    }
+    replacement.beginPDFPage(nil)
+    replacement.endPDFPage()
     replacement.closePDF()
     try Data(contentsOf: replacementURL).write(to: url, options: .atomic)
-    guard let newPages = PDFPages(url: url), newPages.count == pages.count else {
-        throw CocoaError(.fileReadCorruptFile)
-    }
 
     search.start("cafe", in: pages)
     waitForSearch()
@@ -106,9 +101,6 @@ func checkPDFSearch(work: URL) throws {
     expect(search.results.count == 0 && search.revealRequest == revealRequest,
            "late PDF page results cannot publish after the query changes on the same snapshot")
 
-    search.start("cafe", in: newPages)
-    waitForSearch()
-    expect(search.results.count == 0, "the replacement snapshot has no results despite its identical page count")
     search.start("", in: pages)
     expect(!search.searching && search.results.current == nil, "an empty PDF query has no results")
     if let imagePages = PDFPages(document: pages.document) {

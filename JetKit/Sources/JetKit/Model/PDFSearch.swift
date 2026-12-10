@@ -31,7 +31,6 @@ struct PDFSearchResults {
 final class PDFSearch {
     nonisolated static let options: NSString.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
 
-    private(set) var pages: PDFPages?
     private(set) var results = PDFSearchResults()
     private(set) var searching = false
     private(set) var revealRequest = 0
@@ -40,7 +39,6 @@ final class PDFSearch {
 
     func start(_ query: String, in pages: PDFPages) {
         clear()
-        self.pages = pages
         guard !query.isEmpty, pages.url != nil else { return }
         searching = true
         let generation = self.generation
@@ -57,7 +55,7 @@ final class PDFSearch {
                         continuation.resume(returning: rects)
                     }
                 }
-                guard let self, self.pages === pages, self.generation == generation else { return }
+                guard let self, self.generation == generation else { return }
                 let shouldReveal = self.results.count == 0 && !rects.isEmpty
                 self.results.append(rects, on: index)
                 if shouldReveal { self.revealRequest += 1 }
@@ -70,7 +68,6 @@ final class PDFSearch {
         generation += 1
         task?.cancel()
         task = nil
-        pages = nil
         results = PDFSearchResults()
         searching = false
     }
