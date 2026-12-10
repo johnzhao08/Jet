@@ -93,6 +93,8 @@ struct MarkdownTextView: NSViewRepresentable {
         private var editingRange = NSRange(location: NSNotFound, length: 0)
         /// The editor's own undo history, so a reload from disk can drop it without touching the window's.
         private let undo = UndoManager()
+        /// Whether the note is too long to style and was put back to plain text.
+        private var plain = false
         /// Pictures shown under their embeds, by file (loaded once; reloaded when the file changes).
         private var images: [URL: (date: Date?, image: NSImage)] = [:]
 
@@ -179,6 +181,7 @@ struct MarkdownTextView: NSViewRepresentable {
                 let localText = textView.string
                 let merged = CompositionMerge.merge(base: base, local: localText, external: parent.text)
                 if textView.string != merged.text {
+                    undo.removeAllActions()
                     textView.string = merged.text
                     textView.setSelectedRange(NSRange(location: min(merged.cursor, merged.text.utf16.count), length: 0))
                 }
@@ -210,6 +213,7 @@ struct MarkdownTextView: NSViewRepresentable {
             guard let textView, !textView.hasMarkedText() else { return }
             let paragraphs = (textView.string as NSString).paragraphRange(for: textView.selectedRange())
             if paragraphs != editingRange, !finding { restyle() }
+            parent.finder?.hasSelection = textView.selectedRange().length > 0
             let next = MarkdownCompletion.at(textView.selectedRange(), in: textView.string)
             DispatchQueue.main.async { self.parent.completion(next) }
         }
@@ -232,7 +236,13 @@ struct MarkdownTextView: NSViewRepresentable {
             guard let textView, !textView.hasMarkedText(), let storage = textView.textStorage else { return }
             let ns = textView.string as NSString
             editingRange = finding ? NSRange(location: 0, length: ns.length) : ns.paragraphRange(for: textView.selectedRange())
-            guard ns.length < 300_000 else { return }
+            guard ns.length < 300_000 else {
+                // Clear the styling it had while shorter, or markup it hid would stay hidden.
+                if !plain { storage.setAttributes(MarkdownTheme.base, range: NSRange(location: 0, length: ns.length)) }
+                plain = true
+                return
+            }
+            plain = false
             let width = min(textView.textContainer?.size.width ?? 600, 640)
             MarkdownTheme.apply(MarkdownStyling.spans(in: textView.string), to: storage, editing: editingRange,
                                 imageWidth: width > 0 ? width : 600) { [weak self] in self?.picture(for: $0) }
@@ -266,8 +276,11 @@ struct MarkdownTextView: NSViewRepresentable {
 
 /// The note's text view, for Edit > Find. The menu sends its actions here directly, so they work
 /// whether the note or its find bar has the keyboard.
+@Observable
 final class TextFinderTarget {
-    weak var textView: NSTextView?
+    @ObservationIgnored weak var textView: NSTextView?
+    /// Whether text is selected, which Use Selection for Find needs.
+    var hasSelection = false
 
     func perform(_ action: NSTextFinder.Action) {
         guard let textView else { return }

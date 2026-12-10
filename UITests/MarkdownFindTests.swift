@@ -126,5 +126,26 @@ final class MarkdownFindTests: XCTestCase {
         app.typeKey(.escape, modifierFlags: [])
         app.typeKey(.escape, modifierFlags: [])
     }
+
+    func testUseSelectionForFindNeedsASelection() {
+        openRoot()
+        func useSelectionEnabled() -> Bool {
+            let edit = app.menuBars.menuBarItems["Edit"]
+            edit.click()
+            let find = edit.menuItems["Find"]
+            XCTAssertTrue(find.waitForExistence(timeout: 5), app.debugDescription)
+            find.hover()
+            let item = find.menuItems["Use Selection for Find"]
+            XCTAssertTrue(item.waitForExistence(timeout: 5), app.debugDescription)
+            let enabled = item.isEnabled
+            app.typeKey(.escape, modifierFlags: [])
+            app.typeKey(.escape, modifierFlags: [])
+            return enabled
+        }
+        XCTAssertFalse(useSelectionEnabled(), "Nothing selected, nothing to search for")
+        editor.click()
+        editor.typeKey(.leftArrow, modifierFlags: [.option, .shift])
+        XCTAssertTrue(useSelectionEnabled(), "A selected word can become the search")
+    }
 }
 #endif

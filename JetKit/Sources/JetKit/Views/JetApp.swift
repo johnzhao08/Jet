@@ -201,6 +201,7 @@ private struct FindCommands: View {
             item("Find Next", .nextMatch, "g")
             item("Find Previous", .previousMatch)
             item("Use Selection for Find", .setSearchString)
+                .disabled(finder?.hasSelection != true)
         }
     }
 
