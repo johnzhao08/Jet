@@ -29,6 +29,9 @@ struct MarkdownNoteView: View {
     @State private var insertion: String?
     /// Shown after composed text was kept at the end of the note because the note changed underneath it.
     @State private var compositionNotice = CompositionConflictNotice()
+    #if os(macOS)
+    @State private var finder = TextFinderTarget()
+    #endif
 
     init(session: VaultSession, path: String) {
         self.session = session
@@ -62,7 +65,7 @@ struct MarkdownNoteView: View {
                           FileKind(path: file) == .image else { return nil }
                     return session.url(for: file)
                 }, onCompositionConflict: { compositionNotice.conflicted() },
-                                 onUserEdit: { compositionNotice.userEdited() }) { files in
+                                 onUserEdit: { compositionNotice.userEdited() }, finder: finder) { files in
                     files.compactMap { url in
                         guard let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image),
                               let data = try? Data(contentsOf: url),
@@ -71,6 +74,7 @@ struct MarkdownNoteView: View {
                         return "![[\(session.linkTarget(for: path))]]"
                     }
                 }
+                .focusedSceneValue(\.textFinder, finder)
                 #else
                 MarkdownPadEditor(text: $model.text, insertion: $insertion, action: action,
                                   fontSize: fontSize, completion: { completion = $0 },

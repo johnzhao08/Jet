@@ -188,28 +188,27 @@ extension View {
 }
 
 #if os(macOS)
-/// Edit > Find, as in other Mac apps. Each item goes down the responder chain as a text finder action,
-/// so whatever has focus (a note's text view) shows its find bar and does the finding.
+/// Edit > Find, as in other Mac apps, for the Markdown note in the front window (it shows the find bar
+/// over the note). Off when the front window shows something else.
+/// ⌘E and ⇧⌘G are left to Read/Edit and Graph, which had them first.
 private struct FindCommands: View {
+    @FocusedValue(\.textFinder) private var finder
+
     var body: some View {
         Menu("Find") {
             item("Find…", .showFindInterface, "f")
             item("Find and Replace…", .showReplaceInterface, "f", [.command, .option])
             item("Find Next", .nextMatch, "g")
-            item("Find Previous", .previousMatch, "g", [.command, .shift])
-            item("Use Selection for Find", .setSearchString, "e")
+            item("Find Previous", .previousMatch)
+            item("Use Selection for Find", .setSearchString)
         }
     }
 
-    private func item(_ title: String, _ action: NSTextFinder.Action, _ key: KeyEquivalent,
+    @ViewBuilder
+    private func item(_ title: String, _ action: NSTextFinder.Action, _ key: KeyEquivalent? = nil,
                       _ modifiers: EventModifiers = .command) -> some View {
-        Button(title) {
-            // The text view reads the action from the sender's tag, as it does from a menu item's.
-            let sender = NSMenuItem()
-            sender.tag = action.rawValue
-            NSApp.sendAction(#selector(NSResponder.performTextFinderAction(_:)), to: nil, from: sender)
-        }
-        .keyboardShortcut(key, modifiers: modifiers)
+        let button = Button(title) { finder?.perform(action) }.disabled(finder == nil)
+        if let key { button.keyboardShortcut(key, modifiers: modifiers) } else { button }
     }
 }
 #endif

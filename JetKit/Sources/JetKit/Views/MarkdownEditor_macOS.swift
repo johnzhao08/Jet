@@ -22,6 +22,8 @@ struct MarkdownTextView: NSViewRepresentable {
     var onCompositionConflict: () -> Void = {}
     /// Called when the user edits the note themselves.
     var onUserEdit: () -> Void = {}
+    /// Where Edit > Find sends its actions while this note is in the front window.
+    var finder: TextFinderTarget? = nil
     /// Saves dropped picture files in the vault and returns the embeds to insert for them.
     let embedPictures: ([URL]) -> [String]
 
@@ -59,19 +61,22 @@ struct MarkdownTextView: NSViewRepresentable {
         textView.insertionPointColor = .controlAccentColor
         textView.setAccessibilityIdentifier("markdown-editor")
 
-        let scroll = NSScrollView()
+        let scroll = FindingScrollView()
+        scroll.findBarChanged = { [weak coordinator = context.coordinator] in coordinator?.restyle() }
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.documentView = textView
 
         context.coordinator.textView = textView
+        finder?.textView = textView
         textView.string = text
         context.coordinator.restyle()
         return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
+        if let textView = context.coordinator.textView { finder?.textView = textView }
         context.coordinator.update(self)
     }
 
@@ -86,6 +91,8 @@ struct MarkdownTextView: NSViewRepresentable {
         private var compositionBase: String?
         /// The paragraphs the cursor touches, whose hidden markup is shown.
         private var editingRange = NSRange(location: NSNotFound, length: 0)
+        /// The editor's own undo history, so a reload from disk can drop it without touching the window's.
+        private let undo = UndoManager()
         /// Pictures shown under their embeds, by file (loaded once; reloaded when the file changes).
         private var images: [URL: (date: Date?, image: NSImage)] = [:]
 
@@ -125,6 +132,8 @@ struct MarkdownTextView: NSViewRepresentable {
             guard view.string != text else { return false }
             // Changed on disk (a sync, another app): keep the cursor where it was, as far as it goes.
             let selection = view.selectedRange()
+            // Undo steps recorded against the old text would apply to the wrong characters now.
+            undo.removeAllActions()
             view.string = text
             view.setSelectedRange(NSRange(location: min(selection.location, text.utf16.count), length: 0))
             return true
@@ -192,10 +201,15 @@ struct MarkdownTextView: NSViewRepresentable {
             if finishedComposition { scheduleActions(in: textView) }
         }
 
+        func undoManager(for view: NSTextView) -> UndoManager? { undo }
+
+        /// Whether the find bar is open, which shows all the markup so every match can be seen.
+        private var finding: Bool { textView?.enclosingScrollView?.isFindBarVisible == true }
+
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let textView, !textView.hasMarkedText() else { return }
             let paragraphs = (textView.string as NSString).paragraphRange(for: textView.selectedRange())
-            if paragraphs != editingRange { restyle() }
+            if paragraphs != editingRange, !finding { restyle() }
             let next = MarkdownCompletion.at(textView.selectedRange(), in: textView.string)
             DispatchQueue.main.async { self.parent.completion(next) }
         }
@@ -217,7 +231,7 @@ struct MarkdownTextView: NSViewRepresentable {
         func restyle() {
             guard let textView, !textView.hasMarkedText(), let storage = textView.textStorage else { return }
             let ns = textView.string as NSString
-            editingRange = ns.paragraphRange(for: textView.selectedRange())
+            editingRange = finding ? NSRange(location: 0, length: ns.length) : ns.paragraphRange(for: textView.selectedRange())
             guard ns.length < 300_000 else { return }
             let width = min(textView.textContainer?.size.width ?? 600, 640)
             MarkdownTheme.apply(MarkdownStyling.spans(in: textView.string), to: storage, editing: editingRange,
@@ -245,6 +259,35 @@ struct MarkdownTextView: NSViewRepresentable {
             for embed in parent.embedPictures(files) { insertOnOwnLine(embed) }
             textView.window?.makeFirstResponder(textView)
         }
+    }
+}
+
+// MARK: - Find
+
+/// The note's text view, for Edit > Find. The menu sends its actions here directly, so they work
+/// whether the note or its find bar has the keyboard.
+final class TextFinderTarget {
+    weak var textView: NSTextView?
+
+    func perform(_ action: NSTextFinder.Action) {
+        guard let textView else { return }
+        // The text view reads the action from the sender's tag, as it does from a menu item's.
+        let sender = NSMenuItem()
+        sender.tag = action.rawValue
+        textView.performTextFinderAction(sender)
+    }
+}
+
+extension FocusedValues {
+    @Entry var textFinder: TextFinderTarget?
+}
+
+/// The note's scroll view, which says when its find bar opens or closes.
+final class FindingScrollView: NSScrollView {
+    var findBarChanged: () -> Void = {}
+
+    override var isFindBarVisible: Bool {
+        didSet { if oldValue != isFindBarVisible { findBarChanged() } }
     }
 }
 

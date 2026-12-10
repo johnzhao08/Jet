@@ -90,5 +90,41 @@ final class MarkdownFindTests: XCTestCase {
         XCTAssertTrue(editor.waitForExistence(timeout: 5))
         wait(for: [expectation(for: replaced, evaluatedWith: editor)], timeout: 5)
     }
+
+    func testUndoTakesBackReplaceAllInOneStep() {
+        openRoot()
+        app.typeKey("f", modifierFlags: [.command, .option])
+        XCTAssertTrue(findField.waitForExistence(timeout: 5), app.debugDescription)
+        search(findField, "apple")
+        let replace = app.textFields.matching(NSPredicate(format: "placeholderValue == %@", "Replace")).firstMatch
+        XCTAssertTrue(replace.waitForExistence(timeout: 5), app.debugDescription)
+        search(replace, "kiwi")
+        app.buttons["All"].firstMatch.click()
+        let replaced = NSPredicate(format: "value CONTAINS[c] %@", "kiwi pear kiwi")
+        wait(for: [expectation(for: replaced, evaluatedWith: editor)], timeout: 5)
+        editor.click()
+        editor.typeKey("z", modifierFlags: .command)
+        let restored = NSPredicate(format: "value CONTAINS[c] %@", "apple pear apple")
+        wait(for: [expectation(for: restored, evaluatedWith: editor)], timeout: 5)
+    }
+
+    func testFindIsOffWhenNoNoteIsShowing() {
+        XCTAssertTrue(element("vault-row-Root.md").waitForExistence(timeout: 15), app.debugDescription)
+        app.typeKey("k", modifierFlags: .command)
+        let command = app.textFields["command-search"]
+        XCTAssertTrue(command.waitForExistence(timeout: 5), app.debugDescription)
+        command.typeText("handwritten")
+        command.typeKey(.return, modifierFlags: [])
+        XCTAssertTrue(element("ink-surface").waitForExistence(timeout: 5), app.debugDescription)
+        app.menuBars.menuBarItems["Edit"].click()
+        let find = app.menuBars.menuBarItems["Edit"].menuItems["Find"]
+        XCTAssertTrue(find.waitForExistence(timeout: 5), app.debugDescription)
+        find.hover()
+        let findItem = find.menuItems["Find…"]
+        XCTAssertTrue(findItem.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertFalse(findItem.isEnabled, "Find is off on a handwritten page")
+        app.typeKey(.escape, modifierFlags: [])
+        app.typeKey(.escape, modifierFlags: [])
+    }
 }
 #endif
