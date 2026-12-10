@@ -18,12 +18,12 @@ struct InkNoteView: View {
     @State private var annotationsNotice: String?
     @AppStorage(InkPickerTool.storageKey) private var storedTools = InkPickerTool.encode(InkPickerTool.defaults)
 
-    init(session: VaultSession, path: String, pdf: PDFPages? = nil) {
+    init(session: VaultSession, path: String, pdf: PDFPages? = nil, model: InkNoteModel? = nil) {
         self.session = session
         self.path = path
         self.pdf = pdf
         let notes = pdf == nil ? path : VaultSession.annotationsPath(for: path)
-        _model = State(initialValue: InkNoteModel(url: session.url(for: notes), location: session.location(for: notes)))
+        _model = State(initialValue: model ?? InkNoteModel(url: session.url(for: notes), location: session.location(for: notes)))
     }
 
     var body: some View {

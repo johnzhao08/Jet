@@ -92,14 +92,16 @@ private struct PDFFileView: View {
     private struct Snapshot {
         let identity: FileIdentity
         let pages: PDFPages?
+        let model: InkNoteModel?
     }
 
     var body: some View {
         let url = session.url(for: path)
         Group {
             if let snapshot, snapshot.identity.url == url {
-                if let pages = snapshot.pages {
-                    InkNoteView(session: session, path: path, pdf: pages)
+                if let pages = snapshot.pages, let model = snapshot.model {
+                    InkNoteView(session: session, path: path, pdf: pages, model: model)
+                        .id(snapshot.identity)
                 } else {
                     // Locked or damaged: Quick Look can still show it (and ask for a password).
                     FilePreview(url: url)
@@ -115,7 +117,14 @@ private struct PDFFileView: View {
     private func refresh(_ url: URL) {
         let identity = FileIdentity(url: url)
         guard snapshot?.identity != identity else { return }
-        snapshot = Snapshot(identity: identity, pages: PDFPages(url: url))
+        let pages = PDFPages(url: url)
+        // Keep the editing model through a PDF replacement so pending work survives the canvas rebuild.
+        var model = snapshot?.identity.url == url ? snapshot?.model : nil
+        if pages != nil, model == nil {
+            let notes = VaultSession.annotationsPath(for: path)
+            model = InkNoteModel(url: session.url(for: notes), location: session.location(for: notes))
+        }
+        snapshot = Snapshot(identity: identity, pages: pages, model: model)
     }
 }
 
