@@ -48,6 +48,16 @@ func checkPDFLinks(work: URL) throws {
         throw CocoaError(.fileReadCorruptFile)
     }
 
+    for cancellationCheck in [1, 2, 4] {
+        var checks = 0
+        let cancelled = PDFPages(url: url) {
+            checks += 1
+            return checks >= cancellationCheck
+        }
+        expect(cancelled == nil && checks == cancellationCheck,
+               "PDF loading stops at cancellation check \(cancellationCheck)")
+    }
+
     func corners(_ rect: CGRect) -> [CGPoint] {
         [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY),
          CGPoint(x: rect.maxX, y: rect.maxY), CGPoint(x: rect.minX, y: rect.maxY)]

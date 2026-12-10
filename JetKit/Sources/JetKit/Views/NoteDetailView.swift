@@ -87,7 +87,14 @@ private struct PDFFileView: View {
         }
         .task {
             guard !finishedLoading else { return }
-            let snapshot = await Task.detached(priority: .userInitiated) { PDFPages(url: url) }.value
+            let load = Task.detached(priority: .userInitiated) {
+                PDFPages(url: url, isCancelled: { Task.isCancelled })
+            }
+            let snapshot = await withTaskCancellationHandler {
+                await load.value
+            } onCancel: {
+                load.cancel()
+            }
             guard !Task.isCancelled else { return }
             pages = snapshot
             finishedLoading = true
