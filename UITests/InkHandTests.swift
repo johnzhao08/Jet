@@ -184,20 +184,26 @@ final class InkHandTests: XCTestCase {
     }
 
     func testOpenPDFKeepsSnapshotUntilReopened() throws {
-        try openPDF()
+        XCTAssertTrue(row("Root.md").waitForExistence(timeout: 15), app.debugDescription)
+        let root = testDirectory.appendingPathComponent("JetUITest-\(vault.uuidString)")
+        let file = root.appendingPathComponent("Pages.pdf")
+        try writePDF(to: file, pageCount: 3)
+        let pdfRow = row("Pages.pdf")
+        XCTAssertTrue(pdfRow.waitForExistence(timeout: 10), app.debugDescription)
+        pdfRow.click()
+        XCTAssertTrue(surface.waitForExistence(timeout: 10), app.debugDescription)
         waitForSettledPage()
         let originalRatio = surface.frame.height / surface.frame.width
         let replacement = testDirectory.appendingPathComponent("Replacement.pdf")
         try writePDF(to: replacement, pageCount: 1)
-        let root = testDirectory.appendingPathComponent("JetUITest-\(vault.uuidString)")
-        try Data(contentsOf: replacement).write(to: root.appendingPathComponent("Pages.pdf"), options: .atomic)
+        try Data(contentsOf: replacement).write(to: file, options: .atomic)
         try Data().write(to: root.appendingPathComponent("After.md"))
         XCTAssertTrue(row("After.md").waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertEqual(surface.frame.height / surface.frame.width, originalRatio, accuracy: 0.01)
 
         row("Root.md").click()
         XCTAssertTrue(surface.waitForNonExistence(timeout: 5))
-        row("Pages.pdf").click()
+        pdfRow.click()
         XCTAssertTrue(surface.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertLessThan(surface.frame.height / surface.frame.width, originalRatio / 2)
     }
