@@ -34,6 +34,8 @@ public struct JetApp: App {
         .defaultSize(width: 1180, height: 760)
         .commands {
             CommandGroup(after: .textEditing) {
+                FindCommands()
+                Divider()
                 Button("Word Count…") { model.session?.wordCountRequest += 1 }
                     .keyboardShortcut("c", modifiers: [.command, .shift])
             }
@@ -184,3 +186,30 @@ extension View {
         #endif
     }
 }
+
+#if os(macOS)
+/// Edit > Find, as in other Mac apps, for the Markdown note in the front window (it shows the find bar
+/// over the note). Off when the front window shows something else.
+/// ⌘E and ⇧⌘G are left to Read/Edit and Graph, which had them first.
+private struct FindCommands: View {
+    @FocusedValue(\.textFinder) private var finder
+
+    var body: some View {
+        Menu("Find") {
+            item("Find…", .showFindInterface, "f")
+            item("Find and Replace…", .showReplaceInterface, "f", [.command, .option])
+            item("Find Next", .nextMatch, "g")
+            item("Find Previous", .previousMatch)
+            item("Use Selection for Find", .setSearchString)
+                .disabled(finder?.hasSelection != true)
+        }
+    }
+
+    @ViewBuilder
+    private func item(_ title: String, _ action: NSTextFinder.Action, _ key: KeyEquivalent? = nil,
+                      _ modifiers: EventModifiers = .command) -> some View {
+        let button = Button(title) { finder?.perform(action) }.disabled(finder == nil)
+        if let key { button.keyboardShortcut(key, modifiers: modifiers) } else { button }
+    }
+}
+#endif

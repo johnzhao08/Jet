@@ -163,6 +163,9 @@ final class InkTextTests: XCTestCase {
 
     func testTextAndInkLiveTogetherOnAPage() {
         openNewHandwrittenNote()
+        // Pages open with the Hand; pick the pen to write.
+        XCTAssertTrue(element("ink-tool-pen").waitForExistence(timeout: 5), app.debugDescription)
+        element("ink-tool-pen").click()
         let window = app.windows.firstMatch
         window.coordinate(withNormalizedOffset: CGVector(dx: 0.64, dy: 0.6))
             .click(forDuration: 0.2, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.76, dy: 0.65)))

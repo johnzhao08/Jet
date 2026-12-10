@@ -22,6 +22,8 @@ struct MarkdownPadEditor: UIViewRepresentable {
         view.textContainerInset = UIEdgeInsets(top: 20, left: 16, bottom: 20, right: 16)
         view.smartQuotesType = .no
         view.smartDashesType = .no
+        // Command-F (or Find in the edit menu) finds in the note, with Replace.
+        view.isFindInteractionEnabled = true
         view.delegate = context.coordinator
         view.text = text
         context.coordinator.style(view)
