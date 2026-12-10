@@ -111,8 +111,12 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     /// position then (its clip view's bounds origin).
     private var pan: (start: NSPoint, origin: NSPoint)?
     private var pressedLink: PDFLink?
-    /// The secondary press owns the gesture until release, even before it becomes a pan.
-    private var rightDown: NSEvent?
+    private enum GestureOwner {
+        case primary
+        case secondary(NSEvent)
+    }
+
+    private var gestureOwner: GestureOwner?
 
     init(model: InkNoteModel, pdfPages: PDFPages? = nil) {
         self.model = model
@@ -473,13 +477,13 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        guard activeTool == nil, pan == nil, textDrag == nil else { return }
+        guard gestureOwner == nil else { return }
         // Held until it moves (a pan) or is released in place (the context menu, see `rightMouseUp`).
-        rightDown = event
+        gestureOwner = .secondary(event)
     }
 
     override func rightMouseDragged(with event: NSEvent) {
-        guard let down = rightDown else { return }
+        guard case .secondary(let down) = gestureOwner else { return }
         if pan == nil {
             guard movedSincePress(event, from: down.locationInWindow) else { return }
             beginPan(at: down.locationInWindow)
@@ -488,8 +492,8 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     override func rightMouseUp(with event: NSEvent) {
-        guard let down = rightDown else { return }
-        rightDown = nil
+        guard case .secondary(let down) = gestureOwner else { return }
+        gestureOwner = nil
         if pan == nil {
             super.rightMouseDown(with: down)
         } else {
@@ -528,7 +532,8 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     // MARK: Writing
 
     override func mouseDown(with event: NSEvent) {
-        guard rightDown == nil else { return }
+        guard gestureOwner == nil else { return }
+        gestureOwner = .primary
         reconcileGeneration(model.generation)
         let local = convert(event.locationInWindow, from: nil)
         if canFollowLink(event.modifierFlags), let pdfLinks {
@@ -584,7 +589,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard rightDown == nil else { return }
+        guard case .primary = gestureOwner else { return }
         reconcileGeneration(model.generation)
         if let pan {
             if pressedLink != nil {
@@ -625,7 +630,8 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard rightDown == nil else { return }
+        guard case .primary = gestureOwner else { return }
+        gestureOwner = nil
         if let pan {
             let link = pressedLink
             pressedLink = nil
