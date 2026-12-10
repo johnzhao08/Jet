@@ -101,9 +101,15 @@ struct InkNoteView: View {
                                     Label("Share with Annotations…", systemImage: "square.and.arrow.up")
                                 }
                             }
-                            ShareLink(item: session.url(for: path)) {
-                                Label(FileKind(path: path) == .pdf ? "Share Original PDF…" : "Share Original…",
-                                      systemImage: "doc")
+                            if let data = pdf.sourceData {
+                                ShareLink(item: OriginalPDF(data: data, name: (path as NSString).lastPathComponent),
+                                          preview: SharePreview((path as NSString).lastPathComponent)) {
+                                    Label("Share Original PDF…", systemImage: "doc")
+                                }
+                            } else {
+                                ShareLink(item: session.url(for: path)) {
+                                    Label("Share Original…", systemImage: "doc")
+                                }
                             }
                         } else {
                             Picker("Paper", selection: $model.paper) {
@@ -567,7 +573,7 @@ struct PDFPagesView: View {
                     if let writer {
                         // Spans the pages and the gaps between them; the first page starts one gap down the page.
                         InkSurface(writer: writer, scale: scale, origin: CGPoint(x: 0, y: PDFPages.gap),
-                                   dark: colorScheme == .dark)
+                                   dark: colorScheme == .dark, pdfPages: pages)
                             .frame(width: InkDocument.pageWidth * scale, height: (pages.height - 2 * PDFPages.gap) * scale)
                     }
                     #endif
@@ -583,6 +589,7 @@ struct PDFPagesView: View {
                 .padding(.horizontal, 16)
                 .frame(minWidth: geometry.size.width)
             }
+            .accessibilityIdentifier("pdf-scroll-area")
             .background(Color.gray.opacity(0.18))
             .onAppear { if geometry.size.width > 0 { zoomModel?.viewFits(fit) } }
             .onChange(of: fit) { _, fit in zoomModel?.viewFits(fit) }
@@ -708,5 +715,15 @@ struct AnnotatedPDF: Transferable {
             try data.write(to: url)
             return SentTransferredFile(url)
         }
+    }
+}
+
+private struct OriginalPDF: Transferable {
+    let data: Data
+    let name: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .pdf) { $0.data }
+            .suggestedFileName { $0.name }
     }
 }

@@ -164,6 +164,60 @@ func checkInkHand(work: URL) {
                 expect(rig.untouched && rig.model.surfaceTool == tool, "…and still nothing written, same tool (\(tool.label))")
             }
 
+            do {
+                let start = CGPoint(x: 100, y: 100)
+                let rig = PanRig(url: url, page: page, viewport: viewport, start: start, tool: .pen)
+                let from = rig.windowPoint(200, 150)
+                let to = rig.windowPoint(240, 170)
+                rig.surface.mouseDown(with: rig.event(.leftMouseDown, at: from))
+                rig.surface.rightMouseDown(with: rig.event(.rightMouseDown, at: from))
+                rig.surface.rightMouseDragged(with: rig.event(.rightMouseDragged, at: to))
+                rig.surface.mouseDragged(with: rig.event(.leftMouseDragged, at: to))
+                rig.surface.mouseUp(with: rig.event(.leftMouseUp, at: to))
+                rig.surface.rightMouseUp(with: rig.event(.rightMouseUp, at: to))
+                expect(rig.offset == start && rig.model.drawing.strokes.count == 1,
+                       "a right drag during a primary stroke neither pans nor loses the stroke")
+            }
+
+            do {
+                let start = CGPoint(x: 100, y: 100)
+                let rig = PanRig(url: url, page: page, viewport: viewport, start: start, tool: .pen)
+                let from = rig.windowPoint(200, 150)
+                let to = rig.windowPoint(240, 170)
+                let farther = rig.windowPoint(260, 180)
+                rig.surface.rightMouseDown(with: rig.event(.rightMouseDown, at: from))
+                rig.surface.rightMouseDragged(with: rig.event(.rightMouseDragged, at: to))
+                let panned = rig.offset
+                rig.surface.mouseDown(with: rig.event(.leftMouseDown, at: from))
+                rig.surface.mouseDragged(with: rig.event(.leftMouseDragged, at: farther))
+                rig.surface.mouseUp(with: rig.event(.leftMouseUp, at: farther))
+                expect(panned != start && rig.offset == panned && rig.untouched,
+                       "a primary drag during a secondary pan neither scrolls nor draws")
+                rig.surface.rightMouseDragged(with: rig.event(.rightMouseDragged, at: farther))
+                rig.surface.rightMouseUp(with: rig.event(.rightMouseUp, at: farther))
+                expect(rig.offset != panned && rig.untouched, "secondary panning continues after primary release")
+            }
+
+            do {
+                let start = CGPoint(x: 100, y: 100)
+                let rig = PanRig(url: url, page: page, viewport: viewport, start: start, tool: .text)
+                let from = rig.windowPoint(200, 150)
+                let to = rig.windowPoint(240, 170)
+                for opensEditor in [true, false] {
+                    rig.surface.mouseDown(with: rig.event(.leftMouseDown, at: from))
+                    expect(rig.surface.subviews.contains { $0 is NSTextView } == opensEditor,
+                           "the primary press \(opensEditor ? "opens" : "dismisses") the text editor")
+                    rig.surface.rightMouseDown(with: rig.event(.rightMouseDown, at: from))
+                    rig.surface.rightMouseDragged(with: rig.event(.rightMouseDragged, at: to))
+                    rig.surface.rightMouseUp(with: rig.event(.rightMouseUp, at: to))
+                    expect(rig.offset == start, "a right drag cannot pan while a primary text click is held")
+                    rig.surface.mouseUp(with: rig.event(.leftMouseUp, at: from))
+                }
+                rig.drag(.right, from: from, dx: -60, dy: -80)
+                expect(rig.offset == CGPoint(x: 160, y: 180) && rig.untouched,
+                       "the right button can pan after the primary text click is released")
+            }
+
             // The page's edges stop it, on each axis separately, and coming back from past an edge is exact.
             do {
                 let rig = PanRig(url: url, page: page, viewport: viewport, start: CGPoint(x: 100, y: 100), tool: .pen)

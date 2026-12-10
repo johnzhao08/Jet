@@ -28,12 +28,7 @@ struct NoteDetailView: View {
             case .text where fileSize < 4_000_000:
                 PlainTextView(session: session, path: path)
             case .pdf:
-                if let pdf = PDFPages(url: session.url(for: path)) {
-                    InkNoteView(session: session, path: path, pdf: pdf)
-                } else {
-                    // Locked or damaged: Quick Look can still show it (and ask for a password).
-                    FilePreview(url: session.url(for: path))
-                }
+                PDFFileView(session: session, path: path)
             case .image:
                 ImageFileView(session: session, path: path)
             case .text, .other:
@@ -69,6 +64,54 @@ struct NoteDetailView: View {
         .sheet(isPresented: $properties) { PropertyEditorView(session: session, path: path) }
         .navigationTitle(title)
         .inlineTitle()
+    }
+}
+
+private struct PDFFileView: View {
+    let session: VaultSession
+    let path: String
+    @State private var pages: PDFPages?
+    @State private var finishedLoading = false
+    @State private var showProgress = false
+
+    var body: some View {
+        let url = session.url(for: path)
+        Group {
+            if let pages {
+                InkNoteView(session: session, path: path, pdf: pages)
+            } else if finishedLoading {
+                // Locked or damaged: Quick Look can still show it (and ask for a password).
+                FilePreview(url: url)
+            } else {
+                Color.clear.overlay {
+                    if showProgress { ProgressView() }
+                }
+                .task {
+                    do {
+                        try await Task.sleep(for: .milliseconds(150))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled, !finishedLoading else { return }
+                    showProgress = true
+                }
+                .onDisappear { showProgress = false }
+            }
+        }
+        .task {
+            guard !finishedLoading else { return }
+            let load = Task.detached(priority: .userInitiated) {
+                PDFPages(url: url, isCancelled: { Task.isCancelled })
+            }
+            let snapshot = await withTaskCancellationHandler {
+                await load.value
+            } onCancel: {
+                load.cancel()
+            }
+            guard !Task.isCancelled else { return }
+            pages = snapshot
+            finishedLoading = true
+        }
     }
 }
 
