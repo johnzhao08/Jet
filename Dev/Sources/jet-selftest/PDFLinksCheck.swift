@@ -105,9 +105,16 @@ func checkPDFLinks(work: URL) throws {
     } else {
         expect(false, "an omitted PDF x keeps the specified halfway-down y")
     }
-    if case .page(1, let x, nil)? = links.link(at: firstPagePoint(260))?.target {
+    if case .page(let index, let x, nil)? = links.link(at: firstPagePoint(260))?.target {
         expect(x.map { abs($0 - pages.frames[1].midX) < 0.01 } == true,
                "rotating an omitted PDF x leaves the vertical scroll position unspecified")
+        let viewportTop = pages.frames[0].minY + 50
+        let target = pages.linkDestinationY(page: index, y: nil, viewportTop: viewportTop)
+        expect(index == 1 && target == pages.frames[1].minY + 50,
+               "a cross-page link with only x preserves the viewport offset on the destination page")
+        let clamped = pages.linkDestinationY(page: index, y: nil, viewportTop: pages.frames[0].maxY - 1)
+        expect(clamped.map { $0 >= pages.frames[1].minY && $0 < pages.frames[1].maxY } == true,
+               "a cross-page link clamps the viewport offset inside a shorter destination page")
     } else {
         expect(false, "rotating an omitted PDF x leaves the vertical scroll position unspecified")
     }

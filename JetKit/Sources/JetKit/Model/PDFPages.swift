@@ -86,6 +86,29 @@ public final class PDFPages: @unchecked Sendable {
         return rotation == 90 || rotation == 270 ? CGSize(width: box.height, height: box.width) : box.size
     }
 
+    func firstPage(endingAfter y: CGFloat) -> Int {
+        var lower = 0
+        var upper = count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if frames[middle].maxY <= y {
+                lower = middle + 1
+            } else {
+                upper = middle
+            }
+        }
+        return lower
+    }
+
+    func linkDestinationY(page index: Int, y: CGFloat?, viewportTop: CGFloat) -> CGFloat? {
+        guard frames.indices.contains(index) else { return nil }
+        if let y { return y }
+        let current = frames[min(firstPage(endingAfter: viewportTop), count - 1)]
+        let target = frames[index]
+        let offset = min(max(viewportTop - current.minY, 0), current.height)
+        return min(target.minY + offset, max(target.minY, target.maxY.nextDown))
+    }
+
     /// Maps PDF page coordinates into the stacked pages, with y pointing down.
     func pageTransform(_ index: Int) -> CGAffineTransform? {
         pageTransforms.indices.contains(index) ? pageTransforms[index] : nil

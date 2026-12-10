@@ -23,37 +23,23 @@ final class PDFLinks {
     }
 
     func link(at point: CGPoint) -> PDFLink? {
-        let index = firstPage(endingAfter: point.y)
+        let index = pages.firstPage(endingAfter: point.y)
         guard pages.frames.indices.contains(index), pages.frames[index].contains(point) else { return nil }
         load(index)
         return linksByPage[index]?.first { $0.rect.contains(point) }
     }
 
     func isLoading(at point: CGPoint) -> Bool {
-        let index = firstPage(endingAfter: point.y)
+        let index = pages.firstPage(endingAfter: point.y)
         return pending.contains(index) && pages.frames[index].contains(point)
     }
 
     func prefetch(from minY: CGFloat, through maxY: CGFloat) {
-        var index = firstPage(endingAfter: minY)
+        var index = pages.firstPage(endingAfter: minY)
         while index < pages.count, pages.frames[index].minY <= maxY {
             load(index)
             index += 1
         }
-    }
-
-    private func firstPage(endingAfter y: CGFloat) -> Int {
-        var lower = 0
-        var upper = pages.count
-        while lower < upper {
-            let middle = lower + (upper - lower) / 2
-            if pages.frames[middle].maxY <= y {
-                lower = middle + 1
-            } else {
-                upper = middle
-            }
-        }
-        return lower
     }
 
     private func load(_ index: Int) {
