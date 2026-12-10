@@ -28,13 +28,7 @@ struct NoteDetailView: View {
             case .text where fileSize < 4_000_000:
                 PlainTextView(session: session, path: path)
             case .pdf:
-                let _ = session.contentVersion  // Refresh the PDF snapshot after sync or an external file change.
-                if let pdf = PDFPages(url: session.url(for: path)) {
-                    InkNoteView(session: session, path: path, pdf: pdf)
-                } else {
-                    // Locked or damaged: Quick Look can still show it (and ask for a password).
-                    FilePreview(url: session.url(for: path))
-                }
+                PDFFileView(session: session, path: path)
             case .image:
                 ImageFileView(session: session, path: path)
             case .text, .other:
@@ -70,6 +64,58 @@ struct NoteDetailView: View {
         .sheet(isPresented: $properties) { PropertyEditorView(session: session, path: path) }
         .navigationTitle(title)
         .inlineTitle()
+    }
+}
+
+private struct PDFFileView: View {
+    let session: VaultSession
+    let path: String
+    @State private var snapshot: Snapshot?
+
+    private struct FileIdentity: Hashable {
+        let url: URL
+        let inode: UInt64?
+        let device: UInt64?
+        let modified: Date?
+        let size: UInt64?
+
+        init(url: URL) {
+            self.url = url
+            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+            inode = (attributes?[.systemFileNumber] as? NSNumber)?.uint64Value
+            device = (attributes?[.systemNumber] as? NSNumber)?.uint64Value
+            modified = attributes?[.modificationDate] as? Date
+            size = (attributes?[.size] as? NSNumber)?.uint64Value
+        }
+    }
+
+    private struct Snapshot {
+        let identity: FileIdentity
+        let pages: PDFPages?
+    }
+
+    var body: some View {
+        let url = session.url(for: path)
+        Group {
+            if let snapshot, snapshot.identity.url == url {
+                if let pages = snapshot.pages {
+                    InkNoteView(session: session, path: path, pdf: pages)
+                } else {
+                    // Locked or damaged: Quick Look can still show it (and ask for a password).
+                    FilePreview(url: url)
+                }
+            } else {
+                ProgressView()
+            }
+        }
+        .onChange(of: url, initial: true) { refresh(url) }
+        .onChange(of: session.contentVersion) { refresh(url) }
+    }
+
+    private func refresh(_ url: URL) {
+        let identity = FileIdentity(url: url)
+        guard snapshot?.identity != identity else { return }
+        snapshot = Snapshot(identity: identity, pages: PDFPages(url: url))
     }
 }
 
