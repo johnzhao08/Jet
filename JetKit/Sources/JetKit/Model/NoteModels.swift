@@ -285,7 +285,8 @@ public final class InkNoteModel: NoteEditor {
     public var mode: InkMode = .draw
 
     // The Mac's writing surface (mouse, trackpad or tablet). The toolbar sets these, the surface reads them.
-    public var surfaceTool: InkSurfaceTool = .pen
+    // Notes and PDFs open with the Hand, so a click or drag moves around instead of writing.
+    public var surfaceTool: InkSurfaceTool = .hand
     public var penSwatch: InkSwatch = .black
     public var highlighterSwatch: InkSwatch = .yellow
     public var thickness: InkThickness = .medium
