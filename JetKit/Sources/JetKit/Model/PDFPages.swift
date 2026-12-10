@@ -20,7 +20,7 @@ public final class PDFPages: @unchecked Sendable {
     public let height: CGFloat
 
     public convenience init?(url: URL) {
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+        guard let data = try? Data(contentsOf: url),
               let provider = CGDataProvider(data: data as CFData),
               let document = CGPDFDocument(provider) else { return nil }
         self.init(document: document, url: url, data: data)

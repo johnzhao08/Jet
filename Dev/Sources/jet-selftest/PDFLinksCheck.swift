@@ -63,11 +63,27 @@ func checkPDFLinks(work: URL) throws {
     expect(zip(pdfCorners.map { $0.applying(rotated) }, [rotatedFrame[0], rotatedFrame[3], rotatedFrame[2], rotatedFrame[1]]).allSatisfy { near($0, $1) },
            "the 90-degree PDF crop corners map to the page frame")
 
+    let inPlaceURL = work.appendingPathComponent("InPlaceLinks.pdf")
+    try FileManager.default.copyItem(at: url, to: inPlaceURL)
+    guard let inPlacePages = PDFPages(url: inPlaceURL) else { throw CocoaError(.fileReadCorruptFile) }
+
     let replacementWeb = URL(string: "https://example.org")!
     first.annotations.first { ($0.action as? PDFActionURL)?.url == web }?.action = PDFActionURL(url: replacementWeb)
     guard let replacement = document.dataRepresentation() else { throw CocoaError(.fileWriteUnknown) }
     try replacement.write(to: url, options: .atomic)
     guard let freshPages = PDFPages(url: url) else { throw CocoaError(.fileReadCorruptFile) }
+
+    document.removePage(at: 2)
+    guard let shorter = document.dataRepresentation() else { throw CocoaError(.fileWriteUnknown) }
+    do {
+        let handle = try FileHandle(forWritingTo: inPlaceURL)
+        defer { try? handle.close() }
+        try handle.write(contentsOf: shorter)
+        try handle.truncate(atOffset: UInt64(shorter.count))
+    }
+    expect(PDFPages(url: inPlaceURL)?.count == 2, "the in-place PDF rewrite has two pages")
+    expect(inPlacePages.count == 3 && inPlacePages.document.numberOfPages == 3,
+           "the open PDF snapshot keeps three pages after the in-place rewrite")
 
     func loadLinks(_ pages: PDFPages) -> PDFLinks {
         let links = PDFLinks(pages: pages)
@@ -147,6 +163,13 @@ func checkPDFLinks(work: URL) throws {
         expect(url == replacementWeb, "a fresh PDF snapshot follows the replacement file's link")
     } else {
         expect(false, "a fresh PDF snapshot follows the replacement file's link")
+    }
+    for (snapshot, expectedURL) in [(inPlacePages, web), (PDFPages(url: inPlaceURL), replacementWeb)] {
+        if let snapshot, case .web(let url)? = loadLinks(snapshot).link(at: firstPagePoint(110))?.target {
+            expect(url == expectedURL, "PDF links use the bytes captured when each in-place snapshot opened")
+        } else {
+            expect(false, "PDF links use the bytes captured when each in-place snapshot opened")
+        }
     }
     let rotatedHit = CGPoint(x: 70 * rotatedScale, y: pages.frames[1].minY + 30 * rotatedScale)
     if case .web(let url)? = links.link(at: rotatedHit)?.target {
