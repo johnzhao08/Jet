@@ -306,6 +306,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
             NSEvent.removeMonitor(monitor)
             pointerMonitor = nil
             tabletEraser = false
+            if pdfLinks != nil, activeTool != nil { model.finishUsingCanvasTool() }
         }
     }
 
@@ -569,6 +570,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         let point = sample(from: event)
         let chosen = effectiveTool
         activeTool = chosen
+        if pdfLinks != nil { model.isUsingCanvasTool = true }
         activeSwatch = swatch
         activeThickness = thickness
         drawingBefore = model.drawing
@@ -653,6 +655,9 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
             return
         }
         guard let finished = activeTool else { return }
+        defer {
+            if pdfLinks != nil { model.finishUsingCanvasTool() }
+        }
         let beforeGesture = drawingBefore
         let sameGeneration = strokeGeneration == model.generation
         activeTool = nil

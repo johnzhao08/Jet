@@ -71,6 +71,7 @@ private struct PDFFileView: View {
     let session: VaultSession
     let path: String
     @State private var snapshot: Snapshot?
+    @State private var refreshDeferred = false
 
     private struct FileIdentity: Hashable {
         let url: URL
@@ -112,11 +113,19 @@ private struct PDFFileView: View {
         }
         .onChange(of: url, initial: true) { refresh(url) }
         .onChange(of: session.contentVersion) { refresh(url) }
+        .onChange(of: snapshot?.model?.isUsingCanvasTool) { _, usingTool in
+            if usingTool == false, refreshDeferred { refresh(url) }
+        }
     }
 
     private func refresh(_ url: URL) {
         let identity = FileIdentity(url: url)
+        refreshDeferred = false
         guard snapshot?.identity != identity else { return }
+        if snapshot?.identity.url == url, snapshot?.model?.isUsingCanvasTool == true {
+            refreshDeferred = true
+            return
+        }
         let pages = PDFPages(url: url)
         // Keep the editing model through a PDF replacement so pending work survives the canvas rebuild.
         var model = snapshot?.identity.url == url ? snapshot?.model : nil
