@@ -170,7 +170,6 @@ func checkInkHand(work: URL) {
                 let from = rig.windowPoint(200, 150)
                 let to = rig.windowPoint(240, 170)
                 rig.surface.mouseDown(with: rig.event(.leftMouseDown, at: from))
-                rig.model.isUsingCanvasTool = true
                 rig.surface.rightMouseDown(with: rig.event(.rightMouseDown, at: from))
                 rig.surface.rightMouseDragged(with: rig.event(.rightMouseDragged, at: to))
                 rig.surface.mouseDragged(with: rig.event(.leftMouseDragged, at: to))
@@ -178,7 +177,25 @@ func checkInkHand(work: URL) {
                 rig.surface.rightMouseUp(with: rig.event(.rightMouseUp, at: to))
                 expect(rig.offset == start && rig.model.drawing.strokes.count == 1,
                        "a right drag during a primary stroke neither pans nor loses the stroke")
-                expect(!rig.model.isUsingCanvasTool, "primary mouse-up releases the canvas gesture deferral")
+            }
+
+            do {
+                let start = CGPoint(x: 100, y: 100)
+                let rig = PanRig(url: url, page: page, viewport: viewport, start: start, tool: .pen)
+                let from = rig.windowPoint(200, 150)
+                let to = rig.windowPoint(240, 170)
+                let farther = rig.windowPoint(260, 180)
+                rig.surface.rightMouseDown(with: rig.event(.rightMouseDown, at: from))
+                rig.surface.rightMouseDragged(with: rig.event(.rightMouseDragged, at: to))
+                let panned = rig.offset
+                rig.surface.mouseDown(with: rig.event(.leftMouseDown, at: from))
+                rig.surface.mouseDragged(with: rig.event(.leftMouseDragged, at: farther))
+                rig.surface.mouseUp(with: rig.event(.leftMouseUp, at: farther))
+                expect(panned != start && rig.offset == panned && rig.untouched,
+                       "a primary drag during a secondary pan neither scrolls nor draws")
+                rig.surface.rightMouseDragged(with: rig.event(.rightMouseDragged, at: farther))
+                rig.surface.rightMouseUp(with: rig.event(.rightMouseUp, at: farther))
+                expect(rig.offset != panned && rig.untouched, "secondary panning continues after primary release")
             }
 
             // The page's edges stop it, on each axis separately, and coming back from past an edge is exact.

@@ -183,27 +183,29 @@ final class InkHandTests: XCTestCase {
         pdf.closePDF()
     }
 
-    func testUndoSurvivesReplacingOpenPDF() throws {
-        try openPDF()
+    func testOpenPDFKeepsSnapshotUntilReopened() throws {
+        XCTAssertTrue(row("Root.md").waitForExistence(timeout: 15), app.debugDescription)
+        let root = testDirectory.appendingPathComponent("JetUITest-\(vault.uuidString)")
+        let file = root.appendingPathComponent("Pages.pdf")
+        try writePDF(to: file, pageCount: 3)
+        let pdfRow = row("Pages.pdf")
+        XCTAssertTrue(pdfRow.waitForExistence(timeout: 10), app.debugDescription)
+        pdfRow.click()
+        XCTAssertTrue(surface.waitForExistence(timeout: 10), app.debugDescription)
         waitForSettledPage()
-        penTool.click()
-        let start = pagePoint(dx: 0.4, dy: 0.4)
-        start.click(forDuration: 0.2, thenDragTo: start.withOffset(CGVector(dx: 80, dy: 20)))
-        let drawn = expectation(for: NSPredicate(format: "value BEGINSWITH %@", "1 stroke"), evaluatedWith: surface)
-        wait(for: [drawn], timeout: 8)
-
-        let originalHeight = surface.frame.height
+        let originalRatio = surface.frame.height / surface.frame.width
         let replacement = testDirectory.appendingPathComponent("Replacement.pdf")
         try writePDF(to: replacement, pageCount: 1)
-        let file = testDirectory.appendingPathComponent("JetUITest-\(vault.uuidString)/Pages.pdf")
         try Data(contentsOf: replacement).write(to: file, options: .atomic)
-        let swapped = expectation(for: NSPredicate { _, _ in
-            self.surface.frame.height > 0 && self.surface.frame.height < originalHeight / 2
-        }, evaluatedWith: nil)
-        wait(for: [swapped], timeout: 10)
+        try Data().write(to: root.appendingPathComponent("After.md"))
+        XCTAssertTrue(row("After.md").waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertEqual(surface.frame.height / surface.frame.width, originalRatio, accuracy: 0.01)
 
-        app.typeKey("z", modifierFlags: .command)
-        XCTAssertEqual(value(of: surface).components(separatedBy: ", ").first, "0 strokes")
+        row("Root.md").click()
+        XCTAssertTrue(surface.waitForNonExistence(timeout: 5))
+        pdfRow.click()
+        XCTAssertTrue(surface.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertLessThan(surface.frame.height / surface.frame.width, originalRatio / 2)
     }
 
     /// A tall PNG (it becomes one page four times as tall as it is wide).
