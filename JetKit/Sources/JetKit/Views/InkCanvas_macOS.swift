@@ -50,7 +50,7 @@ struct InkSurface: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> InkSurfaceView {
-        let view = InkSurfaceView(model: model)
+        let view = InkSurfaceView(model: model, pdfPages: pdfPages)
         model.undo = { [weak view] in view?.undoLast() }
         model.redo = { [weak view] in view?.redoLast() }
         model.textsEdited = { [weak view, weak model] before, name in
@@ -63,7 +63,7 @@ struct InkSurface: NSViewRepresentable {
 
     func updateNSView(_ view: InkSurfaceView, context: Context) {
         view.configure(scale: scale, origin: origin, tool: tool, swatch: swatch, thickness: thickness,
-                       dark: dark, generation: generation, editable: editable, pdfPages: pdfPages)
+                       dark: dark, generation: generation, editable: editable)
     }
 }
 
@@ -94,7 +94,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     /// True while a tablet's eraser end is near the surface.
     private var tabletEraser = false
     private var pointerMonitor: Any?
-    private var pdfLinks: PDFLinks?
+    private let pdfLinks: PDFLinks?
     private weak var observedPDFClip: NSClipView?
     /// Bumped to cancel a pending clean-up of the preview.
     private var previewToken = 0
@@ -114,9 +114,19 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     /// A right-button press that hasn't moved yet: moving makes it a pan, releasing it in place a right-click.
     private var rightDown: NSEvent?
 
-    init(model: InkNoteModel) {
+    init(model: InkNoteModel, pdfPages: PDFPages? = nil) {
         self.model = model
+        pdfLinks = pdfPages.flatMap { pages in
+            pages.url == nil ? nil : PDFLinks(pages: pages)
+        }
         super.init(frame: .zero)
+        pdfLinks?.didLoadPage = { [weak self] in
+            guard let self else { return }
+            self.refreshCursor()
+            #if DEBUG
+            NSAccessibility.post(element: self, notification: .valueChanged)
+            #endif
+        }
         layerContentsRedrawPolicy = .duringViewResize
         model.textDraftReloaded = { [weak self] draft in self?.textDraftReloaded(draft) }
         history.groupsByEvent = false
@@ -156,25 +166,12 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     // MARK: Configuration
 
     func configure(scale: CGFloat, origin: CGPoint, tool: InkSurfaceTool, swatch: InkSwatch,
-                   thickness: InkThickness, dark: Bool, generation: Int, editable: Bool = true, pdfPages: PDFPages? = nil) {
+                   thickness: InkThickness, dark: Bool, generation: Int, editable: Bool = true) {
         let scale = max(scale, 0.01)
         if !samples.isEmpty, scale != self.scale || origin != self.origin || dark != self.dark {
             needsDisplay = true
         }
         let toolChanged = tool != self.tool
-        let pdf = pdfPages.flatMap { $0.url == nil ? nil : $0 }
-        let pdfChanged = pdf !== pdfLinks?.pages
-        if pdfChanged {
-            pdfLinks = pdf.map { PDFLinks(pages: $0) }
-            pdfLinks?.didLoadPage = { [weak self] in
-                guard let self else { return }
-                self.refreshCursor()
-                #if DEBUG
-                NSAccessibility.post(element: self, notification: .valueChanged)
-                #endif
-            }
-            pressedLink = nil
-        }
         self.scale = scale
         self.origin = origin
         self.tool = tool
@@ -189,7 +186,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
             if tool != .text { endTextEditing() }
         }
         updatePDFPrefetch()
-        if toolChanged || pdfChanged { refreshCursor() }
+        if toolChanged { refreshCursor() }
         layoutTextEditor()
     }
 
@@ -281,16 +278,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         // Leaving the page (closing the note) keeps what was being typed.
-        if newWindow == nil {
-            endTextEditing()
-            if model.isUsingCanvasTool {
-                activeTool = nil
-                drawingBefore = nil
-                strokeGeneration = nil
-                clearPreview()
-                model.finishUsingCanvasTool()
-            }
-        }
+        if newWindow == nil { endTextEditing() }
         super.viewWillMove(toWindow: newWindow)
     }
 
@@ -583,7 +571,6 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         let chosen = effectiveTool
         rightDown = nil
         activeTool = chosen
-        if pdfLinks != nil { model.isUsingCanvasTool = true }
         activeSwatch = swatch
         activeThickness = thickness
         drawingBefore = model.drawing
@@ -640,9 +627,6 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
-        defer {
-            if model.isUsingCanvasTool { model.finishUsingCanvasTool() }
-        }
         if let pan {
             let link = pressedLink
             pressedLink = nil
