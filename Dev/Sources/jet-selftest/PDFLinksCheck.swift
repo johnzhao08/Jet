@@ -138,13 +138,19 @@ func checkPDFLinks(work: URL) throws {
     if case .page(let index, let x, nil)? = links.link(at: firstPagePoint(260))?.target {
         expect(x.map { abs($0 - pages.frames[1].midX) < 0.01 } == true,
                "rotating an omitted PDF x leaves the vertical scroll position unspecified")
+        let zoom: CGFloat = 2
+        let viewportHeight = 400 / zoom
         let viewportTop = pages.frames[0].minY + 50
-        let target = pages.linkDestinationY(page: index, y: nil, viewportTop: viewportTop)
+        let target = pages.linkDestinationY(page: index, y: nil, viewportTop: viewportTop, viewportHeight: viewportHeight)
         expect(index == 1 && target == pages.frames[1].minY + 50,
                "a cross-page link with only x preserves the viewport offset on the destination page")
-        let clamped = pages.linkDestinationY(page: index, y: nil, viewportTop: pages.frames[0].maxY - 1)
-        expect(clamped.map { $0 >= pages.frames[1].minY && $0 < pages.frames[1].maxY } == true,
-               "a cross-page link clamps the viewport offset inside a shorter destination page")
+        let clamped = pages.linkDestinationY(page: index, y: nil, viewportTop: pages.frames[0].maxY - 1,
+                                             viewportHeight: viewportHeight)
+        expect(clamped.map { abs(pages.frames[1].maxY - $0 - viewportHeight) < 0.01 } == true,
+               "a partial link to a shorter page fills the viewport at 2x zoom")
+        let tallViewport = pages.frames[1].height + 50
+        let top = pages.linkDestinationY(page: index, y: nil, viewportTop: viewportTop, viewportHeight: tallViewport)
+        expect(top == pages.frames[1].minY, "a short destination page is fully visible in a taller viewport")
     } else {
         expect(false, "rotating an omitted PDF x leaves the vertical scroll position unspecified")
     }

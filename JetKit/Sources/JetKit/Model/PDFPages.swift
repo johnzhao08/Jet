@@ -102,13 +102,13 @@ public final class PDFPages: @unchecked Sendable {
         return lower
     }
 
-    func linkDestinationY(page index: Int, y: CGFloat?, viewportTop: CGFloat) -> CGFloat? {
+    func linkDestinationY(page index: Int, y: CGFloat?, viewportTop: CGFloat, viewportHeight: CGFloat) -> CGFloat? {
         guard frames.indices.contains(index) else { return nil }
         if let y { return y }
         let current = frames[min(firstPage(endingAfter: viewportTop), count - 1)]
         let target = frames[index]
         let offset = min(max(viewportTop - current.minY, 0), current.height)
-        return min(target.minY + offset, max(target.minY, target.maxY.nextDown))
+        return target.minY + min(offset, max(0, target.height - viewportHeight))
     }
 
     /// Maps PDF page coordinates into the stacked pages, with y pointing down.

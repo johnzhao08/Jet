@@ -425,10 +425,11 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
             NSWorkspace.shared.open(url)
         case .page(let index, let x, let y):
             let viewportTop = origin.y + visibleRect.minY / scale
-            guard let scrollView = enclosingScrollView,
-                  let targetY = pdfLinks?.pages.linkDestinationY(page: index, y: y, viewportTop: viewportTop)
-            else { return }
+            guard let scrollView = enclosingScrollView else { return }
             let clip = scrollView.contentView
+            guard let targetY = pdfLinks?.pages.linkDestinationY(page: index, y: y, viewportTop: viewportTop,
+                                                                viewportHeight: clip.bounds.height / scale)
+            else { return }
             let local = CGPoint(x: ((x ?? origin.x) - origin.x) * scale,
                                 y: (targetY - origin.y) * scale)
             let location = clip.convert(local, from: self)
