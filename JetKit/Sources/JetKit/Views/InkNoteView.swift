@@ -101,10 +101,23 @@ struct InkNoteView: View {
                                     Label("Share with Annotations…", systemImage: "square.and.arrow.up")
                                 }
                             }
+                            #if os(iOS)
+                            if let data = pdf.sourceData {
+                                ShareLink(item: OriginalPDF(data: data, name: (path as NSString).lastPathComponent),
+                                          preview: SharePreview((path as NSString).lastPathComponent)) {
+                                    Label("Share Original PDF…", systemImage: "doc")
+                                }
+                            } else {
+                                ShareLink(item: session.url(for: path)) {
+                                    Label("Share Original…", systemImage: "doc")
+                                }
+                            }
+                            #else
                             ShareLink(item: session.url(for: path)) {
                                 Label(FileKind(path: path) == .pdf ? "Share Original PDF…" : "Share Original…",
                                       systemImage: "doc")
                             }
+                            #endif
                         } else {
                             Picker("Paper", selection: $model.paper) {
                                 ForEach(PaperStyle.allCases) { style in
@@ -710,3 +723,16 @@ struct AnnotatedPDF: Transferable {
         }
     }
 }
+
+
+#if os(iOS)
+private struct OriginalPDF: Transferable {
+    let data: Data
+    let name: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .pdf) { $0.data }
+            .suggestedFileName { $0.name }
+    }
+}
+#endif

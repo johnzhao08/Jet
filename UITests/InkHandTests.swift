@@ -154,18 +154,7 @@ final class InkHandTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
         let file = folder.appendingPathComponent("Pages.pdf")
-        var page = pdfPageBounds
-        let pdf = try XCTUnwrap(CGContext(file as CFURL, mediaBox: &page, nil))
-        for index in 0..<3 {
-            pdf.beginPDFPage(nil)
-            if withLink, index == 0 {
-                pdf.setDestination("second" as CFString, for: pdfLinkBounds)
-            } else if withLink, index == 1 {
-                pdf.addDestination("second" as CFString, at: CGPoint(x: page.minX, y: page.maxY))
-            }
-            pdf.endPDFPage()
-        }
-        pdf.closePDF()
+        try writePDF(to: file, pageCount: 3, withLink: withLink)
         if readOnly {
             let root = testDirectory.appendingPathComponent("JetUITest-\(vault.uuidString)")
             try Data(#"{"version":999}"#.utf8).write(to: root.appendingPathComponent(".Pages.pdf.ink"))
@@ -177,6 +166,44 @@ final class InkHandTests: XCTestCase {
         } else {
             openFromOutside(file, as: "Pages.pdf")
         }
+    }
+
+    private func writePDF(to file: URL, pageCount: Int, withLink: Bool = false) throws {
+        var page = pdfPageBounds
+        let pdf = try XCTUnwrap(CGContext(file as CFURL, mediaBox: &page, nil))
+        for index in 0..<pageCount {
+            pdf.beginPDFPage(nil)
+            if withLink, index == 0 {
+                pdf.setDestination("second" as CFString, for: pdfLinkBounds)
+            } else if withLink, index == 1 {
+                pdf.addDestination("second" as CFString, at: CGPoint(x: page.minX, y: page.maxY))
+            }
+            pdf.endPDFPage()
+        }
+        pdf.closePDF()
+    }
+
+    func testUndoSurvivesReplacingOpenPDF() throws {
+        try openPDF()
+        waitForSettledPage()
+        penTool.click()
+        let start = pagePoint(dx: 0.4, dy: 0.4)
+        start.click(forDuration: 0.2, thenDragTo: start.withOffset(CGVector(dx: 80, dy: 20)))
+        let drawn = expectation(for: NSPredicate(format: "value BEGINSWITH %@", "1 stroke"), evaluatedWith: surface)
+        wait(for: [drawn], timeout: 8)
+
+        let originalHeight = surface.frame.height
+        let replacement = testDirectory.appendingPathComponent("Replacement.pdf")
+        try writePDF(to: replacement, pageCount: 1)
+        let file = testDirectory.appendingPathComponent("JetUITest-\(vault.uuidString)/Pages.pdf")
+        try Data(contentsOf: replacement).write(to: file, options: .atomic)
+        let swapped = expectation(for: NSPredicate { _, _ in
+            self.surface.frame.height > 0 && self.surface.frame.height < originalHeight / 2
+        }, evaluatedWith: nil)
+        wait(for: [swapped], timeout: 10)
+
+        app.typeKey("z", modifierFlags: .command)
+        XCTAssertEqual(value(of: surface).components(separatedBy: ", ").first, "0 strokes")
     }
 
     /// A tall PNG (it becomes one page four times as tall as it is wide).

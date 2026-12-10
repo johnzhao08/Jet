@@ -102,7 +102,6 @@ private struct PDFFileView: View {
             if let snapshot, snapshot.identity.url == url {
                 if let pages = snapshot.pages, let model = snapshot.model {
                     InkNoteView(session: session, path: path, pdf: pages, model: model)
-                        .id(snapshot.identity)
                 } else {
                     // Locked or damaged: Quick Look can still show it (and ask for a password).
                     FilePreview(url: url)
@@ -113,12 +112,18 @@ private struct PDFFileView: View {
         }
         .onChange(of: url, initial: true) { refresh(url) }
         .onChange(of: session.contentVersion) { refresh(url) }
+        #if os(macOS)
         .onChange(of: snapshot?.model?.isUsingCanvasTool) { _, usingTool in
             if usingTool == false, refreshDeferred { refresh(url) }
         }
+        #endif
     }
 
     private func refresh(_ url: URL) {
+        #if os(iOS)
+        // PencilKit installs the PDF at creation. Keep sharing and rendering on that snapshot.
+        if snapshot?.identity.url == url, snapshot?.pages != nil { return }
+        #endif
         let identity = FileIdentity(url: url)
         refreshDeferred = false
         guard snapshot?.identity != identity else { return }
@@ -127,7 +132,6 @@ private struct PDFFileView: View {
             return
         }
         let pages = PDFPages(url: url)
-        // Keep the editing model through a PDF replacement so pending work survives the canvas rebuild.
         var model = snapshot?.identity.url == url ? snapshot?.model : nil
         if pages != nil, model == nil {
             let notes = VaultSession.annotationsPath(for: path)

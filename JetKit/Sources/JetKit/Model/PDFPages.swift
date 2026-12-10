@@ -12,6 +12,7 @@ public final class PDFPages: @unchecked Sendable {
     public static let gap: CGFloat = 24
 
     public let url: URL?
+    let sourceData: Data?
     private let pdfKit: PDFKitSnapshot
     private let pageTransforms: [CGAffineTransform?]
     public let document: CGPDFDocument
@@ -53,6 +54,7 @@ public final class PDFPages: @unchecked Sendable {
     init?(document: CGPDFDocument, url: URL? = nil, data: Data? = nil) {
         guard document.numberOfPages > 0, !document.isEncrypted || document.isUnlocked else { return nil }
         self.url = url
+        sourceData = data
         pdfKit = PDFKitSnapshot(data: data)
         self.document = document
         var frames: [CGRect] = []
