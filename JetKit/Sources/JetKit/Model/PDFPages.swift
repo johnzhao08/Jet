@@ -10,6 +10,7 @@ import PencilKit
 public final class PDFPages: @unchecked Sendable {
     public static let gap: CGFloat = 24
 
+    public let url: URL?
     public let document: CGPDFDocument
     /// Each page's place, in page points.
     public let frames: [CGRect]
@@ -17,7 +18,7 @@ public final class PDFPages: @unchecked Sendable {
 
     public convenience init?(url: URL) {
         guard let document = CGPDFDocument(url as CFURL) else { return nil }
-        self.init(document: document)
+        self.init(document: document, url: url)
     }
 
     /// An image file as a single page, so pictures and ink can go on top of it the way they do on a PDF,
@@ -44,8 +45,9 @@ public final class PDFPages: @unchecked Sendable {
         self.init(document: document)
     }
 
-    init?(document: CGPDFDocument) {
+    init?(document: CGPDFDocument, url: URL? = nil) {
         guard document.numberOfPages > 0, !document.isEncrypted || document.isUnlocked else { return nil }
+        self.url = url
         self.document = document
         var frames: [CGRect] = []
         var y = Self.gap
@@ -71,30 +73,42 @@ public final class PDFPages: @unchecked Sendable {
         return rotation == 90 || rotation == 270 ? CGSize(width: box.height, height: box.width) : box.size
     }
 
-    /// Fits `page` at the top left of `rect` in a context with y pointing up.
-    public static func draw(_ page: CGPDFPage, in context: CGContext, rect: CGRect) {
+    /// Maps PDF page coordinates into the stacked pages, with y pointing down.
+    func pageTransform(_ index: Int) -> CGAffineTransform? {
+        guard frames.indices.contains(index), let page = page(index) else { return nil }
+        let frame = frames[index]
+        let rect = CGRect(origin: .zero, size: frame.size)
+        let flip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: frame.minX, ty: frame.maxY)
+        return Self.drawingTransform(page, in: rect)?.concatenating(flip)
+    }
+
+    private static func drawingTransform(_ page: CGPDFPage, in rect: CGRect) -> CGAffineTransform? {
         let box = page.getBoxRect(.cropBox)
         let rotation = ((page.rotationAngle % 360) + 360) % 360
         let size = displaySize(of: page)
-        guard size.width > 0, size.height > 0 else { return }
+        guard size.width > 0, size.height > 0 else { return nil }
         let scale = min(rect.width / size.width, rect.height / size.height)
-        context.saveGState()
-        context.translateBy(x: rect.minX, y: rect.maxY - size.height * scale)
-        context.scaleBy(x: scale, y: scale)
+        var transform = CGAffineTransform(translationX: rect.minX, y: rect.maxY - size.height * scale)
+            .scaledBy(x: scale, y: scale)
         switch rotation {
         case 90:
-            context.translateBy(x: 0, y: box.width)
-            context.rotate(by: -.pi / 2)
+            transform = transform.translatedBy(x: 0, y: box.width).rotated(by: -.pi / 2)
         case 180:
-            context.translateBy(x: box.width, y: box.height)
-            context.rotate(by: .pi)
+            transform = transform.translatedBy(x: box.width, y: box.height).rotated(by: .pi)
         case 270:
-            context.translateBy(x: box.height, y: 0)
-            context.rotate(by: .pi / 2)
+            transform = transform.translatedBy(x: box.height, y: 0).rotated(by: .pi / 2)
         default:
             break
         }
-        context.translateBy(x: -box.minX, y: -box.minY)
+        return transform.translatedBy(x: -box.minX, y: -box.minY)
+    }
+
+    /// Fits `page` at the top left of `rect` in a context with y pointing up.
+    public static func draw(_ page: CGPDFPage, in context: CGContext, rect: CGRect) {
+        guard let transform = drawingTransform(page, in: rect) else { return }
+        let box = page.getBoxRect(.cropBox)
+        context.saveGState()
+        context.concatenate(transform)
         context.clip(to: box)
         context.interpolationQuality = .high
         context.drawPDFPage(page)

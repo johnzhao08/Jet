@@ -138,15 +138,20 @@ final class InkHandTests: XCTestCase {
     }
 
     /// A three-page PDF, imported with "Open With", so there is page below the window.
-    private func openPDF() throws {
+    private func openPDF(withLink: Bool = false) throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
         let file = folder.appendingPathComponent("Pages.pdf")
         var page = CGRect(x: 0, y: 0, width: 612, height: 792)
         let pdf = try XCTUnwrap(CGContext(file as CFURL, mediaBox: &page, nil))
-        for _ in 0..<3 {
+        for index in 0..<3 {
             pdf.beginPDFPage(nil)
+            if withLink, index == 0 {
+                pdf.setDestination("second" as CFString, for: CGRect(x: 0, y: 400, width: 612, height: 392))
+            } else if withLink, index == 1 {
+                pdf.addDestination("second" as CFString, at: CGPoint(x: 0, y: 792))
+            }
             pdf.endPDFPage()
         }
         pdf.closePDF()
@@ -226,6 +231,18 @@ final class InkHandTests: XCTestCase {
     func testHandToolPansPDFWithoutDrawing() throws {
         try openPDF()
         handDrag(on: "PDF")
+    }
+
+    func testHandToolFollowsPDFLink() throws {
+        try openPDF(withLink: true)
+        selectHand()
+        waitForSettledPage()
+        let before = pageOffsetY
+        let pageHeight = surface.frame.width * 792 / 612
+        pagePoint(dy: 0.2).click()
+        // The window's scroll insets and page gaps are also part of the measured displacement.
+        assertPanned(from: before, by: pageHeight * 0.9, "The link jumps from the first page to the second")
+        XCTAssertLessThan(before - pageOffsetY, pageHeight * 1.15, "The jump stops near the top of the second page")
     }
 
     func testHandToolPansImageWithoutDrawing() throws {

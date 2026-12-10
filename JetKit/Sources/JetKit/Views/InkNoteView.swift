@@ -567,7 +567,7 @@ struct PDFPagesView: View {
                     if let writer {
                         // Spans the pages and the gaps between them; the first page starts one gap down the page.
                         InkSurface(writer: writer, scale: scale, origin: CGPoint(x: 0, y: PDFPages.gap),
-                                   dark: colorScheme == .dark)
+                                   dark: colorScheme == .dark, pdfPages: pages)
                             .frame(width: InkDocument.pageWidth * scale, height: (pages.height - 2 * PDFPages.gap) * scale)
                     }
                     #endif

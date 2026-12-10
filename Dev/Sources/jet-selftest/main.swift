@@ -632,6 +632,13 @@ do {
     print("  FAIL  threw: \(error.localizedDescription)")
 }
 
+do {
+    try MainActor.assumeIsolated { try checkPDFLinks(work: work) }
+} catch {
+    failures += 1
+    print("  FAIL  PDF links fixture: \(error.localizedDescription)")
+}
+
 print("14. Opening and importing files from elsewhere")
 do {
     let vault = work.appendingPathComponent("drops")
