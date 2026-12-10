@@ -38,7 +38,7 @@ final class PDFFindTests: XCTestCase {
         ))
         for _ in 0..<2 {
             pdf.beginPDFPage(nil)
-            pdf.textPosition = CGPoint(x: 72, y: 680)
+            pdf.textPosition = CGPoint(x: 72, y: 768)
             CTLineDraw(line, pdf)
             pdf.endPDFPage()
         }
@@ -60,20 +60,32 @@ final class PDFFindTests: XCTestCase {
         XCTAssertTrue(field.waitForExistence(timeout: 5), app.debugDescription)
         app.typeText("papaya")
         checkCount("1 of 2")
+        let viewport = window.descendants(matching: .any)["pdf-scroll-area"].firstMatch
+        XCTAssertTrue(viewport.exists, app.debugDescription)
         let firstPageY = surface.frame.minY
-        app.typeKey("g", modifierFlags: .command)
+        let matchY = firstPageY + 18 * surface.frame.width / page.width
+        XCTAssertGreaterThanOrEqual(matchY, viewport.frame.minY)
+        XCTAssertLessThan(matchY, viewport.frame.maxY)
+        app.typeKey(.return, modifierFlags: [.shift])
         checkCount("2 of 2")
         let scrolled = NSPredicate { _, _ in surface.frame.minY < firstPageY - 40 }
         wait(for: [expectation(for: scrolled, evaluatedWith: nil)], timeout: 5)
-        app.typeKey(.return, modifierFlags: [.shift])
-        checkCount("1 of 2")
         app.typeKey(.return, modifierFlags: [])
+        checkCount("1 of 2")
+
+        window.descendants(matching: .any)["ink-tool-hand"].firstMatch.click()
+        viewport.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).click()
+        let focused = NSPredicate(format: "value CONTAINS %@", ", keyboard focused")
+        wait(for: [expectation(for: focused, evaluatedWith: surface)], timeout: 5)
+        app.typeKey("g", modifierFlags: .command)
         checkCount("2 of 2")
         app.typeKey("f", modifierFlags: .command)
         app.typeText("mango")
+        XCTAssertEqual(field.value as? String, "mango")
         checkCount("No results")
         app.typeKey(.escape, modifierFlags: [])
         wait(for: [expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: field)], timeout: 5)
+        wait(for: [expectation(for: focused, evaluatedWith: surface)], timeout: 5)
     }
 }
 #endif

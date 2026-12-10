@@ -1,89 +1,105 @@
 #if os(macOS)
-import Combine
 import PDFKit
 
 struct PDFSearchResults {
-    let matches: [[CGRect]]
+    struct PageMatches {
+        let firstIndex: Int
+        let rects: [[CGRect]]
+    }
+
+    private(set) var byPage: [Int: PageMatches] = [:]
+    private var locations: [CGRect] = []
     private(set) var index = 0
 
-    init(matches: [[CGRect]] = []) { self.matches = matches }
+    var count: Int { locations.count }
+    var current: CGRect? { locations.isEmpty ? nil : locations[index] }
 
-    var current: CGRect? { matches.isEmpty ? nil : matches[index].first }
+    mutating func append(_ rects: [[CGRect]], on page: Int) {
+        guard !rects.isEmpty else { return }
+        byPage[page] = PageMatches(firstIndex: count, rects: rects)
+        locations.append(contentsOf: rects.compactMap(\.first))
+    }
 
     mutating func move(_ step: Int) {
-        guard !matches.isEmpty else { return }
-        index = (index + step + matches.count) % matches.count
+        guard count > 0 else { return }
+        index = (index + step + count) % count
     }
 }
 
-/// PDFKit searches asynchronously. Publish the result together so the count and cursor stay in sync.
 @MainActor
 @Observable
 final class PDFSearch {
-    static let options: NSString.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+    nonisolated static let options: NSString.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
 
     private(set) var pages: PDFPages?
     private(set) var results = PDFSearchResults()
     private(set) var searching = false
     private(set) var revealRequest = 0
-    @ObservationIgnored private var document: PDFDocument?
-    @ObservationIgnored private var observers: [AnyCancellable] = []
-    @ObservationIgnored private var pending: [[CGRect]] = []
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var task: Task<Void, Never>?
 
     func start(_ query: String, in pages: PDFPages) {
         clear()
         self.pages = pages
-        guard !query.isEmpty, let url = pages.url, let document = PDFDocument(url: url),
-              document.pageCount == pages.count else { return }
-        self.document = document
+        guard !query.isEmpty, pages.url != nil else { return }
         searching = true
-        let notifications = NotificationCenter.default
-        observers = [
-            notifications.publisher(for: .PDFDocumentDidFindMatch, object: document)
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] notification in
-                    guard let self, self.document === notification.object as? PDFDocument,
-                          let selection = notification.userInfo?[PDFDocumentFoundSelectionKey] as? PDFSelection else { return }
-                    let rects = Self.rects(for: selection, in: pages, document: document)
-                    if !rects.isEmpty { self.pending.append(rects) }
-                },
-            notifications.publisher(for: .PDFDocumentDidEndFind, object: document)
-                .receive(on: DispatchQueue.main)
-                .sink { [weak self] notification in
-                    guard let self, self.document === notification.object as? PDFDocument else { return }
-                    self.results = PDFSearchResults(matches: self.pending)
-                    self.revealRequest += 1
-                    self.pending = []
-                    self.searching = false
-                },
-        ]
-        document.beginFindString(query, withOptions: Self.options)
+        let generation = self.generation
+        task = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(200))
+            for index in pages.frames.indices {
+                guard !Task.isCancelled else { return }
+                // Submit one page at a time so link prefetch can run between pages.
+                let rects = await withCheckedContinuation { continuation in
+                    pages.withDocument { document in
+                        let rects = document?.page(at: index).map {
+                            Self.matches(query, on: $0, index: index, in: pages)
+                        } ?? []
+                        continuation.resume(returning: rects)
+                    }
+                }
+                guard let self, self.pages === pages, self.generation == generation else { return }
+                let shouldReveal = self.results.count == 0 && !rects.isEmpty
+                self.results.append(rects, on: index)
+                if shouldReveal { self.revealRequest += 1 }
+            }
+            self?.searching = false
+        }
     }
 
     func clear() {
-        observers.removeAll()
-        document?.cancelFindString()
-        document = nil
+        generation += 1
+        task?.cancel()
+        task = nil
         pages = nil
-        pending = []
         results = PDFSearchResults()
         searching = false
     }
 
     func move(_ step: Int) {
+        guard results.count > 0 else { return }
         results.move(step)
         revealRequest += 1
     }
 
-    static func rects(for selection: PDFSelection, in pages: PDFPages, document: PDFDocument) -> [CGRect] {
-        selection.selectionsByLine().flatMap { line in
-            line.pages.compactMap { page in
-                let index = document.index(for: page)
-                guard let transform = pages.pageTransform(index) else { return nil }
-                let rect = line.bounds(for: page).applying(transform).intersection(pages.frames[index])
-                return rect.isEmpty ? nil : rect
+    nonisolated private static func matches(_ query: String, on page: PDFPage, index: Int,
+                                             in pages: PDFPages) -> [[CGRect]] {
+        guard let text = page.string as NSString?, let transform = pages.pageTransform(index) else { return [] }
+        var remaining = NSRange(location: 0, length: text.length)
+        var matches: [[CGRect]] = []
+        while remaining.length > 0 {
+            let range = text.range(of: query, options: options, range: remaining)
+            guard range.location != NSNotFound, range.length > 0 else { break }
+            if let selection = page.selection(for: range) {
+                let rects = selection.selectionsByLine().compactMap { line -> CGRect? in
+                    let rect = line.bounds(for: page).applying(transform).intersection(pages.frames[index])
+                    return rect.isEmpty ? nil : rect
+                }
+                if !rects.isEmpty { matches.append(rects) }
             }
+            let end = NSMaxRange(range)
+            remaining = NSRange(location: end, length: text.length - end)
         }
+        return matches
     }
 }
 #endif

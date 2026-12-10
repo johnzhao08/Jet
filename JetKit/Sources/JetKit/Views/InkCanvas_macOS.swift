@@ -71,7 +71,7 @@ struct InkSurface: NSViewRepresentable {
     func updateNSView(_ view: InkSurfaceView, context: Context) {
         view.configure(scale: scale, origin: origin, tool: tool, swatch: swatch, thickness: thickness,
                        dark: dark, generation: generation, editable: editable, pdfPages: pdfPages)
-        view.closeFind = closeFind
+        view.updateFindClose(closeFind)
         view.revealFindRect(findRect, request: findRequest)
     }
 }
@@ -106,7 +106,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     private var pdfLinks: PDFLinks?
     private var findRect: CGRect?
     private var findRequest = 0
-    var closeFind: (() -> Void)?
+    private var closeFind: (() -> Void)?
     private weak var observedPDFClip: NSClipView?
     /// Bumped to cancel a pending clean-up of the preview.
     private var previewToken = 0
@@ -152,6 +152,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         if texts > 0 { value += texts == 1 ? ", 1 text box" : ", \(texts) text boxes" }
         #if DEBUG
         if let pdfLinks {
+            if pdfLinks.pages.url != nil, window?.firstResponder === self { value += ", keyboard focused" }
             let page = pdfLinks.pages.firstPage(endingAfter: origin.y + visibleRect.minY / scale)
             if pdfLinks.isPageLoaded(page) { value += ", links ready for page \(page + 1)" }
         }
@@ -462,6 +463,17 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         }
     }
 
+    func updateFindClose(_ close: (() -> Void)?) {
+        let didClose = closeFind != nil && close == nil
+        closeFind = close
+        if didClose {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.closeFind == nil else { return }
+                self.window?.makeFirstResponder(self)
+            }
+        }
+    }
+
     func revealFindRect(_ rect: CGRect?, request: Int) {
         guard rect != findRect || request != findRequest else { return }
         findRect = rect
@@ -475,11 +487,8 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
                 .applying(CGAffineTransform(scaleX: self.scale, y: self.scale))
             let match = clip.convert(local, from: self)
             var proposed = clip.bounds
-            let coveredTop = min(PDFFindBar.height, proposed.height / 2)
-            let visibleTop = proposed.minY + (clip.isFlipped ? coveredTop : 0)
-            let visibleBottom = proposed.maxY - (clip.isFlipped ? 0 : coveredTop)
-            if match.minY < visibleTop || match.maxY > visibleBottom {
-                proposed.origin.y = match.midY - proposed.height / 2 + (clip.isFlipped ? -coveredTop : coveredTop) / 2
+            if match.minY < proposed.minY || match.maxY > proposed.maxY {
+                proposed.origin.y = match.midY - proposed.height / 2
             }
             if match.minX < proposed.minX || match.maxX > proposed.maxX {
                 proposed.origin.x = match.midX - proposed.width / 2

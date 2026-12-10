@@ -10,10 +10,12 @@ struct PDFFindBar: View {
     static let height: CGFloat = 44
 
     private var status: String {
-        if search.searching { return "Searching…" }
         let results = search.results
-        if results.matches.isEmpty { return query.isEmpty ? "" : "No results" }
-        return "\(results.index + 1) of \(results.matches.count)"
+        if results.count == 0 {
+            if search.searching { return "Searching…" }
+            return query.isEmpty ? "" : "No results"
+        }
+        return "\(results.index + 1) of \(results.count)"
     }
 
     var body: some View {
@@ -29,7 +31,7 @@ struct PDFFindBar: View {
                 Button { search.move(1) } label: { Image(systemName: "chevron.down") }
                     .accessibilityLabel("Next match")
             }
-            .disabled(search.results.matches.isEmpty)
+            .disabled(search.results.count == 0)
             Button("Done", action: close)
         }
         .controlSize(.small)

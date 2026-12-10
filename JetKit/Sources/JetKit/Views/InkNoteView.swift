@@ -557,7 +557,10 @@ struct PDFPagesView: View {
     }
 
     private func showFind() {
-        finding = true
+        if !finding {
+            finding = true
+            updateSearch()
+        }
         focusRequest += 1
     }
 
@@ -578,6 +581,28 @@ struct PDFPagesView: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            #if os(macOS)
+            if finding, pages.url != nil {
+                PDFFindBar(query: Binding(get: { query }, set: { value in
+                    guard query != value else { return }
+                    query = value
+                    updateSearch()
+                }), focusRequest: focusRequest, search: search, close: closeFind)
+            }
+            #endif
+            pageViewport
+        }
+        #if os(macOS)
+        .focusedSceneValue(\.findTarget, pages.url == nil ? nil : .pdf(show: showFind, move: search.move))
+        .onExitCommand(perform: finding ? closeFind : nil)
+        .onChange(of: ObjectIdentifier(pages)) { updateSearch() }
+        .onAppear { updateSearch() }
+        .onDisappear { search.clear() }
+        #endif
+    }
+
+    private var pageViewport: some View {
         GeometryReader { geometry in
             let fit = max((geometry.size.width - 32) / InkDocument.pageWidth, 0.01)
             let scale = zoomModel?.zoom(fitting: fit) ?? fit
@@ -594,8 +619,8 @@ struct PDFPagesView: View {
                                 .shadow(color: .black.opacity(0.15), radius: 3, y: 1)
                                 #if os(macOS)
                                 .overlay {
-                                    if finding, !searchResults.matches.isEmpty {
-                                        highlights(on: pages.frames[index], scale: scale)
+                                    if finding, let matches = searchResults.byPage[index] {
+                                        highlights(matches, on: pages.frames[index], scale: scale)
                                     }
                                 }
                                 #endif
@@ -623,27 +648,11 @@ struct PDFPagesView: View {
                 .padding(.horizontal, 16)
                 .frame(minWidth: geometry.size.width)
             }
-            #if os(macOS)
-            .overlay(alignment: .top) {
-                if finding {
-                    PDFFindBar(query: $query, focusRequest: focusRequest, search: search, close: closeFind)
-                }
-            }
-            #endif
             .accessibilityIdentifier("pdf-scroll-area")
             .background(Color.gray.opacity(0.18))
             .onAppear { if geometry.size.width > 0 { zoomModel?.viewFits(fit) } }
             .onChange(of: fit) { _, fit in zoomModel?.viewFits(fit) }
         }
-        #if os(macOS)
-        .focusedSceneValue(\.findTarget, .pdf(show: showFind, move: search.move))
-        .onExitCommand(perform: finding ? closeFind : nil)
-        .onChange(of: finding) { updateSearch() }
-        .onChange(of: query) { updateSearch() }
-        .onChange(of: ObjectIdentifier(pages)) { updateSearch() }
-        .onAppear { updateSearch() }
-        .onDisappear { search.clear() }
-        #endif
     }
 
     #if os(macOS)
@@ -651,13 +660,13 @@ struct PDFPagesView: View {
         if finding { search.start(query, in: pages) }
     }
 
-    private func highlights(on frame: CGRect, scale: CGFloat) -> some View {
-        let results = searchResults
+    private func highlights(_ matches: PDFSearchResults.PageMatches, on frame: CGRect, scale: CGFloat) -> some View {
+        let selected = searchResults.index
         return Canvas { context, _ in
-            for (index, match) in results.matches.enumerated() {
-                let current = index == results.index
+            for (index, match) in matches.rects.enumerated() {
+                let current = matches.firstIndex + index == selected
                 let color = current ? Color.orange.opacity(0.55) : Color.yellow.opacity(0.38)
-                for rect in match where frame.intersects(rect) {
+                for rect in match {
                     let local = rect.offsetBy(dx: -frame.minX, dy: -frame.minY)
                         .applying(CGAffineTransform(scaleX: scale, y: scale))
                     context.fill(Path(local), with: .color(color))

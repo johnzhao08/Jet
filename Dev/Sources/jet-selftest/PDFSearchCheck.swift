@@ -39,10 +39,33 @@ func checkPDFSearch(work: URL) throws {
         throw CocoaError(.fileReadCorruptFile)
     }
 
-    let matches = document.findString("cafe", withOptions: PDFSearch.options)
-        .map { PDFSearch.rects(for: $0, in: pages, document: document) }
-    expect(matches.count == 3, "PDF find ignores case and accents")
-    let rects = matches.compactMap(\.first)
+    let search = PDFSearch()
+    func waitForSearch() {
+        let deadline = Date().addingTimeInterval(5)
+        while search.searching, Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        expect(!search.searching, "PDF search finishes")
+    }
+
+    let replacementURL = work.appendingPathComponent("Replacement.pdf")
+    guard let replacement = CGContext(replacementURL as CFURL, mediaBox: &media, nil) else {
+        throw CocoaError(.fileWriteUnknown)
+    }
+    for _ in 0..<pages.count {
+        replacement.beginPDFPage(nil)
+        replacement.endPDFPage()
+    }
+    replacement.closePDF()
+    try Data(contentsOf: replacementURL).write(to: url, options: .atomic)
+    guard let newPages = PDFPages(url: url), newPages.count == pages.count else {
+        throw CocoaError(.fileReadCorruptFile)
+    }
+
+    search.start("cafe", in: pages)
+    waitForSearch()
+    expect(search.results.count == 3, "PDF find ignores case and accents in the displayed snapshot after disk replacement")
+    let rects = pages.frames.indices.flatMap { search.results.byPage[$0]?.rects ?? [] }.compactMap(\.first)
     let scale = pages.frames[0].width / media.width
     let rotatedScale = pages.frames[1].width / media.height
     let expected = [
@@ -56,34 +79,38 @@ func checkPDFSearch(work: URL) throws {
            "PDF highlights cover the text positions, including on a rotated page")
 
     if rects.count == 3 {
-        var results = PDFSearchResults(matches: matches)
-        expect(results.current == rects[0], "PDF find starts on the first result")
-        results.move(-1)
-        expect(results.current == rects[2], "PDF previous wraps to the last result")
-        results.move(1)
-        expect(results.current == rects[0], "PDF next wraps to the first result")
+        expect(search.results.current == rects[0], "PDF find starts on the first result")
+        search.move(-1)
+        expect(search.results.current == rects[2], "PDF previous wraps to the last result")
+        search.move(1)
+        expect(search.results.current == rects[0], "PDF next wraps to the first result")
     }
-    let search = PDFSearch()
-    search.start("missing", in: pages)
+
+    // Hold the PDFKit queue past debounce so old page work finishes after the query has changed.
+    let held = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let drained = DispatchSemaphore(value: 0)
+    pages.withDocument { _ in
+        held.signal()
+        _ = release.wait(timeout: .now() + 5)
+    }
+    expect(held.wait(timeout: .now() + 5) == .success, "PDFKit test gate starts")
     search.start("cafe", in: pages)
-    let deadline = Date().addingTimeInterval(5)
-    while search.searching, Date() < deadline {
-        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
-    }
-    expect(!search.searching && search.results.matches == matches,
-           "async PDF find publishes only the latest query in document order")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+    search.start("missing", in: pages)
+    let revealRequest = search.revealRequest
+    pages.withDocument { _ in drained.signal() }
+    release.signal()
+    expect(drained.wait(timeout: .now() + 5) == .success, "superseded PDF page work drains")
+    waitForSearch()
+    expect(search.results.count == 0 && search.revealRequest == revealRequest,
+           "late PDF page results cannot publish after the query changes on the same snapshot")
+
+    search.start("cafe", in: newPages)
+    waitForSearch()
+    expect(search.results.count == 0, "the replacement snapshot has no results despite its identical page count")
     search.start("", in: pages)
     expect(!search.searching && search.results.current == nil, "an empty PDF query has no results")
-
-    let blankURL = work.appendingPathComponent("Blank.pdf")
-    guard let blank = CGContext(blankURL as CFURL, mediaBox: &media, nil) else {
-        throw CocoaError(.fileWriteUnknown)
-    }
-    blank.beginPDFPage(nil)
-    blank.endPDFPage()
-    blank.closePDF()
-    guard let blankPDF = PDFDocument(url: blankURL) else { throw CocoaError(.fileReadCorruptFile) }
-    expect(blankPDF.findString("cafe", withOptions: PDFSearch.options).isEmpty, "a PDF without text has no results")
     if let imagePages = PDFPages(document: pages.document) {
         search.start("cafe", in: imagePages)
         expect(!search.searching && search.results.current == nil, "image-backed pages have no search results")
