@@ -596,6 +596,7 @@ struct PDFPagesView: View {
                 .padding(.horizontal, 16)
                 .frame(minWidth: geometry.size.width)
             }
+            .accessibilityIdentifier("pdf-scroll-area")
             .background(Color.gray.opacity(0.18))
             .onAppear { if geometry.size.width > 0 { zoomModel?.viewFits(fit) } }
             .onChange(of: fit) { _, fit in zoomModel?.viewFits(fit) }

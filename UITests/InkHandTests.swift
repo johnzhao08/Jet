@@ -284,13 +284,13 @@ final class InkHandTests: XCTestCase {
     func testHandToolFollowsPDFLink() throws {
         try openPDF(withLink: true)
         selectHand()
-        assertPDFLinkJump { $0.click() }
+        try assertPDFLinkJump { $0.click() }
     }
 
     func testHandDragStartingOnPDFLinkPansWithoutJumping() throws {
         try openPDF(withLink: true)
         selectHand()
-        let start = readyPDFLinkPoint()
+        let start = try readyPDFLinkPoint()
         let before = pageOffsetY
         let distance: CGFloat = 80
         start.click(forDuration: 0.2, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -distance)))
@@ -302,7 +302,7 @@ final class InkHandTests: XCTestCase {
         try openPDF(withLink: true)
         XCTAssertTrue(penTool.waitForExistence(timeout: 5), app.debugDescription)
         penTool.click()
-        assertPDFLinkJump { point in
+        try assertPDFLinkJump { point in
             XCUIElement.perform(withKeyModifiers: .command) { point.click() }
         }
     }
@@ -310,26 +310,30 @@ final class InkHandTests: XCTestCase {
     func testPlainClickFollowsReadOnlyPDFLink() throws {
         try openPDF(withLink: true, readOnly: true)
         XCTAssertFalse(penTool.exists, "The newer annotation format makes the PDF read-only")
-        assertPDFLinkJump { $0.click() }
+        try assertPDFLinkJump { $0.click() }
     }
 
-    private func readyPDFLinkPoint() -> XCUICoordinate {
+    private func readyPDFLinkPoint() throws -> XCUICoordinate {
         waitForSettledPage()
         let ready = expectation(for: NSPredicate(format: "value ENDSWITH %@", "links ready for page 1"),
                                 evaluatedWith: surface)
         wait(for: [ready], timeout: 8)
         let frame = surface.frame
-        let window = scope.frame
+        let scrollArea = element("pdf-scroll-area")
+        XCTAssertTrue(scrollArea.waitForExistence(timeout: 5), app.debugDescription)
+        let visible = scrollArea.frame
         let scale = frame.width / pdfPageBounds.width
-        let point = CGPoint(x: frame.minX + (pdfLinkBounds.midX - pdfPageBounds.minX) * scale,
-                            y: frame.minY + (pdfPageBounds.maxY - pdfLinkBounds.midY) * scale)
-        XCTAssertTrue(window.contains(point), "The first PDF link is visible")
-        return scope.coordinate(withNormalizedOffset: .zero)
-            .withOffset(CGVector(dx: point.x - window.minX, dy: point.y - window.minY))
+        let link = CGRect(x: frame.minX + (pdfLinkBounds.minX - pdfPageBounds.minX) * scale,
+                          y: frame.minY + (pdfPageBounds.maxY - pdfLinkBounds.maxY) * scale,
+                          width: pdfLinkBounds.width * scale, height: pdfLinkBounds.height * scale)
+        let intersection = link.intersection(visible)
+        _ = try XCTUnwrap(intersection.isEmpty ? nil : intersection, "The first PDF link is visible")
+        return scrollArea.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: intersection.midX - visible.minX, dy: intersection.midY - visible.minY))
     }
 
-    private func assertPDFLinkJump(click: (XCUICoordinate) -> Void) {
-        let point = readyPDFLinkPoint()
+    private func assertPDFLinkJump(click: (XCUICoordinate) -> Void) throws {
+        let point = try readyPDFLinkPoint()
         let before = pageOffsetY
         let pageHeight = surface.frame.width * pdfPageBounds.height / pdfPageBounds.width
         click(point)
