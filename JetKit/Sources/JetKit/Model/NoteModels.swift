@@ -342,7 +342,7 @@ public final class InkNoteModel: NoteEditor {
     @ObservationIgnored private let storage: NoteStorage
     @ObservationIgnored private var dirty = false
     @ObservationIgnored private var saveTask: Task<Void, Never>?
-    @ObservationIgnored var isUsingCanvasTool = false
+    var isUsingCanvasTool = false
     @ObservationIgnored private var reloadDeferred = false
     /// Set once the note was deleted or moved away: nothing is saved or recovered after that.
     @ObservationIgnored private var detached = false

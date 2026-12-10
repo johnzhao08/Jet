@@ -107,6 +107,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     private var findRect: CGRect?
     private var findRequest = 0
     var closeFind: (() -> Void)?
+    private weak var observedPDFClip: NSClipView?
     /// Bumped to cancel a pending clean-up of the preview.
     private var previewToken = 0
 
@@ -146,10 +147,16 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     override func accessibilityValue() -> Any? {
         let count = model.drawing.strokes.count
-        let strokes = count == 1 ? "1 stroke" : "\(count) strokes"
+        var value = count == 1 ? "1 stroke" : "\(count) strokes"
         let texts = model.texts.count
-        guard texts > 0 else { return strokes }
-        return strokes + (texts == 1 ? ", 1 text box" : ", \(texts) text boxes")
+        if texts > 0 { value += texts == 1 ? ", 1 text box" : ", \(texts) text boxes" }
+        #if DEBUG
+        if let pdfLinks {
+            let page = pdfLinks.pages.firstPage(endingAfter: origin.y + visibleRect.minY / scale)
+            if pdfLinks.isPageLoaded(page) { value += ", links ready for page \(page + 1)" }
+        }
+        #endif
+        return value
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -171,6 +178,13 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         let pdfChanged = pdf !== pdfLinks?.pages
         if pdfChanged {
             pdfLinks = pdf.map { PDFLinks(pages: $0) }
+            pdfLinks?.didLoadPage = { [weak self] in
+                guard let self else { return }
+                self.refreshCursor()
+                #if DEBUG
+                NSAccessibility.post(element: self, notification: .valueChanged)
+                #endif
+            }
             pressedLink = nil
         }
         self.scale = scale
@@ -186,6 +200,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         if toolChanged {
             if tool != .text { endTextEditing() }
         }
+        updatePDFPrefetch()
         if toolChanged || pdfChanged { refreshCursor() }
         layoutTextEditor()
     }
@@ -278,12 +293,22 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         // Leaving the page (closing the note) keeps what was being typed.
-        if newWindow == nil { endTextEditing() }
+        if newWindow == nil {
+            endTextEditing()
+            if model.isUsingCanvasTool {
+                activeTool = nil
+                drawingBefore = nil
+                strokeGeneration = nil
+                clearPreview()
+                model.finishUsingCanvasTool()
+            }
+        }
         super.viewWillMove(toWindow: newWindow)
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        updatePDFPrefetch()
         if window != nil, pointerMonitor == nil {
             // A tablet reports which end of the pen is near before any touch: the eraser end erases.
             pointerMonitor = NSEvent.addLocalMonitorForEvents(matching: [.tabletProximity, .flagsChanged]) { [weak self] event in
@@ -303,6 +328,38 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
             pointerMonitor = nil
             tabletEraser = false
         }
+    }
+
+    override func layout() {
+        super.layout()
+        updatePDFPrefetch()
+    }
+
+    private func updatePDFPrefetch() {
+        let clip = window != nil && pdfLinks != nil ? enclosingScrollView?.contentView : nil
+        if clip !== observedPDFClip {
+            if let observedPDFClip {
+                NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: observedPDFClip)
+            }
+            observedPDFClip = clip
+            if let clip {
+                clip.postsBoundsChangedNotifications = true
+                NotificationCenter.default.addObserver(self, selector: #selector(pdfClipBoundsChanged(_:)),
+                                                       name: NSView.boundsDidChangeNotification, object: clip)
+            }
+        }
+        prefetchPDFLinks()
+    }
+
+    @objc private func pdfClipBoundsChanged(_ notification: Notification) {
+        prefetchPDFLinks()
+    }
+
+    private func prefetchPDFLinks() {
+        let visible = visibleRect
+        guard observedPDFClip != nil, let pdfLinks, !visible.isEmpty else { return }
+        pdfLinks.prefetch(from: origin.y + visible.minY / scale,
+                          through: origin.y + visible.maxY / scale)
     }
 
     private func handleProximity(_ event: NSEvent) {
@@ -360,7 +417,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     private func refreshCursor(modifiers: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
-        guard let window else { return }
+        guard let window, window.isKeyWindow else { return }
         let mouse = convert(window.mouseLocationOutsideOfEventStream, from: nil)
         guard visibleRect.contains(mouse) else { return }
         if (pan == nil || pressedLink != nil), canFollowLink(modifiers), pdfLinks?.link(at: pagePoint(at: mouse)) != nil {
@@ -378,16 +435,19 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         switch target {
         case .web(let url):
             NSWorkspace.shared.open(url)
-        case .page(let index, let point):
-            guard let frame = pdfLinks?.pages.frames[index], let scrollView = enclosingScrollView else { return }
+        case .page(let index, let x, let y):
+            let viewportTop = origin.y + visibleRect.minY / scale
+            guard let scrollView = enclosingScrollView else { return }
             let clip = scrollView.contentView
-            let destination = point ?? CGPoint(x: frame.minX, y: frame.minY)
-            let local = CGPoint(x: (destination.x - origin.x) * scale, y: (destination.y - origin.y) * scale)
+            guard let targetY = pdfLinks?.pages.linkDestinationY(page: index, y: y, viewportTop: viewportTop,
+                                                                viewportHeight: clip.bounds.height / scale)
+            else { return }
+            let local = CGPoint(x: ((x ?? origin.x) - origin.x) * scale,
+                                y: (targetY - origin.y) * scale)
             let location = clip.convert(local, from: self)
-            let margin: CGFloat = point == nil ? 8 : 0
             var proposed = clip.bounds
-            proposed.origin.y = clip.isFlipped ? location.y - margin : location.y + margin - proposed.height
-            if point != nil, location.x < proposed.minX || location.x > proposed.maxX {
+            proposed.origin.y = clip.isFlipped ? location.y : location.y - proposed.height
+            if x != nil, location.x < proposed.minX || location.x > proposed.maxX {
                 proposed.origin.x = location.x
             }
             scroll(to: proposed, in: scrollView)
@@ -471,11 +531,13 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        guard activeTool == nil else { return }
         // Held until it moves (a pan) or is released in place (the context menu, see `rightMouseUp`).
         rightDown = event
     }
 
     override func rightMouseDragged(with event: NSEvent) {
+        guard activeTool == nil else { return }
         if let down = rightDown {
             let start = down.locationInWindow, now = event.locationInWindow
             guard hypot(now.x - start.x, now.y - start.y) >= 3 else { return }
@@ -486,6 +548,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     override func rightMouseUp(with event: NSEvent) {
+        guard activeTool == nil else { return }
         if let down = rightDown {
             // A right-click without a drag: the context menu, as the press would have opened it.
             rightDown = nil
@@ -528,12 +591,17 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     override func mouseDown(with event: NSEvent) {
         reconcileGeneration(model.generation)
         let local = convert(event.locationInWindow, from: nil)
-        if canFollowLink(event.modifierFlags), let link = pdfLinks?.link(at: pagePoint(at: local)) {
-            window?.makeFirstResponder(self)
-            endTextEditing()
-            pressedLink = link
-            beginPan(at: event.locationInWindow)
-            return
+        if canFollowLink(event.modifierFlags), let pdfLinks {
+            let point = pagePoint(at: local)
+            let link = pdfLinks.link(at: point)
+            // A click while the page is loading starts a pan, keeping PDFKit off the event path.
+            if link != nil || pdfLinks.isLoading(at: point) {
+                window?.makeFirstResponder(self)
+                endTextEditing()
+                pressedLink = link
+                beginPan(at: event.locationInWindow)
+                return
+            }
         }
         if !model.isEditable || effectiveTool == .hand {
             // Moving around only: no text editing or ink (choosing the Hand closed any open editor).
@@ -559,7 +627,9 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         clearPreview()
         let point = sample(from: event)
         let chosen = effectiveTool
+        rightDown = nil
         activeTool = chosen
+        if pdfLinks != nil { model.isUsingCanvasTool = true }
         activeSwatch = swatch
         activeThickness = thickness
         drawingBefore = model.drawing
@@ -616,6 +686,9 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        defer {
+            if model.isUsingCanvasTool { model.finishUsingCanvasTool() }
+        }
         if let pan {
             let link = pressedLink
             pressedLink = nil

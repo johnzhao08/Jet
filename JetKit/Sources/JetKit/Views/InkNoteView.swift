@@ -18,12 +18,12 @@ struct InkNoteView: View {
     @State private var annotationsNotice: String?
     @AppStorage(InkPickerTool.storageKey) private var storedTools = InkPickerTool.encode(InkPickerTool.defaults)
 
-    init(session: VaultSession, path: String, pdf: PDFPages? = nil) {
+    init(session: VaultSession, path: String, pdf: PDFPages? = nil, model: InkNoteModel? = nil) {
         self.session = session
         self.path = path
         self.pdf = pdf
         let notes = pdf == nil ? path : VaultSession.annotationsPath(for: path)
-        _model = State(initialValue: InkNoteModel(url: session.url(for: notes), location: session.location(for: notes)))
+        _model = State(initialValue: model ?? InkNoteModel(url: session.url(for: notes), location: session.location(for: notes)))
     }
 
     var body: some View {
@@ -101,10 +101,23 @@ struct InkNoteView: View {
                                     Label("Share with Annotations…", systemImage: "square.and.arrow.up")
                                 }
                             }
+                            #if os(iOS)
+                            if let data = pdf.sourceData {
+                                ShareLink(item: OriginalPDF(data: data, name: (path as NSString).lastPathComponent),
+                                          preview: SharePreview((path as NSString).lastPathComponent)) {
+                                    Label("Share Original PDF…", systemImage: "doc")
+                                }
+                            } else {
+                                ShareLink(item: session.url(for: path)) {
+                                    Label("Share Original…", systemImage: "doc")
+                                }
+                            }
+                            #else
                             ShareLink(item: session.url(for: path)) {
                                 Label(FileKind(path: path) == .pdf ? "Share Original PDF…" : "Share Original…",
                                       systemImage: "doc")
                             }
+                            #endif
                         } else {
                             Picker("Paper", selection: $model.paper) {
                                 ForEach(PaperStyle.allCases) { style in
@@ -617,6 +630,7 @@ struct PDFPagesView: View {
                 }
             }
             #endif
+            .accessibilityIdentifier("pdf-scroll-area")
             .background(Color.gray.opacity(0.18))
             .onAppear { if geometry.size.width > 0 { zoomModel?.viewFits(fit) } }
             .onChange(of: fit) { _, fit in zoomModel?.viewFits(fit) }
@@ -776,3 +790,16 @@ struct AnnotatedPDF: Transferable {
         }
     }
 }
+
+
+#if os(iOS)
+private struct OriginalPDF: Transferable {
+    let data: Data
+    let name: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(exportedContentType: .pdf) { $0.data }
+            .suggestedFileName { $0.name }
+    }
+}
+#endif
