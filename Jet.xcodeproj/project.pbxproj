@@ -16,6 +16,7 @@
 		44CF667881B5D87F7DD0B720 /* JetWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C2F8A820F8E50A38C1B6A196 /* JetWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		5279384B946761E22CB36D76 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18BA418F99AE677FA2E4FE9C /* main.swift */; };
 		5CA2F0E199E1A388AACBD4CB /* InkTextTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E23DAF41B6A33E13FE56B095 /* InkTextTests.swift */; };
+		65F61A96B9B68E9134F64B15 /* PDFFindTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53F7337183BAD0D8C63391CE /* PDFFindTests.swift */; };
 		6A59F247644AAC31470835F3 /* InkHandTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45D09BF0404C6E0FA6769554 /* InkHandTests.swift */; };
 		7452849A5D53EA5A4DCCA667 /* JetIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C88BD04D412EB44877D6CAB /* JetIntents.swift */; };
 		77569DB7FB083AD01D8E4341 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E9C69B1049EAA8529032DB9 /* ShareViewController.swift */; };
@@ -39,6 +40,7 @@
 		F85C38792AA41F93CE25ABAE /* JetMCP in Resources */ = {isa = PBXBuildFile; fileRef = BAE29F77F0BB88335B7A1EE6 /* JetMCP */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		FB75DB510A95FBA92374C649 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 9EC6B2C8D6C2F6A9B5AD76BB /* Assets.xcassets */; };
 		FF01FABBCA110EE50F7F8A18 /* JetKit in Frameworks */ = {isa = PBXBuildFile; productRef = 3768ECB5D2F33D08148390F5 /* JetKit */; };
+		FF36D2DBFB94FCAB810C9D1A /* PDFFindTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53F7337183BAD0D8C63391CE /* PDFFindTests.swift */; };
 		FFD952D9244504325BA58BF6 /* RecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 923EAABB6887440AE16CC11D /* RecoveryTests.swift */; };
 /* End PBXBuildFile section */
 
@@ -103,6 +105,7 @@
 		395D913E8BEE7F52A101A8E3 /* Jet.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Jet.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		42432E9F880705CE62D3DF60 /* JetKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = JetKit; path = JetKit; sourceTree = SOURCE_ROOT; };
 		45D09BF0404C6E0FA6769554 /* InkHandTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InkHandTests.swift; sourceTree = "<group>"; };
+		53F7337183BAD0D8C63391CE /* PDFFindTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PDFFindTests.swift; sourceTree = "<group>"; };
 		75DDD194400A733150806C15 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
 		7C52B26AE09DD7B7159034BD /* MarkdownFindTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownFindTests.swift; sourceTree = "<group>"; };
 		81303E498371A80D216F4BF6 /* DragTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DragTests.swift; sourceTree = "<group>"; };
@@ -173,6 +176,7 @@
 				45D09BF0404C6E0FA6769554 /* InkHandTests.swift */,
 				E23DAF41B6A33E13FE56B095 /* InkTextTests.swift */,
 				7C52B26AE09DD7B7159034BD /* MarkdownFindTests.swift */,
+				53F7337183BAD0D8C63391CE /* PDFFindTests.swift */,
 				923EAABB6887440AE16CC11D /* RecoveryTests.swift */,
 				1B3A14408502C81A0F4031F0 /* UITestVault.swift */,
 			);
@@ -571,6 +575,7 @@
 				93845D18BDA811CB6B50F0A1 /* InkHandTests.swift in Sources */,
 				5CA2F0E199E1A388AACBD4CB /* InkTextTests.swift in Sources */,
 				8C15F240BB45BF16F40159B0 /* MarkdownFindTests.swift in Sources */,
+				65F61A96B9B68E9134F64B15 /* PDFFindTests.swift in Sources */,
 				FFD952D9244504325BA58BF6 /* RecoveryTests.swift in Sources */,
 				14026EE32AE34D8E84CA72A0 /* UITestVault.swift in Sources */,
 			);
@@ -609,6 +614,7 @@
 				6A59F247644AAC31470835F3 /* InkHandTests.swift in Sources */,
 				216C1A8B3444B4C372F02C5D /* InkTextTests.swift in Sources */,
 				364254D26E0AE556DF2D9C45 /* MarkdownFindTests.swift in Sources */,
+				FF36D2DBFB94FCAB810C9D1A /* PDFFindTests.swift in Sources */,
 				1BF87EFFB605B78D5DE0EEF6 /* RecoveryTests.swift in Sources */,
 				830C09B279017055D002796A /* UITestVault.swift in Sources */,
 			);

@@ -188,11 +188,10 @@ extension View {
 }
 
 #if os(macOS)
-/// Edit > Find, as in other Mac apps, for the Markdown note in the front window (it shows the find bar
-/// over the note). Off when the front window shows something else.
+/// Edit > Find acts on the Markdown editor or PDF in the front window.
 /// ⌘E and ⇧⌘G are left to Read/Edit and Graph, which had them first.
 private struct FindCommands: View {
-    @FocusedValue(\.textFinder) private var finder
+    @FocusedValue(\.findTarget) private var finder
 
     var body: some View {
         Menu("Find") {
@@ -201,14 +200,13 @@ private struct FindCommands: View {
             item("Find Next", .nextMatch, "g")
             item("Find Previous", .previousMatch)
             item("Use Selection for Find", .setSearchString)
-                .disabled(finder?.hasSelection != true)
         }
     }
 
     @ViewBuilder
     private func item(_ title: String, _ action: NSTextFinder.Action, _ key: KeyEquivalent? = nil,
                       _ modifiers: EventModifiers = .command) -> some View {
-        let button = Button(title) { finder?.perform(action) }.disabled(finder == nil)
+        let button = Button(title) { finder?.perform(action) }.disabled(finder?.supports(action) != true)
         if let key { button.keyboardShortcut(key, modifiers: modifiers) } else { button }
     }
 }

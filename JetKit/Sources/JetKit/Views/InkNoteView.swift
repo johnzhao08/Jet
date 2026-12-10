@@ -540,6 +540,23 @@ struct PDFPagesView: View {
     var place: PicturePlacement?
     /// The PDF's ink; the pages take its pen, mouse and tablet input.
     var writer: InkNoteModel?
+    @State private var search = PDFSearch()
+    @State private var finding = false
+    @State private var query = ""
+    @State private var focusRequest = 0
+
+    private func showFind() {
+        if !finding {
+            finding = true
+            updateSearch()
+        }
+        focusRequest += 1
+    }
+
+    private func closeFind() {
+        finding = false
+        search.clear()
+    }
     #endif
 
     @Environment(\.colorScheme) private var colorScheme
@@ -553,6 +570,27 @@ struct PDFPagesView: View {
     }
 
     var body: some View {
+        VStack(spacing: 0) {
+            #if os(macOS)
+            if finding, pages.url != nil {
+                PDFFindBar(query: Binding(get: { query }, set: { value in
+                    guard query != value else { return }
+                    query = value
+                    updateSearch()
+                }), focusRequest: focusRequest, search: search, close: closeFind)
+            }
+            #endif
+            pageViewport
+        }
+        #if os(macOS)
+        .focusedSceneValue(\.findTarget, pages.url == nil ? nil : .pdf(show: showFind, search: search))
+        .onExitCommand(perform: finding ? closeFind : nil)
+        .onAppear { updateSearch() }
+        .onDisappear { search.clear() }
+        #endif
+    }
+
+    private var pageViewport: some View {
         GeometryReader { geometry in
             let fit = max((geometry.size.width - 32) / InkDocument.pageWidth, 0.01)
             let scale = zoomModel?.zoom(fitting: fit) ?? fit
@@ -567,13 +605,22 @@ struct PDFPagesView: View {
                                 .id(pages.frames[index].debugDescription)
                                 .frame(width: pages.frames[index].width * scale, height: pages.frames[index].height * scale)
                                 .shadow(color: .black.opacity(0.15), radius: 3, y: 1)
+                                #if os(macOS)
+                                .overlay {
+                                    if finding, let matches = search.results.byPage[index] {
+                                        highlights(matches, on: pages.frames[index], scale: scale)
+                                    }
+                                }
+                                #endif
                         }
                     }
                     #if os(macOS)
                     if let writer {
                         // Spans the pages and the gaps between them; the first page starts one gap down the page.
                         InkSurface(writer: writer, scale: scale, origin: CGPoint(x: 0, y: PDFPages.gap),
-                                   dark: colorScheme == .dark, pdfPages: pages)
+                                   dark: colorScheme == .dark, pdfPages: pages,
+                                   findRect: search.results.current, findRequest: search.revealRequest,
+                                   closeFind: finding ? closeFind : nil)
                             .frame(width: InkDocument.pageWidth * scale, height: (pages.height - 2 * PDFPages.gap) * scale)
                     }
                     #endif
@@ -595,6 +642,29 @@ struct PDFPagesView: View {
             .onChange(of: fit) { _, fit in zoomModel?.viewFits(fit) }
         }
     }
+
+    #if os(macOS)
+    private func updateSearch() {
+        if finding { search.start(query, in: pages) }
+    }
+
+    private func highlights(_ matches: PDFSearchResults.PageMatches, on frame: CGRect, scale: CGFloat) -> some View {
+        let selected = search.results.index
+        return Canvas { context, _ in
+            for (index, match) in matches.rects.enumerated() {
+                let current = matches.firstIndex + index == selected
+                let color = current ? Color.orange.opacity(0.55) : Color.yellow.opacity(0.38)
+                for rect in match {
+                    let local = rect.offsetBy(dx: -frame.minX, dy: -frame.minY)
+                        .applying(CGAffineTransform(scaleX: scale, y: scale))
+                    context.fill(Path(local), with: .color(color))
+                }
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+    #endif
 }
 
 private struct PDFPageTile: View {
@@ -622,7 +692,7 @@ private struct PDFPageTile: View {
                     }
                 }
                 .clipped()
-                .task(id: "\(ObjectIdentifier(pages))-\(generation)-\(pixels)-\(images.count)-\(inkKey)") {
+                .task(id: "\(generation)-\(pixels)-\(images.count)-\(inkKey)") {
                     guard pixels > 0 else { return }
                     image = pages.render(index, drawing: drawing, images: images, root: root, scale: pixels / pages.frames[index].width)
                 }

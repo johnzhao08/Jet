@@ -292,8 +292,36 @@ final class TextFinderTarget {
     }
 }
 
+@MainActor
+enum FindTarget {
+    case text(TextFinderTarget)
+    case pdf(show: () -> Void, search: PDFSearch)
+
+    func supports(_ action: NSTextFinder.Action) -> Bool {
+        switch (self, action) {
+        case (.text(let finder), .setSearchString): finder.hasSelection
+        case (.pdf, .showReplaceInterface), (.pdf, .setSearchString): false
+        case (.pdf(_, let search), .nextMatch), (.pdf(_, let search), .previousMatch): search.canNavigate
+        default: true
+        }
+    }
+
+    func perform(_ action: NSTextFinder.Action) {
+        switch self {
+        case .text(let finder): finder.perform(action)
+        case .pdf(let show, let search):
+            switch action {
+            case .showFindInterface: show()
+            case .nextMatch: search.move(1)
+            case .previousMatch: search.move(-1)
+            default: break
+            }
+        }
+    }
+}
+
 extension FocusedValues {
-    @Entry var textFinder: TextFinderTarget?
+    @Entry var findTarget: FindTarget?
 }
 
 /// The note's scroll view, which says when its find bar opens or closes.
