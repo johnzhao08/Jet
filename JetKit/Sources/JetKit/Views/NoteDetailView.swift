@@ -72,6 +72,7 @@ private struct PDFFileView: View {
     let path: String
     @State private var pages: PDFPages?
     @State private var finishedLoading = false
+    @State private var showProgress = false
 
     var body: some View {
         let url = session.url(for: path)
@@ -82,12 +83,31 @@ private struct PDFFileView: View {
                 // Locked or damaged: Quick Look can still show it (and ask for a password).
                 FilePreview(url: url)
             } else {
-                ProgressView()
+                Color.clear.overlay {
+                    if showProgress { ProgressView() }
+                }
+                .task {
+                    do {
+                        try await Task.sleep(for: .milliseconds(150))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled, !finishedLoading else { return }
+                    showProgress = true
+                }
+                .onDisappear { showProgress = false }
             }
         }
         .task {
             guard !finishedLoading else { return }
-            let snapshot = await Task.detached(priority: .userInitiated) { PDFPages(url: url) }.value
+            let load = Task.detached(priority: .userInitiated) {
+                PDFPages(url: url, isCancelled: { Task.isCancelled })
+            }
+            let snapshot = await withTaskCancellationHandler {
+                await load.value
+            } onCancel: {
+                load.cancel()
+            }
             guard !Task.isCancelled else { return }
             pages = snapshot
             finishedLoading = true

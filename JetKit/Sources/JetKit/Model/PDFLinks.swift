@@ -87,7 +87,7 @@ final class PDFLinks {
         guard let document, let page = document.page(at: index),
               let transform = pages.pageTransform(index) else { return [] }
         return page.annotations.compactMap { annotation in
-            guard annotation.type == "Link",
+            guard annotation.type == "Link", annotation.shouldDisplay,
                   let target = target(for: annotation, in: document, pages: pages) else { return nil }
             return PDFLink(rect: annotation.bounds.applying(transform), target: target)
         }

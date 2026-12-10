@@ -25,16 +25,18 @@ func checkPDFLinks(work: URL) throws {
     second.setBounds(crop, for: .cropBox)
     second.rotation = 90
 
-    func addLink(on page: PDFPage, at x: CGFloat, action: PDFAction) {
+    func addLink(on page: PDFPage, at x: CGFloat, action: PDFAction, visible: Bool = true) {
         let link = PDFAnnotation(bounds: CGRect(x: x, y: 100, width: 20, height: 20),
                                  forType: .link, withProperties: nil)
         link.action = action
+        link.shouldDisplay = visible
         page.addAnnotation(link)
     }
 
     let web = URL(string: "https://example.com")!
     addLink(on: first, at: 50, action: PDFActionGoTo(destination: PDFDestination(page: second, at: CGPoint(x: 90, y: 120))))
     addLink(on: first, at: 100, action: PDFActionURL(url: web))
+    addLink(on: first, at: 125, action: PDFActionURL(url: web), visible: false)
     addLink(on: first, at: 150, action: PDFActionURL(url: URL(fileURLWithPath: "/tmp/ignored")))
     let omittedX = CGPoint(x: kPDFDestinationUnspecifiedValue, y: crop.midY)
     addLink(on: first, at: 200, action: PDFActionGoTo(destination: PDFDestination(page: first, at: omittedX)))
@@ -46,6 +48,16 @@ func checkPDFLinks(work: URL) throws {
     guard document.write(to: url), let pages = PDFPages(url: url),
           let normal = pages.pageTransform(0), let rotated = pages.pageTransform(1) else {
         throw CocoaError(.fileReadCorruptFile)
+    }
+
+    for cancellationCheck in [1, 2, 4] {
+        var checks = 0
+        let cancelled = PDFPages(url: url) {
+            checks += 1
+            return checks >= cancellationCheck
+        }
+        expect(cancelled == nil && checks == cancellationCheck,
+               "PDF loading stops at cancellation check \(cancellationCheck)")
     }
 
     func corners(_ rect: CGRect) -> [CGPoint] {
@@ -183,5 +195,6 @@ func checkPDFLinks(work: URL) throws {
     } else {
         expect(false, "the PDF link on the rotated page is hit at the expected point")
     }
+    expect(links.link(at: firstPagePoint(135)) == nil, "the hidden PDF link is ignored")
     expect(links.link(at: firstPagePoint(160)) == nil, "the PDF file URL link is ignored")
 }

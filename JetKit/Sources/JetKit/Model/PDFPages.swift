@@ -20,11 +20,13 @@ public final class PDFPages: @unchecked Sendable {
     public let frames: [CGRect]
     public let height: CGFloat
 
-    public convenience init?(url: URL) {
-        guard let data = try? Data(contentsOf: url),
+    public convenience init?(url: URL, isCancelled: () -> Bool = { false }) {
+        guard !isCancelled(),
+              let data = try? Data(contentsOf: url),
+              !isCancelled(),
               let provider = CGDataProvider(data: data as CFData),
               let document = CGPDFDocument(provider) else { return nil }
-        self.init(document: document, url: url, data: data)
+        self.init(document: document, url: url, data: data, isCancelled: isCancelled)
     }
 
     /// An image file as a single page, so pictures and ink can go on top of it the way they do on a PDF,
@@ -51,7 +53,7 @@ public final class PDFPages: @unchecked Sendable {
         self.init(document: document)
     }
 
-    init?(document: CGPDFDocument, url: URL? = nil, data: Data? = nil) {
+    init?(document: CGPDFDocument, url: URL? = nil, data: Data? = nil, isCancelled: () -> Bool = { false }) {
         guard document.numberOfPages > 0, !document.isEncrypted || document.isUnlocked else { return nil }
         self.url = url
         sourceData = data
@@ -61,6 +63,7 @@ public final class PDFPages: @unchecked Sendable {
         var transforms: [CGAffineTransform?] = []
         var y = Self.gap
         for number in 1...document.numberOfPages {
+            guard !isCancelled() else { return nil }
             let page = document.page(at: number)
             let size = page.map(Self.displaySize) ?? CGSize(width: 612, height: 792)
             let height = InkDocument.pageWidth * size.height / max(size.width, 1)
