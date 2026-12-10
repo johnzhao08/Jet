@@ -135,10 +135,16 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     override func accessibilityValue() -> Any? {
         let count = model.drawing.strokes.count
-        let strokes = count == 1 ? "1 stroke" : "\(count) strokes"
+        var value = count == 1 ? "1 stroke" : "\(count) strokes"
         let texts = model.texts.count
-        guard texts > 0 else { return strokes }
-        return strokes + (texts == 1 ? ", 1 text box" : ", \(texts) text boxes")
+        if texts > 0 { value += texts == 1 ? ", 1 text box" : ", \(texts) text boxes" }
+        #if DEBUG
+        if let pdfLinks {
+            let page = pdfLinks.pages.firstPage(endingAfter: origin.y + visibleRect.minY / scale)
+            if pdfLinks.isPageLoaded(page) { value += ", links ready for page \(page + 1)" }
+        }
+        #endif
+        return value
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -160,7 +166,13 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         let pdfChanged = pdf !== pdfLinks?.pages
         if pdfChanged {
             pdfLinks = pdf.map { PDFLinks(pages: $0) }
-            pdfLinks?.didLoadPage = { [weak self] in self?.refreshCursor() }
+            pdfLinks?.didLoadPage = { [weak self] in
+                guard let self else { return }
+                self.refreshCursor()
+                #if DEBUG
+                NSAccessibility.post(element: self, notification: .valueChanged)
+                #endif
+            }
             pressedLink = nil
         }
         self.scale = scale

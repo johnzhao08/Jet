@@ -145,20 +145,23 @@ final class InkHandTests: XCTestCase {
         XCTAssertTrue(surface.waitForExistence(timeout: 10), app.debugDescription)
     }
 
+    private let pdfPageBounds = CGRect(x: 0, y: 0, width: 612, height: 792)
+    private let pdfLinkBounds = CGRect(x: 0, y: 400, width: 612, height: 392)
+
     /// A three-page PDF, imported with "Open With", so there is page below the window.
     private func openPDF(withLink: Bool = false, readOnly: Bool = false) throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
         let file = folder.appendingPathComponent("Pages.pdf")
-        var page = CGRect(x: 0, y: 0, width: 612, height: 792)
+        var page = pdfPageBounds
         let pdf = try XCTUnwrap(CGContext(file as CFURL, mediaBox: &page, nil))
         for index in 0..<3 {
             pdf.beginPDFPage(nil)
             if withLink, index == 0 {
-                pdf.setDestination("second" as CFString, for: CGRect(x: 0, y: 400, width: 612, height: 392))
+                pdf.setDestination("second" as CFString, for: pdfLinkBounds)
             } else if withLink, index == 1 {
-                pdf.addDestination("second" as CFString, at: CGPoint(x: 0, y: 792))
+                pdf.addDestination("second" as CFString, at: CGPoint(x: page.minX, y: page.maxY))
             }
             pdf.endPDFPage()
         }
@@ -260,9 +263,8 @@ final class InkHandTests: XCTestCase {
     func testHandDragStartingOnPDFLinkPansWithoutJumping() throws {
         try openPDF(withLink: true)
         selectHand()
-        waitForSettledPage()
+        let start = readyPDFLinkPoint()
         let before = pageOffsetY
-        let start = pagePoint(dy: 0.3)
         let distance: CGFloat = 80
         start.click(forDuration: 0.2, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -distance)))
         assertPanned(from: before, by: distance - 10, "A Hand drag on a link pans")
@@ -284,11 +286,26 @@ final class InkHandTests: XCTestCase {
         assertPDFLinkJump { $0.click() }
     }
 
-    private func assertPDFLinkJump(click: (XCUICoordinate) -> Void) {
+    private func readyPDFLinkPoint() -> XCUICoordinate {
         waitForSettledPage()
+        let ready = expectation(for: NSPredicate(format: "value ENDSWITH %@", "links ready for page 1"),
+                                evaluatedWith: surface)
+        wait(for: [ready], timeout: 8)
+        let frame = surface.frame
+        let window = scope.frame
+        let scale = frame.width / pdfPageBounds.width
+        let point = CGPoint(x: frame.minX + (pdfLinkBounds.midX - pdfPageBounds.minX) * scale,
+                            y: frame.minY + (pdfPageBounds.maxY - pdfLinkBounds.midY) * scale)
+        XCTAssertTrue(window.contains(point), "The first PDF link is visible")
+        return scope.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: point.x - window.minX, dy: point.y - window.minY))
+    }
+
+    private func assertPDFLinkJump(click: (XCUICoordinate) -> Void) {
+        let point = readyPDFLinkPoint()
         let before = pageOffsetY
-        let pageHeight = surface.frame.width * 792 / 612
-        click(pagePoint(dy: 0.2))
+        let pageHeight = surface.frame.width * pdfPageBounds.height / pdfPageBounds.width
+        click(point)
         // The window's scroll insets and page gaps are also part of the measured displacement.
         assertPanned(from: before, by: pageHeight * 0.9, "The link jumps from the first page to the second")
         XCTAssertLessThan(before - pageOffsetY, pageHeight * 1.15, "The jump stops near the top of the second page")
