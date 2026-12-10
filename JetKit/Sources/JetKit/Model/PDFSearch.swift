@@ -1,4 +1,5 @@
 #if os(macOS)
+import Accessibility
 import PDFKit
 
 struct PDFSearchResults {
@@ -62,7 +63,15 @@ final class PDFSearch {
                 self.results.append(rects, on: index)
                 if shouldReveal { self.revealRequest += 1 }
             }
-            self?.searching = false
+            guard let self, self.generation == generation else { return }
+            self.searching = false
+            let count = self.results.count
+            let announcement = switch count {
+            case 0: "No results"
+            case 1: "1 match"
+            default: "\(count) matches"
+            }
+            AccessibilityNotification.Announcement(announcement).post()
         }
     }
 
@@ -78,6 +87,7 @@ final class PDFSearch {
         guard canNavigate else { return }
         results.move(step)
         revealRequest += 1
+        AccessibilityNotification.Announcement("\(results.index + 1) of \(results.count)").post()
     }
 
     nonisolated private static func matches(_ query: String, on page: PDFPage, index: Int,
