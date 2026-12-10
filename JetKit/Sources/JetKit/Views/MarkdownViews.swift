@@ -74,7 +74,7 @@ struct MarkdownNoteView: View {
                         return "![[\(session.linkTarget(for: path))]]"
                     }
                 }
-                .focusedSceneValue(\.textFinder, finder)
+                .focusedSceneValue(\.findTarget, .text(finder))
                 #else
                 MarkdownPadEditor(text: $model.text, insertion: $insertion, action: action,
                                   fontSize: fontSize, completion: { completion = $0 },

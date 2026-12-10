@@ -34,14 +34,21 @@ struct InkSurface: NSViewRepresentable {
     /// Whether the note accepts edits; losing it closes an open text editor.
     let editable: Bool
     let pdfPages: PDFPages?
+    let findRect: CGRect?
+    let findRequest: Int
+    let closeFind: (() -> Void)?
 
     /// Reads the toolbar's choices from the model, so the page redraws the surface when they change.
-    init(writer model: InkNoteModel, scale: CGFloat, origin: CGPoint, dark: Bool, pdfPages: PDFPages? = nil) {
+    init(writer model: InkNoteModel, scale: CGFloat, origin: CGPoint, dark: Bool, pdfPages: PDFPages? = nil,
+         findRect: CGRect? = nil, findRequest: Int = 0, closeFind: (() -> Void)? = nil) {
         self.model = model
         self.scale = scale
         self.origin = origin
         self.dark = dark
         self.pdfPages = pdfPages
+        self.findRect = findRect
+        self.findRequest = findRequest
+        self.closeFind = closeFind
         tool = model.surfaceTool
         swatch = model.surfaceTool == .highlighter ? model.highlighterSwatch : model.penSwatch
         thickness = model.thickness
@@ -64,6 +71,8 @@ struct InkSurface: NSViewRepresentable {
     func updateNSView(_ view: InkSurfaceView, context: Context) {
         view.configure(scale: scale, origin: origin, tool: tool, swatch: swatch, thickness: thickness,
                        dark: dark, generation: generation, editable: editable, pdfPages: pdfPages)
+        view.closeFind = closeFind
+        view.revealFindRect(findRect, request: findRequest)
     }
 }
 
@@ -95,6 +104,9 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     private var tabletEraser = false
     private var pointerMonitor: Any?
     private var pdfLinks: PDFLinks?
+    private var findRect: CGRect?
+    private var findRequest = 0
+    var closeFind: (() -> Void)?
     /// Bumped to cancel a pending clean-up of the preview.
     private var previewToken = 0
 
@@ -379,6 +391,40 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
                 proposed.origin.x = location.x
             }
             scroll(to: proposed, in: scrollView)
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if let closeFind, event.charactersIgnoringModifiers == "\u{1b}" {
+            closeFind()
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+
+    func revealFindRect(_ rect: CGRect?, request: Int) {
+        guard rect != findRect || request != findRequest else { return }
+        findRect = rect
+        findRequest = request
+        guard let rect else { return }
+        // SwiftUI may be laying out new pages in this update.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.findRect == rect, self.findRequest == request, let scrollView = self.enclosingScrollView else { return }
+            let clip = scrollView.contentView
+            let local = rect.offsetBy(dx: -self.origin.x, dy: -self.origin.y)
+                .applying(CGAffineTransform(scaleX: self.scale, y: self.scale))
+            let match = clip.convert(local, from: self)
+            var proposed = clip.bounds
+            let coveredTop = min(PDFFindBar.height, proposed.height / 2)
+            let visibleTop = proposed.minY + (clip.isFlipped ? coveredTop : 0)
+            let visibleBottom = proposed.maxY - (clip.isFlipped ? 0 : coveredTop)
+            if match.minY < visibleTop || match.maxY > visibleBottom {
+                proposed.origin.y = match.midY - proposed.height / 2 + (clip.isFlipped ? -coveredTop : coveredTop) / 2
+            }
+            if match.minX < proposed.minX || match.maxX > proposed.maxX {
+                proposed.origin.x = match.midX - proposed.width / 2
+            }
+            self.scroll(to: proposed, in: scrollView)
         }
     }
 

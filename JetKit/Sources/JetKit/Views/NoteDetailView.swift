@@ -28,12 +28,15 @@ struct NoteDetailView: View {
             case .text where fileSize < 4_000_000:
                 PlainTextView(session: session, path: path)
             case .pdf:
+                #if os(macOS)
+                PDFFileView(session: session, path: path)
+                #else
                 if let pdf = PDFPages(url: session.url(for: path)) {
                     InkNoteView(session: session, path: path, pdf: pdf)
                 } else {
-                    // Locked or damaged: Quick Look can still show it (and ask for a password).
                     FilePreview(url: session.url(for: path))
                 }
+                #endif
             case .image:
                 ImageFileView(session: session, path: path)
             case .text, .other:
@@ -71,6 +74,47 @@ struct NoteDetailView: View {
         .inlineTitle()
     }
 }
+
+#if os(macOS)
+/// Keep the same page layout until the PDF changes, even when its ink is saved.
+private struct PDFFileView: View {
+    let session: VaultSession
+    let path: String
+
+    private struct Stamp: Equatable {
+        let url: URL
+        let modified: Date?
+        let size: Int?
+        let identifier: NSObject?
+    }
+
+    @State private var pages: PDFPages?
+    @State private var loaded = false
+
+    var body: some View {
+        let _ = session.contentVersion
+        let url = session.url(for: path)
+        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .fileResourceIdentifierKey])
+        let stamp = Stamp(url: url, modified: values?.contentModificationDate, size: values?.fileSize,
+                          identifier: values?.fileResourceIdentifier as? NSObject)
+        Group {
+            if let pages {
+                InkNoteView(session: session, path: path, pdf: pages)
+            } else if loaded {
+                // Quick Look can still show locked PDFs and ask for a password.
+                FilePreview(url: url)
+            } else {
+                ProgressView()
+            }
+        }
+        .task(id: stamp) {
+            pages = PDFPages(url: url)
+            loaded = true
+        }
+    }
+}
+
+#endif
 
 /// An image file, opened as a page to put pictures (and, on iPad, ink) on, like a PDF; the image file
 /// itself never changes. Formats ImageIO can't read, like SVG, fall back to Quick Look.
