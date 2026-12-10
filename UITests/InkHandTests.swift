@@ -31,6 +31,8 @@ final class InkHandTests: XCTestCase {
         #if os(iOS)
         XCUIDevice.shared.orientation = .portrait
         #else
+        try FileManager.default.createDirectory(at: testDirectory, withIntermediateDirectories: true)
+        app.launchEnvironment["JET_UI_TEST_DIR"] = testDirectory.path
         // Windows from earlier launches must not come back: every window shows the one open note, so
         // each would answer every query.
         app.launchArguments += ["-ApplePersistenceIgnoreState", "YES", "-NSQuitAlwaysKeepsWindows", "NO"]
@@ -52,7 +54,12 @@ final class InkHandTests: XCTestCase {
             add(hierarchy)
         }
         app.terminate()
+        #if os(macOS)
+        removeUITestVault(vault, dir: testDirectory.path)
+        try FileManager.default.removeItem(at: testDirectory)
+        #else
         removeUITestVault(vault)
+        #endif
     }
 
     // MARK: Helpers shared by both platforms
@@ -111,6 +118,7 @@ final class InkHandTests: XCTestCase {
     // MARK: Mac
 
     #if os(macOS)
+    private let testDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("JetUITestRun-\(UUID())")
     private var surface: XCUIElement { element("ink-surface") }
     private var penTool: XCUIElement { element("ink-tool-pen") }
     private var addText: XCUIElement { element("ink-add-text") }
@@ -138,7 +146,7 @@ final class InkHandTests: XCTestCase {
     }
 
     /// A three-page PDF, imported with "Open With", so there is page below the window.
-    private func openPDF(withLink: Bool = false) throws {
+    private func openPDF(withLink: Bool = false, readOnly: Bool = false) throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
@@ -155,7 +163,17 @@ final class InkHandTests: XCTestCase {
             pdf.endPDFPage()
         }
         pdf.closePDF()
-        openFromOutside(file, as: "Pages.pdf")
+        if readOnly {
+            let root = testDirectory.appendingPathComponent("JetUITest-\(vault.uuidString)")
+            try Data(#"{"version":999}"#.utf8).write(to: root.appendingPathComponent(".Pages.pdf.ink"))
+            try FileManager.default.moveItem(at: file, to: root.appendingPathComponent("Pages.pdf"))
+            let pdfRow = row("Pages.pdf")
+            XCTAssertTrue(pdfRow.waitForExistence(timeout: 10), app.debugDescription)
+            pdfRow.click()
+            XCTAssertTrue(surface.waitForExistence(timeout: 10), app.debugDescription)
+        } else {
+            openFromOutside(file, as: "Pages.pdf")
+        }
     }
 
     /// A tall PNG (it becomes one page four times as tall as it is wide).
@@ -236,10 +254,41 @@ final class InkHandTests: XCTestCase {
     func testHandToolFollowsPDFLink() throws {
         try openPDF(withLink: true)
         selectHand()
+        assertPDFLinkJump { $0.click() }
+    }
+
+    func testHandDragStartingOnPDFLinkPansWithoutJumping() throws {
+        try openPDF(withLink: true)
+        selectHand()
+        waitForSettledPage()
+        let before = pageOffsetY
+        let start = pagePoint(dy: 0.3)
+        let distance: CGFloat = 80
+        start.click(forDuration: 0.2, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -distance)))
+        assertPanned(from: before, by: distance - 10, "A Hand drag on a link pans")
+        XCTAssertEqual(before - pageOffsetY, distance, accuracy: 10, "The drag ends without following the link")
+    }
+
+    func testCommandClickWithPenFollowsPDFLinkWithoutDrawing() throws {
+        try openPDF(withLink: true)
+        XCTAssertTrue(penTool.waitForExistence(timeout: 5), app.debugDescription)
+        penTool.click()
+        assertPDFLinkJump { point in
+            XCUIElement.perform(withKeyModifiers: .command) { point.click() }
+        }
+    }
+
+    func testPlainClickFollowsReadOnlyPDFLink() throws {
+        try openPDF(withLink: true, readOnly: true)
+        XCTAssertFalse(penTool.exists, "The newer annotation format makes the PDF read-only")
+        assertPDFLinkJump { $0.click() }
+    }
+
+    private func assertPDFLinkJump(click: (XCUICoordinate) -> Void) {
         waitForSettledPage()
         let before = pageOffsetY
         let pageHeight = surface.frame.width * 792 / 612
-        pagePoint(dy: 0.2).click()
+        click(pagePoint(dy: 0.2))
         // The window's scroll insets and page gaps are also part of the measured displacement.
         assertPanned(from: before, by: pageHeight * 0.9, "The link jumps from the first page to the second")
         XCTAssertLessThan(before - pageOffsetY, pageHeight * 1.15, "The jump stops near the top of the second page")
