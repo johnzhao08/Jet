@@ -28,6 +28,7 @@ struct NoteDetailView: View {
             case .text where fileSize < 4_000_000:
                 PlainTextView(session: session, path: path)
             case .pdf:
+                let _ = session.contentVersion  // Refresh the PDF snapshot after sync or an external file change.
                 if let pdf = PDFPages(url: session.url(for: path)) {
                     InkNoteView(session: session, path: path, pdf: pdf)
                 } else {

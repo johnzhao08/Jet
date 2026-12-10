@@ -63,6 +63,12 @@ func checkPDFLinks(work: URL) throws {
     expect(zip(pdfCorners.map { $0.applying(rotated) }, [rotatedFrame[0], rotatedFrame[3], rotatedFrame[2], rotatedFrame[1]]).allSatisfy { near($0, $1) },
            "the 90-degree PDF crop corners map to the page frame")
 
+    let replacementWeb = URL(string: "https://example.org")!
+    first.annotations.first { ($0.action as? PDFActionURL)?.url == web }?.action = PDFActionURL(url: replacementWeb)
+    guard let replacement = document.dataRepresentation() else { throw CocoaError(.fileWriteUnknown) }
+    try replacement.write(to: url, options: .atomic)
+    guard let freshPages = PDFPages(url: url) else { throw CocoaError(.fileReadCorruptFile) }
+
     let links = PDFLinks(pages: pages)
     let normalScale = pages.frames[0].width / crop.width
     let rotatedScale = pages.frames[1].width / crop.height
@@ -95,9 +101,14 @@ func checkPDFLinks(work: URL) throws {
         expect(false, "a rotated PDF destination uses the specified x as vertical position")
     }
     if case .web(let url)? = links.link(at: firstPagePoint(110))?.target {
-        expect(url == web, "the PDF web link opens the expected URL")
+        expect(url == web, "the original PDF snapshot keeps its link after atomic replacement")
     } else {
-        expect(false, "the PDF web link opens the expected URL")
+        expect(false, "the original PDF snapshot keeps its link after atomic replacement")
+    }
+    if case .web(let url)? = PDFLinks(pages: freshPages).link(at: firstPagePoint(110))?.target {
+        expect(url == replacementWeb, "a fresh PDF snapshot follows the replacement file's link")
+    } else {
+        expect(false, "a fresh PDF snapshot follows the replacement file's link")
     }
     let rotatedHit = CGPoint(x: 70 * rotatedScale, y: pages.frames[1].minY + 30 * rotatedScale)
     if case .web(let url)? = links.link(at: rotatedHit)?.target {

@@ -11,14 +11,17 @@ public final class PDFPages: @unchecked Sendable {
     public static let gap: CGFloat = 24
 
     public let url: URL?
+    let data: Data?
     public let document: CGPDFDocument
     /// Each page's place, in page points.
     public let frames: [CGRect]
     public let height: CGFloat
 
     public convenience init?(url: URL) {
-        guard let document = CGPDFDocument(url as CFURL) else { return nil }
-        self.init(document: document, url: url)
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+              let provider = CGDataProvider(data: data as CFData),
+              let document = CGPDFDocument(provider) else { return nil }
+        self.init(document: document, url: url, data: data)
     }
 
     /// An image file as a single page, so pictures and ink can go on top of it the way they do on a PDF,
@@ -45,9 +48,10 @@ public final class PDFPages: @unchecked Sendable {
         self.init(document: document)
     }
 
-    init?(document: CGPDFDocument, url: URL? = nil) {
+    init?(document: CGPDFDocument, url: URL? = nil, data: Data? = nil) {
         guard document.numberOfPages > 0, !document.isEncrypted || document.isUnlocked else { return nil }
         self.url = url
+        self.data = data
         self.document = document
         var frames: [CGRect] = []
         var y = Self.gap

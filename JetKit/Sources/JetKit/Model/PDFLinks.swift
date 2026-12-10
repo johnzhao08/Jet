@@ -14,7 +14,7 @@ struct PDFLink {
 @MainActor
 final class PDFLinks {
     let pages: PDFPages
-    private lazy var document = pages.url.flatMap { PDFDocument(url: $0) }
+    private lazy var document = pages.data.flatMap { PDFDocument(data: $0) }
     private var linksByPage: [Int: [PDFLink]] = [:]
 
     init(pages: PDFPages) {
