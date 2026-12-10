@@ -281,7 +281,16 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         // Leaving the page (closing the note) keeps what was being typed.
-        if newWindow == nil { endTextEditing() }
+        if newWindow == nil {
+            endTextEditing()
+            if model.isUsingCanvasTool {
+                activeTool = nil
+                drawingBefore = nil
+                strokeGeneration = nil
+                clearPreview()
+                model.finishUsingCanvasTool()
+            }
+        }
         super.viewWillMove(toWindow: newWindow)
     }
 
@@ -306,7 +315,6 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
             NSEvent.removeMonitor(monitor)
             pointerMonitor = nil
             tabletEraser = false
-            if pdfLinks != nil, activeTool != nil { model.finishUsingCanvasTool() }
         }
     }
 
@@ -476,11 +484,13 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        guard activeTool == nil else { return }
         // Held until it moves (a pan) or is released in place (the context menu, see `rightMouseUp`).
         rightDown = event
     }
 
     override func rightMouseDragged(with event: NSEvent) {
+        guard activeTool == nil else { return }
         if let down = rightDown {
             let start = down.locationInWindow, now = event.locationInWindow
             guard hypot(now.x - start.x, now.y - start.y) >= 3 else { return }
@@ -491,6 +501,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     override func rightMouseUp(with event: NSEvent) {
+        guard activeTool == nil else { return }
         if let down = rightDown {
             // A right-click without a drag: the context menu, as the press would have opened it.
             rightDown = nil
@@ -569,6 +580,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         clearPreview()
         let point = sample(from: event)
         let chosen = effectiveTool
+        rightDown = nil
         activeTool = chosen
         if pdfLinks != nil { model.isUsingCanvasTool = true }
         activeSwatch = swatch
@@ -627,6 +639,9 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        defer {
+            if model.isUsingCanvasTool { model.finishUsingCanvasTool() }
+        }
         if let pan {
             let link = pressedLink
             pressedLink = nil
@@ -655,9 +670,6 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
             return
         }
         guard let finished = activeTool else { return }
-        defer {
-            if pdfLinks != nil { model.finishUsingCanvasTool() }
-        }
         let beforeGesture = drawingBefore
         let sameGeneration = strokeGeneration == model.generation
         activeTool = nil
