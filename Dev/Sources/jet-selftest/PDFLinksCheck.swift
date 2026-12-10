@@ -36,6 +36,11 @@ func checkPDFLinks(work: URL) throws {
     addLink(on: first, at: 50, action: PDFActionGoTo(destination: PDFDestination(page: second, at: CGPoint(x: 90, y: 120))))
     addLink(on: first, at: 100, action: PDFActionURL(url: web))
     addLink(on: first, at: 150, action: PDFActionURL(url: URL(fileURLWithPath: "/tmp/ignored")))
+    let omittedX = CGPoint(x: kPDFDestinationUnspecifiedValue, y: crop.midY)
+    addLink(on: first, at: 200, action: PDFActionGoTo(destination: PDFDestination(page: first, at: omittedX)))
+    addLink(on: first, at: 250, action: PDFActionGoTo(destination: PDFDestination(page: second, at: omittedX)))
+    addLink(on: first, at: 280, action: PDFActionGoTo(destination: PDFDestination(
+        page: second, at: CGPoint(x: crop.midX, y: kPDFDestinationUnspecifiedValue))))
     addLink(on: second, at: 50, action: PDFActionURL(url: web))
     let url = work.appendingPathComponent("Links.pdf")
     guard document.write(to: url), let pages = PDFPages(url: url),
@@ -65,11 +70,29 @@ func checkPDFLinks(work: URL) throws {
         CGPoint(x: (x - crop.minX) * normalScale, y: pages.frames[0].minY + (crop.maxY - 110) * normalScale)
     }
     let expectedDestination = CGPoint(x: 80 * rotatedScale, y: pages.frames[1].minY + 60 * rotatedScale)
-    if case .page(let index, let point)? = links.link(at: firstPagePoint(60))?.target {
-        expect(index == 1 && point.map { near($0, expectedDestination) } == true,
+    if case .page(let index, let x, let y)? = links.link(at: firstPagePoint(60))?.target {
+        expect(index == 1 && x.map { abs($0 - expectedDestination.x) < 0.01 } == true
+               && y.map { abs($0 - expectedDestination.y) < 0.01 } == true,
                "the PDF GoTo link points to the expected location on the rotated page")
     } else {
         expect(false, "the PDF GoTo link points to the expected location on the rotated page")
+    }
+    if case .page(0, nil, let y)? = links.link(at: firstPagePoint(210))?.target {
+        expect(y == pages.frames[0].midY, "an omitted PDF x keeps the specified halfway-down y")
+    } else {
+        expect(false, "an omitted PDF x keeps the specified halfway-down y")
+    }
+    if case .page(1, let x, nil)? = links.link(at: firstPagePoint(260))?.target {
+        expect(x.map { abs($0 - pages.frames[1].midX) < 0.01 } == true,
+               "rotating an omitted PDF x leaves the vertical scroll position unspecified")
+    } else {
+        expect(false, "rotating an omitted PDF x leaves the vertical scroll position unspecified")
+    }
+    if case .page(1, nil, let y)? = links.link(at: firstPagePoint(290))?.target {
+        expect(y.map { abs($0 - pages.frames[1].midY) < 0.01 } == true,
+               "a rotated PDF destination uses the specified x as vertical position")
+    } else {
+        expect(false, "a rotated PDF destination uses the specified x as vertical position")
     }
     if case .web(let url)? = links.link(at: firstPagePoint(110))?.target {
         expect(url == web, "the PDF web link opens the expected URL")

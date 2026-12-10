@@ -2,7 +2,7 @@ import PDFKit
 
 struct PDFLink {
     enum Target {
-        case page(Int, point: CGPoint?)
+        case page(Int, x: CGFloat?, y: CGFloat?)
         case web(URL)
     }
 
@@ -46,12 +46,15 @@ final class PDFLinks {
             let index = document.index(for: page)
             guard let transform = pages.pageTransform(index) else { return nil }
             let point = destination.point
-            guard point.x != kPDFDestinationUnspecifiedValue, point.y != kPDFDestinationUnspecifiedValue else {
-                return .page(index, point: nil)
+            let x = point.x == kPDFDestinationUnspecifiedValue ? nil : point.x
+            let y = point.y == kPDFDestinationUnspecifiedValue ? nil : point.y
+            guard x?.isFinite != false, y?.isFinite != false else { return nil }
+            if abs(transform.b) > abs(transform.d) {
+                return .page(index, x: y.map { $0 * transform.c + transform.tx },
+                             y: x.map { $0 * transform.b + transform.ty })
             }
-            let location = point.applying(transform)
-            guard location.x.isFinite, location.y.isFinite else { return nil }
-            return .page(index, point: location)
+            return .page(index, x: x.map { $0 * transform.a + transform.tx },
+                         y: y.map { $0 * transform.d + transform.ty })
         }
         if let url = (action as? PDFActionURL)?.url,
            let scheme = url.scheme?.lowercased(), ["http", "https", "mailto"].contains(scheme) {
