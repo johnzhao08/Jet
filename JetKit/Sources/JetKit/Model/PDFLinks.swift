@@ -1,7 +1,7 @@
 import PDFKit
 
-struct PDFLink {
-    enum Target {
+struct PDFLink: Sendable {
+    enum Target: Sendable {
         case page(Int, x: CGFloat?, y: CGFloat?)
         case web(URL)
     }
@@ -10,11 +10,12 @@ struct PDFLink {
     let target: Target
 }
 
-/// Main-thread link lookup. Read annotations only for pages the pointer visits.
+/// Main-thread link cache. PDFKit reads run on the PDFPages snapshot queue.
 @MainActor
 final class PDFLinks {
     let pages: PDFPages
-    private lazy var document = pages.data.flatMap { PDFDocument(data: $0) }
+    private var pending: Set<Int> = []
+    var didLoadPage: (() -> Void)?
     private var linksByPage: [Int: [PDFLink]] = [:]
 
     init(pages: PDFPages) {
@@ -22,24 +23,63 @@ final class PDFLinks {
     }
 
     func link(at point: CGPoint) -> PDFLink? {
-        guard let index = pages.frames.firstIndex(where: { $0.contains(point) }) else { return nil }
-        if linksByPage[index] == nil {
-            linksByPage[index] = links(on: index)
-        }
+        let index = firstPage(endingAfter: point.y)
+        guard pages.frames.indices.contains(index), pages.frames[index].contains(point) else { return nil }
+        load(index)
         return linksByPage[index]?.first { $0.rect.contains(point) }
     }
 
-    private func links(on index: Int) -> [PDFLink] {
+    func isLoading(at point: CGPoint) -> Bool {
+        let index = firstPage(endingAfter: point.y)
+        return pending.contains(index) && pages.frames[index].contains(point)
+    }
+
+    func prefetch(from minY: CGFloat, through maxY: CGFloat) {
+        var index = firstPage(endingAfter: minY)
+        while index < pages.count, pages.frames[index].minY <= maxY {
+            load(index)
+            index += 1
+        }
+    }
+
+    private func firstPage(endingAfter y: CGFloat) -> Int {
+        var lower = 0
+        var upper = pages.count
+        while lower < upper {
+            let middle = lower + (upper - lower) / 2
+            if pages.frames[middle].maxY <= y {
+                lower = middle + 1
+            } else {
+                upper = middle
+            }
+        }
+        return lower
+    }
+
+    private func load(_ index: Int) {
+        guard linksByPage[index] == nil, pending.insert(index).inserted else { return }
+        pages.withDocument { [weak self, pages] document in
+            let links = Self.links(on: index, in: document, pages: pages)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pending.remove(index)
+                self.linksByPage[index] = links
+                self.didLoadPage?()
+            }
+        }
+    }
+
+    private nonisolated static func links(on index: Int, in document: PDFDocument?, pages: PDFPages) -> [PDFLink] {
         guard let document, let page = document.page(at: index),
               let transform = pages.pageTransform(index) else { return [] }
         return page.annotations.compactMap { annotation in
             guard annotation.type == "Link",
-                  let target = target(for: annotation, in: document) else { return nil }
+                  let target = target(for: annotation, in: document, pages: pages) else { return nil }
             return PDFLink(rect: annotation.bounds.applying(transform), target: target)
         }
     }
 
-    private func target(for annotation: PDFAnnotation, in document: PDFDocument) -> PDFLink.Target? {
+    private nonisolated static func target(for annotation: PDFAnnotation, in document: PDFDocument, pages: PDFPages) -> PDFLink.Target? {
         let action = annotation.action
         if let destination = annotation.destination ?? (action as? PDFActionGoTo)?.destination {
             guard let page = destination.page else { return nil }

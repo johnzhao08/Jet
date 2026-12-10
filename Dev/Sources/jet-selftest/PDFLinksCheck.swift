@@ -69,7 +69,24 @@ func checkPDFLinks(work: URL) throws {
     try replacement.write(to: url, options: .atomic)
     guard let freshPages = PDFPages(url: url) else { throw CocoaError(.fileReadCorruptFile) }
 
-    let links = PDFLinks(pages: pages)
+    func loadLinks(_ pages: PDFPages) -> PDFLinks {
+        let links = PDFLinks(pages: pages)
+        var loaded = 0
+        links.didLoadPage = { loaded += 1 }
+        let hit = CGPoint(x: pages.frames[0].midX, y: pages.frames[0].midY)
+        expect(links.link(at: hit) == nil && links.isLoading(at: hit),
+               "the first PDF lookup returns while its page loads")
+        links.prefetch(from: 0, through: pages.height)
+        let deadline = Date().addingTimeInterval(5)
+        while loaded < pages.count, Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        expect(loaded == pages.count && !links.isLoading(at: hit), "PDF pages publish links to the main thread")
+        links.didLoadPage = nil
+        return links
+    }
+
+    let links = loadLinks(pages)
     let normalScale = pages.frames[0].width / crop.width
     let rotatedScale = pages.frames[1].width / crop.height
     func firstPagePoint(_ x: CGFloat) -> CGPoint {
@@ -105,7 +122,7 @@ func checkPDFLinks(work: URL) throws {
     } else {
         expect(false, "the original PDF snapshot keeps its link after atomic replacement")
     }
-    if case .web(let url)? = PDFLinks(pages: freshPages).link(at: firstPagePoint(110))?.target {
+    if case .web(let url)? = loadLinks(freshPages).link(at: firstPagePoint(110))?.target {
         expect(url == replacementWeb, "a fresh PDF snapshot follows the replacement file's link")
     } else {
         expect(false, "a fresh PDF snapshot follows the replacement file's link")

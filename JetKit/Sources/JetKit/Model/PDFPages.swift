@@ -2,6 +2,7 @@ import Foundation
 import CoreGraphics
 import ImageIO
 import PencilKit
+import PDFKit
 
 /// A PDF laid out for annotating: its pages stacked top to bottom, each scaled to the handwriting
 /// page width (`InkDocument.pageWidth`), so ink drawn over it is stored in the same page points as
@@ -11,7 +12,8 @@ public final class PDFPages: @unchecked Sendable {
     public static let gap: CGFloat = 24
 
     public let url: URL?
-    let data: Data?
+    private let pdfKit: PDFKitSnapshot
+    private let pageTransforms: [CGAffineTransform?]
     public let document: CGPDFDocument
     /// Each page's place, in page points.
     public let frames: [CGRect]
@@ -51,17 +53,24 @@ public final class PDFPages: @unchecked Sendable {
     init?(document: CGPDFDocument, url: URL? = nil, data: Data? = nil) {
         guard document.numberOfPages > 0, !document.isEncrypted || document.isUnlocked else { return nil }
         self.url = url
-        self.data = data
+        pdfKit = PDFKitSnapshot(data: data)
         self.document = document
         var frames: [CGRect] = []
+        var transforms: [CGAffineTransform?] = []
         var y = Self.gap
         for number in 1...document.numberOfPages {
-            let size = document.page(at: number).map(Self.displaySize) ?? CGSize(width: 612, height: 792)
+            let page = document.page(at: number)
+            let size = page.map(Self.displaySize) ?? CGSize(width: 612, height: 792)
             let height = InkDocument.pageWidth * size.height / max(size.width, 1)
-            frames.append(CGRect(x: 0, y: y, width: InkDocument.pageWidth, height: height))
+            let frame = CGRect(x: 0, y: y, width: InkDocument.pageWidth, height: height)
+            frames.append(frame)
+            let rect = CGRect(origin: .zero, size: frame.size)
+            let flip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: frame.minX, ty: frame.maxY)
+            transforms.append(page.flatMap { Self.drawingTransform($0, in: rect)?.concatenating(flip) })
             y += height + Self.gap
         }
         self.frames = frames
+        pageTransforms = transforms
         height = y
     }
 
@@ -79,11 +88,12 @@ public final class PDFPages: @unchecked Sendable {
 
     /// Maps PDF page coordinates into the stacked pages, with y pointing down.
     func pageTransform(_ index: Int) -> CGAffineTransform? {
-        guard frames.indices.contains(index), let page = page(index) else { return nil }
-        let frame = frames[index]
-        let rect = CGRect(origin: .zero, size: frame.size)
-        let flip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: frame.minX, ty: frame.maxY)
-        return Self.drawingTransform(page, in: rect)?.concatenating(flip)
+        pageTransforms.indices.contains(index) ? pageTransforms[index] : nil
+    }
+
+    /// Runs on the snapshot's serial queue. Use the document and its PDFKit objects only inside the callback.
+    func withDocument(_ body: @escaping @Sendable (PDFDocument?) -> Void) {
+        pdfKit.withDocument(body)
     }
 
     private static func drawingTransform(_ page: CGPDFPage, in rect: CGRect) -> CGAffineTransform? {
@@ -174,6 +184,21 @@ public final class PDFPages: @unchecked Sendable {
         }
         context.closePDF()
         return output as Data
+    }
+}
+
+/// The queue owns the PDFKit document for this snapshot, including its lazy initialization.
+private final class PDFKitSnapshot: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "Jet.PDFKitSnapshot", qos: .userInitiated)
+    private let data: Data?
+    private lazy var document = data.flatMap { PDFDocument(data: $0) }
+
+    init(data: Data?) {
+        self.data = data
+    }
+
+    func withDocument(_ body: @escaping @Sendable (PDFDocument?) -> Void) {
+        queue.async { body(self.document) }
     }
 }
 

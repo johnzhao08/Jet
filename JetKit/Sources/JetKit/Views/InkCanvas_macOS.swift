@@ -95,6 +95,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     private var tabletEraser = false
     private var pointerMonitor: Any?
     private var pdfLinks: PDFLinks?
+    private weak var observedPDFClip: NSClipView?
     /// Bumped to cancel a pending clean-up of the preview.
     private var previewToken = 0
 
@@ -159,6 +160,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         let pdfChanged = pdf !== pdfLinks?.pages
         if pdfChanged {
             pdfLinks = pdf.map { PDFLinks(pages: $0) }
+            pdfLinks?.didLoadPage = { [weak self] in self?.refreshCursor() }
             pressedLink = nil
         }
         self.scale = scale
@@ -174,6 +176,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         if toolChanged {
             if tool != .text { endTextEditing() }
         }
+        updatePDFPrefetch()
         if toolChanged || pdfChanged { refreshCursor() }
         layoutTextEditor()
     }
@@ -272,6 +275,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        updatePDFPrefetch()
         if window != nil, pointerMonitor == nil {
             // A tablet reports which end of the pen is near before any touch: the eraser end erases.
             pointerMonitor = NSEvent.addLocalMonitorForEvents(matching: [.tabletProximity, .flagsChanged]) { [weak self] event in
@@ -291,6 +295,38 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
             pointerMonitor = nil
             tabletEraser = false
         }
+    }
+
+    override func layout() {
+        super.layout()
+        updatePDFPrefetch()
+    }
+
+    private func updatePDFPrefetch() {
+        let clip = window != nil && pdfLinks != nil ? enclosingScrollView?.contentView : nil
+        if clip !== observedPDFClip {
+            if let observedPDFClip {
+                NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: observedPDFClip)
+            }
+            observedPDFClip = clip
+            if let clip {
+                clip.postsBoundsChangedNotifications = true
+                NotificationCenter.default.addObserver(self, selector: #selector(pdfClipBoundsChanged(_:)),
+                                                       name: NSView.boundsDidChangeNotification, object: clip)
+            }
+        }
+        prefetchPDFLinks()
+    }
+
+    @objc private func pdfClipBoundsChanged(_ notification: Notification) {
+        prefetchPDFLinks()
+    }
+
+    private func prefetchPDFLinks() {
+        let visible = visibleRect
+        guard observedPDFClip != nil, let pdfLinks, !visible.isEmpty else { return }
+        pdfLinks.prefetch(from: origin.y + visible.minY / scale - PDFPages.gap,
+                          through: origin.y + visible.maxY / scale + PDFPages.gap)
     }
 
     private func handleProximity(_ event: NSEvent) {
@@ -348,7 +384,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     }
 
     private func refreshCursor(modifiers: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
-        guard let window else { return }
+        guard let window, window.isKeyWindow else { return }
         let mouse = convert(window.mouseLocationOutsideOfEventStream, from: nil)
         guard visibleRect.contains(mouse) else { return }
         if (pan == nil || pressedLink != nil), canFollowLink(modifiers), pdfLinks?.link(at: pagePoint(at: mouse)) != nil {
@@ -483,12 +519,17 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     override func mouseDown(with event: NSEvent) {
         reconcileGeneration(model.generation)
         let local = convert(event.locationInWindow, from: nil)
-        if canFollowLink(event.modifierFlags), let link = pdfLinks?.link(at: pagePoint(at: local)) {
-            window?.makeFirstResponder(self)
-            endTextEditing()
-            pressedLink = link
-            beginPan(at: event.locationInWindow)
-            return
+        if canFollowLink(event.modifierFlags), let pdfLinks {
+            let point = pagePoint(at: local)
+            let link = pdfLinks.link(at: point)
+            // A click while the page is loading starts a pan, keeping PDFKit off the event path.
+            if link != nil || pdfLinks.isLoading(at: point) {
+                window?.makeFirstResponder(self)
+                endTextEditing()
+                pressedLink = link
+                beginPan(at: event.locationInWindow)
+                return
+            }
         }
         if !model.isEditable || effectiveTool == .hand {
             // Moving around only: no text editing or ink (choosing the Hand closed any open editor).
