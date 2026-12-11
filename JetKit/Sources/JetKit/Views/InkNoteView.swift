@@ -730,6 +730,15 @@ private struct PDFScrollRestorer: NSViewRepresentable {
             // A trackpad or scroller drag is the person scrolling, even while the pages are still resizing.
             center.addObserver(self, selector: #selector(userScrolls), name: NSScrollView.willStartLiveScrollNotification,
                                object: scrollView)
+            center.addObserver(self, selector: #selector(userScrolled), name: NSScrollView.didEndLiveScrollNotification,
+                               object: scrollView)
+        }
+
+        /// Where a drag ended is saved, even if the pages were still resizing while it ran.
+        @objc private func userScrolled() {
+            guard settled, let clip = scrollView?.contentView else { return }
+            noteGeometry(of: clip)
+            save()
         }
 
         @objc private func userScrolls() {
