@@ -94,12 +94,45 @@ public final class VaultSession {
     private(set) var recentNotes: [String] = []
     /// Where each PDF was last scrolled to, in page points from the top. Per device, by vault-relative path.
     private(set) var pdfScroll: [String: CGFloat] = [:]
+    /// Paths that moved or were deleted, with the `pdfScrollEpoch` after it: a view's `scrollMemory` made
+    /// earlier can no longer save under them.
+    private var pdfScrollRetired: [(epoch: Int, path: String)] = []
+    private(set) var pdfScrollEpoch = 0
+    @ObservationIgnored private var pdfScrollWrite: Task<Void, Never>?
 
     func setPDFScroll(_ offset: CGFloat, for path: String) {
         let value = offset > 1 ? offset : nil
         guard pdfScroll[path] != value else { return }
         pdfScroll[path] = value
+        guard pdfScrollWrite == nil else { return }
+        pdfScrollWrite = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            self?.writePDFScroll()
+        }
+    }
+
+    /// Writes the positions to this device's defaults now (they are otherwise written shortly after a change).
+    func writePDFScroll() {
+        pdfScrollWrite?.cancel()
+        pdfScrollWrite = nil
         defaults.set(pdfScroll.mapValues { Double($0) }, forKey: key("pdfScroll"))
+    }
+
+    func retirePDFScroll(_ path: String) {
+        pdfScrollEpoch += 1
+        pdfScrollRetired.append((pdfScrollEpoch, path))
+    }
+
+    /// Whether a memory made at `epoch` may still save under `path`.
+    func canSavePDFScroll(_ path: String, since epoch: Int) -> Bool {
+        !pdfScrollRetired.contains { $0.epoch > epoch && Self.covers($0.path, path) }
+    }
+
+    /// Drops the positions of `path` and anything under it.
+    func forgetPDFScroll(under path: String) {
+        retirePDFScroll(path)
+        pdfScroll = pdfScroll.filter { !Self.covers(path, $0.key) }
+        writePDFScroll()
     }
 
     func navigate(back: Bool) {
@@ -126,11 +159,10 @@ public final class VaultSession {
         forwardPaths = forwardPaths.map(remap)
         recentNotes = recentNotes.map(remap)
         defaults.set(recentNotes, forKey: key("recentNotes"))
-        let moved = pdfScroll.filter { remap($0.key) != $0.key }
-        if !moved.isEmpty {
-            for (path, offset) in moved { pdfScroll[path] = nil; pdfScroll[remap(path)] = offset }
-            defaults.set(pdfScroll.mapValues { Double($0) }, forKey: key("pdfScroll"))
-        }
+        // Views that were saving to the old path stop (see `scrollMemory(for:)`).
+        retirePDFScroll(old)
+        for (path, offset) in pdfScroll where remap(path) != path { pdfScroll[path] = nil; pdfScroll[remap(path)] = offset }
+        writePDFScroll()
     }
 
     /// Where new notes and folders go when chosen apart from what's open (the sidebar's Home, or a
@@ -511,7 +543,7 @@ public final class VaultSession {
     /// How `delete` removes a file or folder. Tests replace it to make removal fail partway.
     nonisolated(unsafe) static var removeItem: (URL) throws -> Void = { try VaultSession.forceRemove($0) }
 
-    private static func covers(_ target: String, _ path: String) -> Bool {
+    static func covers(_ target: String, _ path: String) -> Bool {
         path == target || path.hasPrefix(target + "/")
     }
 
@@ -554,7 +586,7 @@ public final class VaultSession {
         unprotectedEdits.removeAll { covered($0.relativePath) && removed($0.relativePath) }
         strandedRecords.removeAll { covered($0.relativePath) && removed($0.relativePath) }
         if let selected = selection, covered(selected), presence(selected) == .absent { selection = nil }
-        if pathGone { orderRenamed(from: path, to: nil) }
+        if pathGone { orderRenamed(from: path, to: nil); forgetPDFScroll(under: path) }
         if firstError == nil, presence(path) == .unknown {
             firstError = CocoaError(.fileReadNoPermission)
         }

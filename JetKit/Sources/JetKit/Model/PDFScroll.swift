@@ -11,6 +11,11 @@ struct PDFScrollMemory {
 extension VaultSession {
     /// The memory for the PDF or image at `path`.
     func scrollMemory(for path: String) -> PDFScrollMemory {
-        PDFScrollMemory(offset: pdfScroll[path] ?? 0, save: { [weak self] in self?.setPDFScroll($0, for: path) })
+        let epoch = pdfScrollEpoch
+        return PDFScrollMemory(offset: pdfScroll[path] ?? 0, save: { [weak self] offset in
+            // A rename, move or delete since this was made means `path` is no longer the PDF's place.
+            guard let self, self.canSavePDFScroll(path, since: epoch) else { return }
+            self.setPDFScroll(offset, for: path)
+        })
     }
 }
