@@ -220,11 +220,12 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         // A finger tap on a PDF link follows it (it only takes touches that land on a link, so ink never waits for it).
         if let pdfLinks {
             pdfLinks.didLoadPage = { [weak self] in
-                self?.prefetchLinks()
-                // A tap that came before its page's links had loaded.
-                if let self, let point = self.pendingLinkPoint, !pdfLinks.isLoading(at: point) {
+                guard let self else { return }
+                self.prefetchLinks()
+                // A tap that came before its page's links had loaded, if links are still what a tap does.
+                if let point = self.pendingLinkPoint, self.pdfLinks?.isLoading(at: point) == false {
                     self.pendingLinkPoint = nil
-                    self.followLink(at: point)
+                    if self.linkTapsAllowed { self.followLink(at: point) }
                 }
             }
             linkTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
@@ -338,6 +339,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        pendingLinkPoint = nil
         endTextEditing(refocus: false)
         stopPlacingText()
         cancelSpaceDrag()
@@ -653,9 +655,21 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         if model.mode != newMode { model.mode = newMode }
     }
 
+    /// Whether a finger draws (Draw with Finger, in the app or the system's Apple Pencil settings).
+    private var fingersDraw: Bool {
+        canvas.drawingPolicy == .anyInput
+            || (canvas.drawingPolicy == .default && !UIPencilInteraction.prefersPencilOnlyDrawing)
+    }
+
+    /// Whether a finger tap may follow a PDF link: not while text is placed or typed, or the lasso or Insert Space is on.
+    private var linkTapsAllowed: Bool {
+        (mode == .draw || mode == .pan || !model.isEditable) && !placingText && textEditor == nil
+    }
+
     /// Which gestures are live for the current mode.
     private func applyModeState() {
         let inserting = model.isEditable && mode == .insertSpace
+        pendingLinkPoint = nil
         let panning = !model.isEditable || mode == .pan
         insertSpacePan.isEnabled = inserting
         // No ink while text is being placed or typed: a Pencil touch off the editor only finishes it.
@@ -683,8 +697,6 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private func lassoGestureEnded(_ path: [CGPoint], _ touchType: UITouch.TouchType) {
         guard mode == .lasso, let start = path.first, let end = path.last else { return }
         // Fingers only lasso when they draw; otherwise they were scrolling.
-        let fingersDraw = canvas.drawingPolicy == .anyInput
-            || (canvas.drawingPolicy == .default && !UIPencilInteraction.prefersPencilOnlyDrawing)
         guard touchType == .pencil || fingersDraw else { return }
         let length = zip(path, path.dropFirst()).reduce(CGFloat(0)) { $0 + hypot($1.1.x - $1.0.x, $1.1.y - $1.0.y) }
         let isTap = length * max(canvas.zoomScale, 0.01) < 12
@@ -1368,13 +1380,13 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             return model.text(at: pagePoint(touch.location(in: canvas))) != nil
         }
         if gestureRecognizer === linkTap {
-            // Not while text is placed or typed, or the lasso or Insert Space owns the touch.
-            guard mode == .draw || mode == .pan || !model.isEditable, !placingText, textEditor == nil,
-                  let pdfLinks else { return false }
+            // A newer touch replaces a tap still waiting for its page's links.
+            pendingLinkPoint = nil
+            guard linkTapsAllowed, let pdfLinks else { return false }
             let point = pagePoint(touch.location(in: canvas))
             if model.isEditable, mode == .draw {
                 // Fingers that draw, and typed text (editTextTap's), keep their touches.
-                if canvas.drawingPolicy == .anyInput || model.text(at: point) != nil { return false }
+                if fingersDraw || model.text(at: point) != nil { return false }
             }
             // A page whose links are still loading takes the tap too; it's followed once they arrive.
             return pdfLinks.link(at: point) != nil || pdfLinks.isLoading(at: point)
