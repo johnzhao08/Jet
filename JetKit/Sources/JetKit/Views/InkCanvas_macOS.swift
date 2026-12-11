@@ -493,7 +493,23 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     /// Pinching on the trackpad zooms the page, like the magnifier menu.
     override func magnify(with event: NSEvent) {
-        model.setZoom(model.currentZoom * (1 + event.magnification))
+        let old = max(model.currentZoom, 0.01)
+        // The page point under the pointer, and where in the window's scroll area the pointer is.
+        let clip = enclosingScrollView?.contentView
+        let anchor = clip.map { $0.convert(event.locationInWindow, from: nil) }
+        model.setZoom(old * (1 + event.magnification))
+        // The page is laid out at the new scale on the next pass; scroll so the anchor stays under the pointer
+        // (otherwise the offset stays in points and a different part of the page slides into view).
+        guard let clip, let anchor, let scrollView = enclosingScrollView else { return }
+        let ratio = model.currentZoom / old
+        guard abs(ratio - 1) > 0.0001 else { return }
+        let origin = clip.bounds.origin
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            var proposed = clip.bounds
+            proposed.origin = NSPoint(x: anchor.x * ratio - (anchor.x - origin.x), y: anchor.y * ratio - (anchor.y - origin.y))
+            self.scroll(to: proposed, in: scrollView)
+        }
     }
 
     // MARK: Moving the page around
