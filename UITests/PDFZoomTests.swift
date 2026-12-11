@@ -1,9 +1,14 @@
 #if os(iOS)
 import XCTest
+import CoreGraphics
 
-/// Pinch-zooming a PDF on iPad keeps the page under the middle of the view where it was.
-/// Relies on the "ink-page-canvas" accessibility value "N strokes, scroll y Y, zoom Z" and the
-/// Debug-only JET_UI_TEST_PDF_PAGES seed, which puts Pages.pdf in the test vault.
+/// Pinch-zooming a PDF on iPad keeps the page under the middle of the view where it was, and keeps the ink
+/// on the page. Relies on:
+///  - the "ink-page-canvas" accessibility value "N strokes, scroll y Y, zoom Z";
+///  - the Debug-only JET_UI_TEST_PDF_PAGES seed: Pages.pdf whose pages each have a red rectangle, and a
+///    sidecar with a blue cross of ink centred on each rectangle.
+/// The alignment check reads a screenshot's pixels: the centre of the visible blue ink must stay on the
+/// centre of the visible red rectangle (a drift means the ink and the page layers fell out of step).
 final class PDFZoomTests: XCTestCase {
     private var app: XCUIApplication!
     private let vault = UUID()
@@ -22,17 +27,21 @@ final class PDFZoomTests: XCTestCase {
             let hierarchy = XCTAttachment(string: app.debugDescription)
             hierarchy.lifetime = .keepAlways
             add(hierarchy)
+            let shot = XCTAttachment(screenshot: app.screenshot())
+            shot.lifetime = .keepAlways
+            add(shot)
         }
         app.terminate()
         removeUITestVault(vault)
     }
 
     private var canvas: XCUIElement { app.scrollViews["ink-page-canvas"].firstMatch }
+    private var canvasValue: String { (canvas.value as? String) ?? "" }
 
     private struct State { var y: CGFloat; var zoom: CGFloat }
 
     private var state: State? {
-        let value = (canvas.value as? String) ?? ""
+        let value = canvasValue
         guard let y = value.range(of: #"scroll y (-?\d+)"#, options: .regularExpression),
               let z = value.range(of: #"zoom (\d+\.\d+)"#, options: .regularExpression),
               let yy = Double(value[y].dropFirst("scroll y ".count)),
@@ -40,49 +49,138 @@ final class PDFZoomTests: XCTestCase {
         return State(y: CGFloat(yy), zoom: CGFloat(zz))
     }
 
+    private var zoom: CGFloat { state?.zoom ?? 0 }
+
     /// The page point (in page points) at the vertical middle of the view.
-    private func centerPageY() throws -> CGFloat {
-        let s = try XCTUnwrap(state, "canvas value: \((canvas.value as? String) ?? "nil")")
-        return (s.y + canvas.frame.height / 2) / s.zoom
+    private var centerPageY: CGFloat? {
+        state.map { ($0.y + canvas.frame.height / 2) / $0.zoom }
     }
 
-    private func settle() { Thread.sleep(forTimeInterval: 1.0) }
+    /// Waits until `condition` holds, polling the app's accessibility state.
+    private func wait(_ message: String, timeout: TimeInterval = 10, until condition: @escaping () -> Bool) {
+        let done = expectation(for: NSPredicate { _, _ in condition() }, evaluatedWith: nil)
+        XCTWaiter().wait(for: [done], timeout: timeout)
+        XCTAssertTrue(condition(), message + "\nvalue: \(canvasValue)")
+    }
 
-    func testPinchKeepsThePlaceOnThePage() throws {
+    /// Waits for the canvas's reported scroll and zoom to stop changing (a pinch settles and bounces back).
+    private func waitUntilStable() {
+        var last = canvasValue
+        var since = Date()
+        wait("The page stops moving", timeout: 15) {
+            let now = self.canvasValue
+            if now != last { last = now; since = Date() }
+            return !now.isEmpty && Date().timeIntervalSince(since) > 0.7
+        }
+    }
+
+    // MARK: Pixels
+
+    private struct Alignment { var dx: CGFloat; var dy: CGFloat }
+
+    /// How far the centre of the blue ink is from the centre of the red landmark, as a fraction of the
+    /// landmark's size; nil when either is not (fully) on screen.
+    private func inkOffsetFromLandmark() -> Alignment? {
+        guard let image = canvas.screenshot().image.cgImage else { return nil }
+        let width = image.width, height = image.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        guard let context = CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        var red = (minX: width, maxX: -1, minY: height, maxY: -1)
+        var blue = red
+        for y in stride(from: 0, to: height, by: 2) {
+            for x in stride(from: 0, to: width, by: 2) {
+                let i = (y * width + x) * 4
+                let r = Int(pixels[i]), g = Int(pixels[i + 1]), b = Int(pixels[i + 2])
+                if r > 180, g < 70, b < 70 {
+                    red = (min(red.minX, x), max(red.maxX, x), min(red.minY, y), max(red.maxY, y))
+                } else if b > 180, r < 90, g < 90 {
+                    blue = (min(blue.minX, x), max(blue.maxX, x), min(blue.minY, y), max(blue.maxY, y))
+                }
+            }
+        }
+        guard red.maxX > red.minX, blue.maxX > blue.minX else { return nil }
+        // A landmark touching the screenshot's edge is cut off, so its centre means nothing.
+        guard red.minX > 4, red.minY > 4, red.maxX < width - 6, red.maxY < height - 6 else { return nil }
+        let size = CGSize(width: red.maxX - red.minX, height: red.maxY - red.minY)
+        return Alignment(dx: CGFloat((blue.minX + blue.maxX) - (red.minX + red.maxX)) / 2 / size.width,
+                         dy: CGFloat((blue.minY + blue.maxY) - (red.minY + red.maxY)) / 2 / size.height)
+    }
+
+    private func assertInkAligned(_ step: String) {
+        guard let alignment = inkOffsetFromLandmark() else {
+            // Landmark cut off by the screen at this zoom: not measurable, the scroll checks still apply.
+            return
+        }
+        XCTAssertEqual(alignment.dx, 0, accuracy: 0.1, "\(step): ink drifted sideways off the landmark\n\(canvasValue)")
+        XCTAssertEqual(alignment.dy, 0, accuracy: 0.1, "\(step): ink drifted vertically off the landmark\n\(canvasValue)")
+    }
+
+    // MARK: Test
+
+    func testPinchKeepsThePlaceAndTheInkOnThePage() throws {
         let row = app.descendants(matching: .any)["vault-row-Pages.pdf"].firstMatch
         if !row.waitForExistence(timeout: 5) {
             let sidebar = app.buttons["Show Sidebar"].firstMatch
             XCTAssertTrue(sidebar.waitForExistence(timeout: 10), app.debugDescription)
             sidebar.tap()
         }
-        XCTAssertTrue(row.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(row.waitForExistence(timeout: 10), app.debugDescription)
         row.tap()
         XCTAssertTrue(canvas.waitForExistence(timeout: 10), app.debugDescription)
-        settle()
+        waitUntilStable()
+        let fit = zoom
+        XCTAssertGreaterThan(fit, 0.5, "Opens at the page's width: \(canvasValue)")
+        XCTAssertTrue(canvasValue.hasPrefix("12 strokes"), "The seeded ink loaded: \(canvasValue)")
 
-        // Scroll to roughly the middle of page 3.
-        for _ in 0..<12 {
-            canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
-                .press(forDuration: 0.05, thenDragTo: canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)),
+        // The Hand tool, so the setup drags scroll instead of drawing.
+        let hand = app.descendants(matching: .any)["ink-tool-hand"].firstMatch
+        XCTAssertTrue(hand.waitForExistence(timeout: 10), app.debugDescription)
+        hand.tap()
+
+        // Scroll to the landmark on page 3 (its centre is about 2,560 page points down).
+        for _ in 0..<25 {
+            guard let y = centerPageY else { break }
+            if abs(y - 2560) < 120 { break }
+            let from = y < 2560 ? 0.75 : 0.25, to = y < 2560 ? 0.25 : 0.75
+            canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: from))
+                .press(forDuration: 0.05, thenDragTo: canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: to)),
                        withVelocity: .slow, thenHoldForDuration: 0.1)
-            if (try? centerPageY()).map({ $0 > 2.5 * 1100 }) == true { break }
+            waitUntilStable()
         }
-        settle()
-        let start = try centerPageY()
-        add(XCTAttachment(string: "start value: \((canvas.value as? String) ?? "") centerPageY \(start)"))
-        XCTAssertGreaterThan(start, 1900, "scrolled well into the document: \((canvas.value as? String) ?? "")")
+        let start = try XCTUnwrap(centerPageY, canvasValue)
+        XCTAssertEqual(start, 2560, accuracy: 200, "Scrolled to page 3: \(canvasValue)")
+        XCTAssertNotNil(inkOffsetFromLandmark(), "The landmark is on screen to measure at the start")
+        assertInkAligned("before zooming")
 
-        var log: [String] = []
-        for (name, scale, velocity) in [("in", 2.0, 2.0), ("out", 0.5, -2.0), ("in again", 1.8, 2.0),
-                                        ("below fit", 0.3, -2.0), ("out of range", 0.2, -3.0)] as [(String, CGFloat, CGFloat)] {
+        func pinch(_ name: String, scale: CGFloat, velocity: CGFloat, check: (CGFloat, CGFloat) -> Void) throws {
+            let before = zoom
             canvas.pinch(withScale: scale, velocity: velocity)
-            settle()
-            let now = try centerPageY()
-            log.append("\(name): \((canvas.value as? String) ?? "") centerPageY \(Int(now)) (start \(Int(start)))")
-            // 600 page points is most of a page: the page changed, not just a little drift.
-            XCTAssertEqual(now, start, accuracy: 150, "pinch \(name) moved the page\n" + log.joined(separator: "\n"))
+            waitUntilStable()
+            check(before, zoom)
+            let now = try XCTUnwrap(centerPageY, canvasValue)
+            // 300 page points is a third of a page: the same place, not the next page.
+            XCTAssertEqual(now, start, accuracy: 300, "pinch \(name) moved the page (\(Int(now)) vs \(Int(start)))\n\(canvasValue)")
+            assertInkAligned("after pinch \(name)")
         }
-        print("PDFZOOM LOG\n" + log.joined(separator: "\n"))
+
+        try pinch("in", scale: 2, velocity: 2) { before, after in
+            XCTAssertGreaterThan(after, before * 1.3, "Zoom grew: \(before) to \(after)")
+        }
+        try pinch("out", scale: 0.6, velocity: -2) { before, after in
+            XCTAssertLessThan(after, before * 0.9, "Zoom shrank: \(before) to \(after)")
+        }
+        try pinch("in again", scale: 1.8, velocity: 2) { before, after in
+            XCTAssertGreaterThan(after, before * 1.3, "Zoom grew: \(before) to \(after)")
+        }
+        try pinch("below fit", scale: 0.2, velocity: -3) { _, after in
+            XCTAssertEqual(after, fit, accuracy: 0.02, "Pinching below fit bounces back to fit")
+        }
+        try pinch("below fit again", scale: 0.3, velocity: -2) { _, after in
+            XCTAssertEqual(after, fit, accuracy: 0.02, "Stays at fit")
+        }
     }
 }
 #endif
