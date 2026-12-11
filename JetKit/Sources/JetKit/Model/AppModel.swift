@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Observation
 #if canImport(UIKit)
@@ -76,6 +77,15 @@ public final class AppModel {
                     try "# Root\n".write(to: root.appendingPathComponent("Root.md"), atomically: true, encoding: .utf8)
                     try "# Another\n".write(to: root.appendingPathComponent("Another.md"), atomically: true, encoding: .utf8)
                     try "# Nested\n".write(to: root.appendingPathComponent("Folder/Nested.md"), atomically: true, encoding: .utf8)
+                }
+                // A multi-page PDF for the zoom UI test.
+                if let count = ProcessInfo.processInfo.environment["JET_UI_TEST_PDF_PAGES"].flatMap(Int.init), count > 0,
+                   !FileManager.default.fileExists(atPath: root.appendingPathComponent("Pages.pdf").path) {
+                    var page = CGRect(x: 0, y: 0, width: 612, height: 792)
+                    if let pdf = CGContext(root.appendingPathComponent("Pages.pdf") as CFURL, mediaBox: &page, nil) {
+                        for _ in 0..<count { pdf.beginPDFPage(nil); pdf.endPDFPage() }
+                        pdf.closePDF()
+                    }
                 }
                 // A failed save left unsaved text for Root.md: it is offered for Restore when the note opens.
                 // Recovery storage moves to a throwaway folder; only this Debug-only vault does that.

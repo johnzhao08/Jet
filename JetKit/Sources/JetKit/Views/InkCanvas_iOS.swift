@@ -1582,11 +1582,13 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         let count = canvas.drawing.strokes.count
         canvas.accessibilityValue = (count == 1 ? "1 stroke" : "\(count) strokes")
             + ", scroll y \(Int(canvas.contentOffset.y.rounded()))"
+            + ", zoom \(String(format: "%.3f", canvas.zoomScale))"
     }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         pendingLinkPoint = nil
         prefetchLinks()
+        updateAccessibilityValue()
         pageContent.layout(pageSize: CGSize(width: pageWidth, height: pageHeight), zoom: canvas.zoomScale)
         syncMovingInk()
         updateSpaceGuide()
