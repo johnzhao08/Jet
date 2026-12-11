@@ -57,6 +57,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     PKToolPickerObserver, UIGestureRecognizerDelegate, UITextViewDelegate {
     private let model: InkNoteModel
     private let pdf: PDFPages?
+    /// The links on the PDF's pages, followed by a finger tap.
+    private let pdfLinks: PDFLinks?
     private let canvas = PKCanvasView()
     private let paperView = PaperLinesView()
     private let pageContent: PageContentView
@@ -125,6 +127,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private var textMove: (text: InkText, start: CGPoint, before: [InkText])?
     private lazy var placeTextTap = UITapGestureRecognizer(target: self, action: #selector(handlePlaceTextTap(_:)))
     private lazy var editTextTap = UITapGestureRecognizer(target: self, action: #selector(handleEditTextTap(_:)))
+    private lazy var linkTap = UITapGestureRecognizer(target: self, action: #selector(handleLinkTap(_:)))
     private var keyboardObserver: NSObjectProtocol?
     private var undoObservers: [NSObjectProtocol] = []
 
@@ -143,6 +146,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     init(model: InkNoteModel, root: URL, tools: [InkPickerTool], pdf: PDFPages? = nil) {
         self.model = model
         self.pdf = pdf
+        pdfLinks = pdf.flatMap { $0.url == nil ? nil : PDFLinks(pages: $0) }
         self.tools = tools
         pageContent = PageContentView(root: root)
         toolPicker = PKToolPicker()
@@ -211,6 +215,14 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         editTextTap.delegate = self
         canvas.addGestureRecognizer(editTextTap)
         canvas.drawingGestureRecognizer.require(toFail: editTextTap)
+        // A finger tap on a PDF link follows it (it only takes touches that land on a link, so ink never waits for it).
+        if let pdfLinks {
+            pdfLinks.didLoadPage = { [weak self] in self?.prefetchLinks() }
+            linkTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            linkTap.delegate = self
+            canvas.addGestureRecognizer(linkTap)
+            canvas.drawingGestureRecognizer.require(toFail: linkTap)
+        }
         keyboardObserver = NotificationCenter.default.addObserver(
             forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main
         ) { [weak self] note in
@@ -346,6 +358,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             canvas.contentOffset = CGPoint(x: 0, y: pageY > 0 ? pageY * zoom : -canvas.adjustedContentInset.top)
         }
         updatePaper()
+        prefetchLinks()
     }
 
     // MARK: State from SwiftUI
@@ -1127,6 +1140,33 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         beginTextEditing(model.text(at: point), at: point)
     }
 
+    /// Loads the links of the pages on screen, so a tap on one finds it.
+    private func prefetchLinks() {
+        guard let pdfLinks, canvas.bounds.height > 0 else { return }
+        let zoom = max(canvas.zoomScale, 0.01)
+        pdfLinks.prefetch(from: canvas.contentOffset.y / zoom,
+                          through: (canvas.contentOffset.y + canvas.bounds.height) / zoom)
+    }
+
+    @objc private func handleLinkTap(_ tap: UITapGestureRecognizer) {
+        guard tap.state == .ended, let link = pdfLinks?.link(at: pagePoint(tap.location(in: canvas))) else { return }
+        switch link.target {
+        case .web(let url):
+            UIApplication.shared.open(url)
+        case .page(let index, let x, let y):
+            let zoom = max(canvas.zoomScale, 0.01)
+            guard let targetY = pdfLinks?.pages.linkDestinationY(page: index, y: y, viewportTop: canvas.contentOffset.y / zoom,
+                                                                viewportHeight: canvas.bounds.height / zoom) else { return }
+            let inset = canvas.adjustedContentInset
+            var offset = canvas.contentOffset
+            offset.y = min(max(targetY * zoom, 0), max(canvas.contentSize.height - canvas.bounds.height + inset.bottom, 0))
+            if let x, x * zoom < offset.x || x * zoom > offset.x + canvas.bounds.width {
+                offset.x = min(max(x * zoom, 0), max(canvas.contentSize.width - canvas.bounds.width, 0))
+            }
+            canvas.setContentOffset(offset, animated: true)
+        }
+    }
+
     @objc private func handleEditTextTap(_ tap: UITapGestureRecognizer) {
         guard let text = model.text(at: pagePoint(tap.location(in: canvas))) else { return }
         beginTextEditing(text, at: text.origin)
@@ -1305,6 +1345,11 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             guard mode == .draw, !placingText, textEditor == nil else { return false }
             return model.text(at: pagePoint(touch.location(in: canvas))) != nil
         }
+        if gestureRecognizer === linkTap {
+            // Not while text is placed or typed, or the lasso or Insert Space owns the touch.
+            guard mode == .draw || mode == .pan || !model.isEditable, !placingText, textEditor == nil else { return false }
+            return pdfLinks?.link(at: pagePoint(touch.location(in: canvas))) != nil
+        }
         if gestureRecognizer === lassoWatcher { lassoWatcher.zoom = canvas.zoomScale }
         // A picture being moved or resized holds the page as it was; Insert Space waits for it.
         if gestureRecognizer === insertSpacePan, imageDragStart != nil { return false }
@@ -1386,6 +1431,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        prefetchLinks()
         syncMovingInk()
         updateSpaceGuide()
         updatePaper()
@@ -1401,6 +1447,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        prefetchLinks()
         pageContent.layout(pageSize: CGSize(width: pageWidth, height: pageHeight), zoom: canvas.zoomScale)
         syncMovingInk()
         updateSpaceGuide()
