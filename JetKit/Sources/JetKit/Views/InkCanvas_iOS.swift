@@ -83,7 +83,10 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     /// Jet's own Pencil gestures, attached only while the tool picker is hidden: the visible picker handles them.
     private lazy var pencilInteraction = UIPencilInteraction(delegate: self)
 
-    private var mode = InkMode.draw
+    private var mode = InkMode.draw {
+        // Another tool now owns the touches: a link tap still waiting for its page is dropped.
+        didSet { if mode != oldValue { pendingLinkPoint = nil } }
+    }
     /// The selected tool item, the one before it (for the Pencil's "switch to previous tool" while the
     /// picker is hidden) and the tool to go back to once a lasso or insert-space action is done.
     private var currentItemID = ""
@@ -658,7 +661,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     /// Whether a finger draws (Draw with Finger, in the app or the system's Apple Pencil settings).
     private var fingersDraw: Bool {
         canvas.drawingPolicy == .anyInput
-            || (canvas.drawingPolicy == .default && !UIPencilInteraction.prefersPencilOnlyDrawing)
+            || (canvas.drawingPolicy == .default && toolPicker.isVisible && !UIPencilInteraction.prefersPencilOnlyDrawing)
     }
 
     /// Whether a finger tap may follow a PDF link: not while text is placed or typed, or the lasso or Insert Space is on.
@@ -669,7 +672,6 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     /// Which gestures are live for the current mode.
     private func applyModeState() {
         let inserting = model.isEditable && mode == .insertSpace
-        pendingLinkPoint = nil
         let panning = !model.isEditable || mode == .pan
         insertSpacePan.isEnabled = inserting
         // No ink while text is being placed or typed: a Pencil touch off the editor only finishes it.
