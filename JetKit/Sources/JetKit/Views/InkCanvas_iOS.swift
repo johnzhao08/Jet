@@ -128,6 +128,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private lazy var placeTextTap = UITapGestureRecognizer(target: self, action: #selector(handlePlaceTextTap(_:)))
     private lazy var editTextTap = UITapGestureRecognizer(target: self, action: #selector(handleEditTextTap(_:)))
     private lazy var linkTap = UITapGestureRecognizer(target: self, action: #selector(handleLinkTap(_:)))
+    /// Where (page points) a link tap landed on a page whose links were still loading; scrolling or zooming drops it.
+    private var pendingLinkPoint: CGPoint?
     private var keyboardObserver: NSObjectProtocol?
     private var undoObservers: [NSObjectProtocol] = []
 
@@ -217,7 +219,14 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         canvas.drawingGestureRecognizer.require(toFail: editTextTap)
         // A finger tap on a PDF link follows it (it only takes touches that land on a link, so ink never waits for it).
         if let pdfLinks {
-            pdfLinks.didLoadPage = { [weak self] in self?.prefetchLinks() }
+            pdfLinks.didLoadPage = { [weak self] in
+                self?.prefetchLinks()
+                // A tap that came before its page's links had loaded.
+                if let self, let point = self.pendingLinkPoint, !pdfLinks.isLoading(at: point) {
+                    self.pendingLinkPoint = nil
+                    self.followLink(at: point)
+                }
+            }
             linkTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
             linkTap.delegate = self
             canvas.addGestureRecognizer(linkTap)
@@ -1149,21 +1158,34 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     }
 
     @objc private func handleLinkTap(_ tap: UITapGestureRecognizer) {
-        guard tap.state == .ended, let link = pdfLinks?.link(at: pagePoint(tap.location(in: canvas))) else { return }
+        guard tap.state == .ended, let pdfLinks else { return }
+        let point = pagePoint(tap.location(in: canvas))
+        if pdfLinks.isLoading(at: point) {
+            _ = pdfLinks.link(at: point)  // asks for that page's links next
+            pendingLinkPoint = point
+        } else {
+            followLink(at: point)
+        }
+    }
+
+    private func followLink(at point: CGPoint) {
+        guard let link = pdfLinks?.link(at: point) else { return }
         switch link.target {
         case .web(let url):
             UIApplication.shared.open(url)
         case .page(let index, let x, let y):
             let zoom = max(canvas.zoomScale, 0.01)
-            guard let targetY = pdfLinks?.pages.linkDestinationY(page: index, y: y, viewportTop: canvas.contentOffset.y / zoom,
-                                                                viewportHeight: canvas.bounds.height / zoom) else { return }
             let inset = canvas.adjustedContentInset
+            guard let targetY = pdfLinks?.pages.linkDestinationY(
+                page: index, y: y, viewportTop: (canvas.contentOffset.y + inset.top) / zoom,
+                viewportHeight: (canvas.bounds.height - inset.top - inset.bottom) / zoom) else { return }
             var offset = canvas.contentOffset
-            offset.y = min(max(targetY * zoom, 0), max(canvas.contentSize.height - canvas.bounds.height + inset.bottom, 0))
-            if let x, x * zoom < offset.x || x * zoom > offset.x + canvas.bounds.width {
-                offset.x = min(max(x * zoom, 0), max(canvas.contentSize.width - canvas.bounds.width, 0))
+            offset.y = targetY * zoom - inset.top
+            if let x, x * zoom < offset.x + inset.left || x * zoom > offset.x + canvas.bounds.width - inset.right {
+                offset.x = x * zoom - inset.left
             }
-            canvas.setContentOffset(offset, animated: true)
+            pendingLinkPoint = nil
+            canvas.setContentOffset(clampedOffset(offset), animated: true)
         }
     }
 
@@ -1347,8 +1369,15 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         }
         if gestureRecognizer === linkTap {
             // Not while text is placed or typed, or the lasso or Insert Space owns the touch.
-            guard mode == .draw || mode == .pan || !model.isEditable, !placingText, textEditor == nil else { return false }
-            return pdfLinks?.link(at: pagePoint(touch.location(in: canvas))) != nil
+            guard mode == .draw || mode == .pan || !model.isEditable, !placingText, textEditor == nil,
+                  let pdfLinks else { return false }
+            let point = pagePoint(touch.location(in: canvas))
+            if model.isEditable, mode == .draw {
+                // Fingers that draw, and typed text (editTextTap's), keep their touches.
+                if canvas.drawingPolicy == .anyInput || model.text(at: point) != nil { return false }
+            }
+            // A page whose links are still loading takes the tap too; it's followed once they arrive.
+            return pdfLinks.link(at: point) != nil || pdfLinks.isLoading(at: point)
         }
         if gestureRecognizer === lassoWatcher { lassoWatcher.zoom = canvas.zoomScale }
         // A picture being moved or resized holds the page as it was; Insert Space waits for it.
@@ -1431,6 +1460,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        pendingLinkPoint = nil
         prefetchLinks()
         syncMovingInk()
         updateSpaceGuide()
@@ -1447,6 +1477,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        pendingLinkPoint = nil
         prefetchLinks()
         pageContent.layout(pageSize: CGSize(width: pageWidth, height: pageHeight), zoom: canvas.zoomScale)
         syncMovingInk()
