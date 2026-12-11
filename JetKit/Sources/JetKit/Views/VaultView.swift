@@ -19,12 +19,13 @@ struct VaultView: View {
     @State private var newNoteName = ""
     @State private var showConnectAI = false
     @State private var columns = NavigationSplitViewVisibility.automatic
+    @State private var compactColumn = NavigationSplitViewColumn.detail
     @State private var dropTargeted = false
 
     private var author: GitAuthor { GitAuthor(name: app.authorName, email: app.authorEmail) }
 
     var body: some View {
-        NavigationSplitView(columnVisibility: $columns) {
+        NavigationSplitView(columnVisibility: $columns, preferredCompactColumn: $compactColumn) {
             SidebarView(session: session, showSyncSettings: $showSyncSettings,
                         showLibrary: $showLibrary, showQuickOpen: $showQuickOpen, showGraph: $showGraph, showConnectAI: $showConnectAI)
                 .navigationSplitViewColumnWidth(min: 220, ideal: 270, max: 400)
@@ -152,9 +153,11 @@ struct VaultView: View {
         #if os(macOS)
         .sheet(isPresented: $showConnectAI) { ConnectAIView(session: session) }
         #endif
-        // A tapped #tag fills the sidebar search, so make sure the sidebar is showing.
-        .onChange(of: session.sidebarQuery) { _, query in
-            if !query.isEmpty, columns != .all { columns = .all }
+        // A tapped #tag fills the sidebar search, so make sure the sidebar is showing (also when the
+        // same tag is tapped again, and in the compact iPad layout).
+        .onChange(of: session.sidebarReveal) {
+            columns = .all
+            compactColumn = .sidebar
         }
         .task { await session.autoSyncLoop { GitAuthor(name: app.authorName, email: app.authorEmail) } }
         .onChange(of: scenePhase) { _, phase in
@@ -222,6 +225,8 @@ private struct SidebarView: View {
     @Binding var showConnectAI: Bool
 
     @State private var hits: [SearchHit] = []
+    /// The query and index version `hits` answers; rows show only while they are current.
+    @State private var hitsFor = ""
     @State private var renaming: FileNode?
     @State private var renameText = ""
     @State private var deleting: FileNode?
@@ -253,6 +258,8 @@ private struct SidebarView: View {
         walk(session.tree, depth: 0)
         return rows
     }
+
+    private var searchKey: String { "\(session.sidebarQuery)|\(session.indexVersion)" }
 
     @ViewBuilder
     private var rows: some View {
@@ -291,7 +298,7 @@ private struct SidebarView: View {
             if !tags.isEmpty {
                 Text("Tags").font(.caption).foregroundStyle(.secondary).padding(.top, 4)
                 ForEach(tags, id: \.name) { tag in
-                    Button { session.sidebarQuery = "#" + tag.name } label: {
+                    Button { session.showTag(tag.name) } label: {
                         HStack {
                             Label(tag.name, systemImage: "number")
                             Spacer()
@@ -303,6 +310,9 @@ private struct SidebarView: View {
                     .buttonStyle(.plain)
                 }
             }
+        } else if hitsFor != searchKey {
+            HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Searching").foregroundStyle(.secondary) }
+                .padding(.vertical, 4)
         } else if hits.isEmpty {
             Text("No matches").foregroundStyle(.secondary)
         } else {
@@ -473,6 +483,22 @@ private struct SidebarView: View {
                 .buttonStyle(.borderless)
                 .help("New folder in \(parts.last ?? "the top level")")
             }
+            // The active search replaces the tree, so show it with a way out.
+            if !session.sidebarQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    Text(session.sidebarQuery).lineLimit(1).truncationMode(.tail)
+                    Spacer(minLength: 0)
+                    Button { session.sidebarQuery = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Clear search")
+                    .accessibilityIdentifier("clear-search")
+                }
+                .font(.callout)
+                .accessibilityIdentifier("active-search")
+            }
             // Where you are: new notes and folders go here.
             HStack(spacing: 4) {
                 Button { goToTopLevel() } label: {
@@ -527,10 +553,18 @@ private struct SidebarView: View {
         }
         .onChange(of: session.selection) { _, path in reveal(path) }
         .searchable(text: $session.sidebarQuery, placement: .sidebar, prompt: "Search notes or #tags")
-        .task(id: "\(session.sidebarQuery)|\(session.indexVersion)") {
-            try? await Task.sleep(for: .milliseconds(200))
+        .task(id: searchKey) {
+            let key = searchKey
+            // Typing waits for a pause; a refreshed index searches again straight away.
+            if !hitsFor.hasPrefix(session.sidebarQuery + "|") {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled else { return }
+            }
+            let found = await session.search(session.sidebarQuery)
+            // The search runs detached, so a newer keystroke can't stop it: drop its stale answer.
             guard !Task.isCancelled else { return }
-            hits = await session.search(session.sidebarQuery)
+            hits = found
+            hitsFor = key
         }
         .navigationTitle(session.ref.name)
         .toolbar {

@@ -164,6 +164,8 @@ public final class VaultSession {
     public private(set) var indexVersion = 0
     /// The sidebar's search field. Tapping a `#tag` in a note fills it with that tag.
     public var sidebarQuery = ""
+    /// Bumped each time a tapped tag asks for the sidebar, even for the tag already searched.
+    public private(set) var sidebarReveal = 0
     /// A note waiting for its name in the "New note" prompt (iPad).
     public var pendingNewNote: NewNoteRequest?
 
@@ -892,9 +894,17 @@ public final class VaultSession {
 
     // MARK: Search
 
+    /// Fills the sidebar search with `#tag` and asks the window to show the sidebar.
+    public func showTag(_ tag: String) {
+        sidebarQuery = "#" + tag
+        sidebarReveal += 1
+    }
+
     /// Full-text search of note titles and Markdown. A query starting with `#` lists notes with that tag.
     public func search(_ query: String) async -> [SearchHit] {
-        await indexTask?.value
+        // Search the last published index right away; only the first search waits for it.
+        if indexVersion == 0 { await indexTask?.value }
+        guard !Task.isCancelled else { return [] }
         let snapshot = index, notes = allNotes
         return await Task.detached(priority: .userInitiated) { snapshot.search(query, notes: notes) }.value
     }
