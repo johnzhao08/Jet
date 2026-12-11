@@ -727,6 +727,14 @@ private struct PDFScrollRestorer: NSViewRepresentable {
             let center = NotificationCenter.default
             center.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: clip)
             center.addObserver(self, selector: #selector(laidOut), name: NSView.frameDidChangeNotification, object: clip.documentView)
+            // A trackpad or scroller drag is the person scrolling, even while the pages are still resizing.
+            center.addObserver(self, selector: #selector(userScrolls), name: NSScrollView.willStartLiveScrollNotification,
+                               object: scrollView)
+        }
+
+        @objc private func userScrolls() {
+            guard !restoring else { return }
+            settled = true
         }
 
         /// Remembers where the clip view is and how big it and its document are.
