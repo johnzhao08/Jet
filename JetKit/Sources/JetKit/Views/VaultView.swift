@@ -25,7 +25,7 @@ struct VaultView: View {
     init(session: VaultSession) {
         self.session = session
         // Compact width starts on the file list when no note was restored.
-        _compactColumn = State(initialValue: session.selection == nil ? .sidebar : .detail)
+        _compactColumn = State(initialValue: session.selection.map { session.isDirectory($0) } ?? true ? .sidebar : .detail)
     }
 
     private var author: GitAuthor { GitAuthor(name: app.authorName, email: app.authorEmail) }

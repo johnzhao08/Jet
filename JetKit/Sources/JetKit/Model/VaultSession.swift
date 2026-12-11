@@ -900,7 +900,8 @@ public final class VaultSession {
     /// Opens a note the user asked for (sidebar, search, link, Quick Open), also in the compact layout.
     public func openNote(_ path: String) {
         selection = path
-        noteOpens += 1
+        // A folder has no detail to show: compact width stays on the file list.
+        if !isDirectory(path) { noteOpens += 1 }
     }
 
     /// Fills the sidebar search with `#tag` and asks the window to show the sidebar.
