@@ -541,7 +541,11 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         case .centre:
             if var live {
                 // A pinch keeps its own anchor; another resize before the layout only moves a centre anchor's target.
-                if live.kind == .centre { live.scale = target; live.laidOut = false; zoomAnchor = live }
+                if live.kind == .centre {
+                    // Same page point, at the middle of the viewport as it is now, with a fresh lifetime.
+                    live.scale = target; live.viewport = viewport; live.laidOut = false
+                    live.expires = Date().addingTimeInterval(1); zoomAnchor = live
+                }
                 return
             }
             // Not for the opening scale: only once the page has been laid out at the scale it is changing from.
@@ -596,7 +600,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         guard let scrollView else { return }
         let token = NotificationCenter.default.addObserver(
             forName: NSScrollView.willStartLiveScrollNotification, object: scrollView, queue: .main
-        ) { [weak self] _ in self?.userScrolled() }
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.userScrolled() } }
         scrollObserver = (token, scrollView)
     }
 
