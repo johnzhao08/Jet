@@ -894,6 +894,15 @@ public final class VaultSession {
 
     // MARK: Search
 
+    /// Bumped each time a note is opened from the sidebar, even if it was already selected.
+    public private(set) var noteOpens = 0
+
+    /// Opens a note from the sidebar or its search results.
+    public func openNote(_ path: String) {
+        selection = path
+        noteOpens += 1
+    }
+
     /// Fills the sidebar search with `#tag` and asks the window to show the sidebar.
     public func showTag(_ tag: String) {
         sidebarQuery = "#" + tag

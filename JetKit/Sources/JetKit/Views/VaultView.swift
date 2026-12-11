@@ -19,8 +19,14 @@ struct VaultView: View {
     @State private var newNoteName = ""
     @State private var showConnectAI = false
     @State private var columns = NavigationSplitViewVisibility.automatic
-    @State private var compactColumn = NavigationSplitViewColumn.detail
+    @State private var compactColumn: NavigationSplitViewColumn
     @State private var dropTargeted = false
+
+    init(session: VaultSession) {
+        self.session = session
+        // Compact width starts on the file list when no note was restored.
+        _compactColumn = State(initialValue: session.selection == nil ? .sidebar : .detail)
+    }
 
     private var author: GitAuthor { GitAuthor(name: app.authorName, email: app.authorEmail) }
 
@@ -155,6 +161,8 @@ struct VaultView: View {
         #endif
         // A tapped #tag fills the sidebar search, so make sure the sidebar is showing (also when the
         // same tag is tapped again, and in the compact iPad layout).
+        // Opening a note from the sidebar goes to it, even when it was already the selected one.
+        .onChange(of: session.noteOpens) { compactColumn = .detail }
         .onChange(of: session.sidebarReveal) {
             columns = .all
             compactColumn = .sidebar
@@ -225,8 +233,8 @@ private struct SidebarView: View {
     @Binding var showConnectAI: Bool
 
     @State private var hits: [SearchHit] = []
-    /// The query and index version `hits` answers; rows show only while they are current.
-    @State private var hitsFor = ""
+    /// The query `hits` answers; its rows stay up while a refreshed index is searched again.
+    @State private var hitsQuery = ""
     @State private var renaming: FileNode?
     @State private var renameText = ""
     @State private var deleting: FileNode?
@@ -310,7 +318,7 @@ private struct SidebarView: View {
                     .buttonStyle(.plain)
                 }
             }
-        } else if hitsFor != searchKey {
+        } else if hitsQuery != session.sidebarQuery {
             HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Searching").foregroundStyle(.secondary) }
                 .padding(.vertical, 4)
         } else if hits.isEmpty {
@@ -329,7 +337,7 @@ private struct SidebarView: View {
                 .contentShape(Rectangle())
                 .background(session.selection == hit.path ? Color.accentColor.opacity(0.18) : .clear,
                             in: RoundedRectangle(cornerRadius: 6))
-                .onTapGesture { session.selection = hit.path }
+                .onTapGesture { session.openNote(hit.path) }
             }
         }
     }
@@ -407,7 +415,7 @@ private struct SidebarView: View {
             }
             #endif
         } else {
-            session.selection = node.path
+            session.openNote(node.path)
         }
     }
 
@@ -554,17 +562,17 @@ private struct SidebarView: View {
         .onChange(of: session.selection) { _, path in reveal(path) }
         .searchable(text: $session.sidebarQuery, placement: .sidebar, prompt: "Search notes or #tags")
         .task(id: searchKey) {
-            let key = searchKey
+            let query = session.sidebarQuery
             // Typing waits for a pause; a refreshed index searches again straight away.
-            if !hitsFor.hasPrefix(session.sidebarQuery + "|") {
+            if hitsQuery != query {
                 try? await Task.sleep(for: .milliseconds(200))
                 guard !Task.isCancelled else { return }
             }
-            let found = await session.search(session.sidebarQuery)
+            let found = await session.search(query)
             // The search runs detached, so a newer keystroke can't stop it: drop its stale answer.
             guard !Task.isCancelled else { return }
             hits = found
-            hitsFor = key
+            hitsQuery = query
         }
         .navigationTitle(session.ref.name)
         .toolbar {
