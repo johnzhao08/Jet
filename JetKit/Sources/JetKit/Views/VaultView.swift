@@ -153,9 +153,8 @@ struct VaultView: View {
         .sheet(isPresented: $showConnectAI) { ConnectAIView(session: session) }
         #endif
         // A tapped #tag fills the sidebar search, so make sure the sidebar is showing.
-        .onChange(of: session.sidebarQuery) { old, query in
-            // Only when the search starts: re-setting the columns on every keystroke made the sidebar jump.
-            if old.isEmpty, !query.isEmpty, columns != .all { columns = .all }
+        .onChange(of: session.sidebarQuery) { _, query in
+            if !query.isEmpty, columns != .all { columns = .all }
         }
         .task { await session.autoSyncLoop { GitAuthor(name: app.authorName, email: app.authorEmail) } }
         .onChange(of: scenePhase) { _, phase in
@@ -223,8 +222,6 @@ private struct SidebarView: View {
     @Binding var showConnectAI: Bool
 
     @State private var hits: [SearchHit] = []
-    /// The query `hits` answers, so "No matches" isn't shown while a newer search is still running.
-    @State private var hitsQuery = ""
     @State private var renaming: FileNode?
     @State private var renameText = ""
     @State private var deleting: FileNode?
@@ -307,7 +304,7 @@ private struct SidebarView: View {
                 }
             }
         } else if hits.isEmpty {
-            if hitsQuery == session.sidebarQuery { Text("No matches").foregroundStyle(.secondary) }
+            Text("No matches").foregroundStyle(.secondary)
         } else {
             ForEach(hits) { hit in
                 VStack(alignment: .leading, spacing: 2) {
@@ -533,12 +530,7 @@ private struct SidebarView: View {
         .task(id: "\(session.sidebarQuery)|\(session.indexVersion)") {
             try? await Task.sleep(for: .milliseconds(200))
             guard !Task.isCancelled else { return }
-            let query = session.sidebarQuery
-            let found = await session.search(query)
-            // The search runs detached, so a newer keystroke can't stop it: drop its stale answer.
-            guard !Task.isCancelled else { return }
-            hits = found
-            hitsQuery = query
+            hits = await session.search(session.sidebarQuery)
         }
         .navigationTitle(session.ref.name)
         .toolbar {
