@@ -107,6 +107,7 @@ public final class VaultSession {
         guard pdfScrollWrite == nil else { return }
         pdfScrollWrite = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
             self?.writePDFScroll()
         }
     }
@@ -128,10 +129,11 @@ public final class VaultSession {
         !pdfScrollRetired.contains { $0.epoch > epoch && Self.covers($0.path, path) }
     }
 
-    /// Drops the positions of `path` and anything under it.
-    func forgetPDFScroll(under path: String) {
-        retirePDFScroll(path)
-        pdfScroll = pdfScroll.filter { !Self.covers(path, $0.key) }
+    /// Drops the positions of these PDFs.
+    func forgetPDFScroll(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        paths.forEach(retirePDFScroll)
+        for path in paths { pdfScroll[path] = nil }
         writePDFScroll()
     }
 
@@ -586,7 +588,9 @@ public final class VaultSession {
         unprotectedEdits.removeAll { covered($0.relativePath) && removed($0.relativePath) }
         strandedRecords.removeAll { covered($0.relativePath) && removed($0.relativePath) }
         if let selected = selection, covered(selected), presence(selected) == .absent { selection = nil }
-        if pathGone { orderRenamed(from: path, to: nil); forgetPDFScroll(under: path) }
+        if pathGone { orderRenamed(from: path, to: nil); retirePDFScroll(path) }
+        // Positions of whatever is confirmed gone, even when the rest of the delete failed.
+        forgetPDFScroll(pdfScroll.keys.filter { Self.covers(path, $0) && presence($0) == .absent })
         if firstError == nil, presence(path) == .unknown {
             firstError = CocoaError(.fileReadNoPermission)
         }
@@ -1020,6 +1024,7 @@ public final class VaultSession {
     /// everything is on disk, `.unprotected` when some edit is only in memory.
     @discardableResult
     public func flushEditors() -> SaveOutcome {
+        writePDFScroll()
         let outcomes = editors.values.map { $0.saveNow(allowCreate: false) }
         retryUnprotectedEdits()
         return (outcomes + [unprotectedEdits.isEmpty ? .clean : .unprotected]).max() ?? .clean
@@ -1027,6 +1032,7 @@ public final class VaultSession {
 
     /// Saves everything and returns the notes whose edits are still only in memory (they block quitting).
     public func protectEdits() -> [String] {
+        writePDFScroll()
         var names: [String] = []
         for editor in editors.values where editor.saveNow(allowCreate: false) == .unprotected {
             names.append(editor.pendingEdit?.relativePath ?? editor.url.lastPathComponent)
