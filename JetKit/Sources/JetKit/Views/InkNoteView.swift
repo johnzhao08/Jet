@@ -709,6 +709,8 @@ private struct PDFScrollRestorer: NSViewRepresentable {
         private var restoring = false
         /// The scroll position (view points from the top) last seen, so a bounds change that moved nothing isn't a scroll.
         private var lastTop: CGFloat = 0
+        /// The clip view's and document's sizes when last looked at: a move while they change is layout, not scrolling.
+        private var lastSizes: [CGSize] = []
 
         override func viewDidMoveToSuperview() { super.viewDidMoveToSuperview(); attach(); restoreIfReady() }
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); attach(); restoreIfReady() }
@@ -721,10 +723,16 @@ private struct PDFScrollRestorer: NSViewRepresentable {
             let clip = scrollView.contentView
             clip.postsBoundsChangedNotifications = true
             clip.documentView?.postsFrameChangedNotifications = true
-            lastTop = top(of: clip)
+            noteGeometry(of: clip)
             let center = NotificationCenter.default
             center.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: clip)
             center.addObserver(self, selector: #selector(laidOut), name: NSView.frameDidChangeNotification, object: clip.documentView)
+        }
+
+        /// Remembers where the clip view is and how big it and its document are.
+        private func noteGeometry(of clip: NSClipView) {
+            lastTop = top(of: clip)
+            lastSizes = [clip.bounds.size, clip.documentView?.bounds.size ?? .zero]
         }
 
         private func top(of clip: NSClipView) -> CGFloat {
@@ -745,16 +753,22 @@ private struct PDFScrollRestorer: NSViewRepresentable {
             clip.scroll(to: NSPoint(x: clip.bounds.minX, y: document.isFlipped ? y : document.bounds.height - clip.bounds.height - y))
             scrollView.reflectScrolledClipView(clip)
             restoring = false
-            lastTop = top(of: clip)
+            noteGeometry(of: clip)
             settled = true
         }
 
-        @objc private func laidOut() { restoreIfReady() }
+        @objc private func laidOut() {
+            if let clip = scrollView?.contentView { noteGeometry(of: clip) }
+            restoreIfReady()
+        }
 
         /// Any move this view didn't make is the person scrolling (or the view being resized): the restore
         /// gives way to it, and from then on the position is saved.
         @objc private func scrolled() {
-            guard !restoring, let clip = scrollView?.contentView, abs(top(of: clip) - lastTop) > 0.5 else { return }
+            guard !restoring, let clip = scrollView?.contentView else { return }
+            let sizes = [clip.bounds.size, clip.documentView?.bounds.size ?? .zero]
+            guard sizes == lastSizes else { noteGeometry(of: clip); return }
+            guard abs(top(of: clip) - lastTop) > 0.5 else { return }
             lastTop = top(of: clip)
             settled = true
             save()
