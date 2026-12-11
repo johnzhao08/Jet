@@ -189,6 +189,15 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
             needsDisplay = true
         }
         let toolChanged = tool != self.tool
+        // A zoom that didn't come from a trackpad pinch (the zoom menu, Zoom In and Out, a window resize)
+        // keeps the page point at the middle of the view in the middle.
+        if scale != self.scale, window != nil, !(zoomAnchor.map { $0.expires > Date() } ?? false),
+           let clip = enclosingScrollView?.contentView {
+            let middle = CGPoint(x: clip.bounds.midX, y: clip.bounds.midY)
+            zoomAnchor = ZoomAnchor(page: pagePoint(at: convert(middle, from: clip)),
+                                    viewport: CGPoint(x: clip.bounds.width / 2, y: clip.bounds.height / 2),
+                                    scale: scale, expires: Date().addingTimeInterval(1))
+        }
         self.scale = scale
         self.origin = origin
         defer { applyZoomAnchor() }
@@ -327,12 +336,12 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     override func layout() {
         super.layout()
         updatePDFPrefetch()
+        if let anchor = zoomAnchor, abs(scale - anchor.scale) < 0.0001 { zoomAnchor?.laidOut = true }
         applyZoomAnchor()
     }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        applyZoomAnchor()
     }
 
     private func updatePDFPrefetch() {
@@ -504,8 +513,8 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         var page: CGPoint
         var viewport: CGPoint
         var scale: CGFloat
-        /// This view's size when the anchor was taken: the layout has caught up once it differs.
-        var size: CGSize
+        /// Whether a layout pass has run since this view was given the asked zoom.
+        var laidOut = false
         var expires: Date
     }
     private var zoomAnchor: ZoomAnchor?
@@ -519,29 +528,31 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
             // Until the layout shows the last requested zoom, this view's scale is stale: keep the anchor's page point.
             let page = zoomAnchor.flatMap { $0.expires > Date() ? $0.page : nil } ?? pagePoint(at: convert(event.locationInWindow, from: nil))
             zoomAnchor = ZoomAnchor(page: page, viewport: CGPoint(x: pointer.x - clip.bounds.minX, y: pointer.y - clip.bounds.minY),
-                                    scale: 0, size: frame.size, expires: Date().addingTimeInterval(1))
+                                    scale: 0, expires: Date().addingTimeInterval(1))
         }
         model.setZoom(requested)
         zoomAnchor?.scale = max(model.currentZoom, 0.01)
         if let anchor = zoomAnchor, abs(anchor.scale - scale) < 0.0001 { zoomAnchor = nil }  // clamped: nothing changes
     }
 
-    /// Scrolls so the anchored page point is under the pointer, once this view is laid out at the asked zoom.
+    /// Scrolls so the anchored page point is under the pointer, once this view shows the asked zoom. Runs
+    /// from `configure` (the zoom arrived) and `layout` (the page was laid out at it); it is done once a
+    /// layout pass after the zoom arrived has put the point there (or it expires, if no layout ran because
+    /// the page's size did not change; the first fix from `configure` has already placed it then).
     private func applyZoomAnchor() {
         guard let anchor = zoomAnchor else { return }
         guard anchor.expires > Date(), let scrollView = enclosingScrollView else { zoomAnchor = nil; return }
-        guard abs(scale - anchor.scale) < 0.0001, frame.size != anchor.size else { return }
+        guard abs(scale - anchor.scale) < 0.0001 else { return }
         let clip = scrollView.contentView
         let local = CGPoint(x: (anchor.page.x - origin.x) * scale, y: (anchor.page.y - origin.y) * scale)
         let target = clip.convert(local, from: self)
         var proposed = clip.bounds
         proposed.origin = CGPoint(x: target.x - anchor.viewport.x, y: target.y - anchor.viewport.y)
         scroll(to: proposed, in: scrollView)
-        // Done once the point is under the pointer (or as near as the page's edges allow); else the next layout retries.
         let now = clip.convert(local, from: self)
         let landed = abs(now.x - clip.bounds.minX - anchor.viewport.x) < 0.5 && abs(now.y - clip.bounds.minY - anchor.viewport.y) < 0.5
         let atEdge = clip.constrainBoundsRect(proposed).origin != proposed.origin
-        if landed || atEdge { zoomAnchor = nil }
+        if anchor.laidOut, landed || atEdge { zoomAnchor = nil }
     }
 
     // MARK: Moving the page around
