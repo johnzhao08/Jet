@@ -50,7 +50,12 @@ extension LinkIndex {
                 case .tag(let tag):
                     let tags = noteTags[note.path] ?? []
                     guard !tag.isEmpty, tags.contains(where: { $0.lowercased() == tag || $0.lowercased().hasPrefix(tag + "/") }) else { return nil }
-                    if snippet.isEmpty { snippet = tags.map { "#" + $0 }.joined(separator: " ") }
+                    if snippet.isEmpty {
+                        // The tags that matched, then the folder, so rows differ.
+                        let matching = tags.filter { $0.lowercased() == tag || $0.lowercased().hasPrefix(tag + "/") }
+                        let folder = (note.path as NSString).deletingLastPathComponent
+                        snippet = matching.map { "#" + $0 }.joined(separator: " ") + (folder.isEmpty ? "" : "  ·  " + folder)
+                    }
                 case let .property(key, s):
                     guard (noteProperties[note.path] ?? []).contains(where: { $0.key.lowercased() == key &&
                         (s.isEmpty || $0.values.contains { $0.caseInsensitiveCompare(s) == .orderedSame }) }) else { return nil }

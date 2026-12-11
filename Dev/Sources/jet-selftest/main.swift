@@ -369,6 +369,8 @@ do {
            "combined property, path, tag, task, phrase and regex filters use the same note")
     expect(first.search(#""rocket green""#, notes: files).isEmpty && first.search("/[/", notes: files).isEmpty,
            "quoted phrases preserve word order and malformed regex is safe")
+    expect(first.search("#team", notes: files).map(\.snippet) == ["#team/test  ·  Projects"],
+           "a tag hit shows the matching tags and the folder")
     try "other content".write(to: vault.appendingPathComponent("Projects/Tasks.md"), atomically: true, encoding: .utf8)
     expect(snapshot(store).0.search("#team", notes: files).isEmpty, "incremental indexing removes obsolete tags")
     expect(snapshot(VaultIndexFiles(root: vault)).0.search("other content", notes: files).count == 1, "a fresh index uses persisted text")
