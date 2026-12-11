@@ -559,8 +559,6 @@ struct PDFPagesView: View {
     }
     #endif
 
-    @Environment(\.colorScheme) private var colorScheme
-
     private var zoomModel: InkNoteModel? {
         #if os(macOS)
         writer
@@ -618,7 +616,7 @@ struct PDFPagesView: View {
                     if let writer {
                         // Spans the pages and the gaps between them; the first page starts one gap down the page.
                         InkSurface(writer: writer, scale: scale, origin: CGPoint(x: 0, y: PDFPages.gap),
-                                   dark: colorScheme == .dark, pdfPages: pages,
+                                   dark: false, pdfPages: pages,
                                    findRect: search.results.current, findRequest: search.revealRequest,
                                    closeFind: finding ? closeFind : nil)
                             .frame(width: InkDocument.pageWidth * scale, height: (pages.height - 2 * PDFPages.gap) * scale)
