@@ -67,6 +67,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private let paperView = PaperLinesView()
     private let pageContent: PageContentView
     private let imageOverlay = ImageSelectionOverlay()
+    private let scrubber = PDFScrubberView()
     private let spaceGuide = InsertSpaceGuideView()
     private lazy var insertSpacePan = UIPanGestureRecognizer(target: self, action: #selector(handleInsertSpace(_:)))
     /// A secondary-button (right mouse) drag moves the page around, with any tool.
@@ -207,6 +208,15 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         imageOverlay.box.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(handleImageMove(_:))))
         imageOverlay.handle.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(handleImageResize(_:))))
         view.addSubview(imageOverlay)
+
+        if pdf != nil {
+            // PDFs get a draggable scroll bar (the system's indicator can't be dragged).
+            canvas.showsVerticalScrollIndicator = false
+            scrubber.frame = view.bounds
+            scrubber.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            scrubber.onScrub = { [weak self] progress in self?.scrub(to: progress) }
+            view.addSubview(scrubber)
+        }
 
         // A finger held on a picture selects it (the Pencil keeps writing over pictures).
         imageLongPress.minimumPressDuration = 0.4
@@ -381,6 +391,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             canvas.contentOffset = clampedOffset(CGPoint(x: 0, y: pageY > 0 ? pageY * zoom : -canvas.adjustedContentInset.top))
         }
         updatePaper()
+        updateScrubber()
         prefetchLinks()
     }
 
@@ -1490,6 +1501,38 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         updatePaper()
         updateImageOverlay()
         updateAccessibilityValue()
+        updateScrubber()
+    }
+
+    /// The content offsets of the top and the bottom of the PDF.
+    private var scrollRange: ClosedRange<CGFloat> {
+        let top = -canvas.adjustedContentInset.top
+        return top...max(top, clampedOffset(CGPoint(x: 0, y: CGFloat.greatestFiniteMagnitude)).y)
+    }
+
+    /// The page at the top of the view when the PDF is at its top, and at the bottom when it is at its bottom.
+    private func scrubberPage(progress: CGFloat) -> Int {
+        guard let pdf, !pdf.frames.isEmpty else { return 1 }
+        let pageY = (canvas.contentOffset.y + canvas.bounds.height * progress) / max(canvas.zoomScale, 0.01)
+        return (pdf.frames.firstIndex { $0.maxY >= pageY } ?? pdf.frames.count - 1) + 1
+    }
+
+    private func updateScrubber() {
+        guard let pdf, laidOutWidth > 0 else { return }
+        let range = scrollRange
+        let length = range.upperBound - range.lowerBound
+        let progress = length > 0 ? (canvas.contentOffset.y - range.lowerBound) / length : 0
+        scrubber.update(progress: progress, page: scrubberPage(progress: progress), of: pdf.frames.count,
+                        scrollable: pdf.frames.count > 1 && length > canvas.bounds.height)
+    }
+
+    /// The scroll bar was dragged to `progress` (0...1) down the PDF.
+    private func scrub(to progress: CGFloat) {
+        let range = scrollRange
+        canvas.contentOffset = CGPoint(x: canvas.contentOffset.x,
+                                       y: range.lowerBound + progress * (range.upperBound - range.lowerBound))
+        scrubber.showPage(scrubberPage(progress: progress), of: pdf?.frames.count ?? 1)
+        saveScroll()
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
