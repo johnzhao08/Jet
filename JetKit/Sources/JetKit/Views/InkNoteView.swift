@@ -56,7 +56,7 @@ struct InkNoteView: View {
                                   ? "arrow.up.and.down.square.fill" : "arrow.up.and.down.square")
                         }
                         .tint(model.mode == .insertSpace ? .accentColor : nil)
-                        .help("Drag to insert or remove space")
+                        .help("Drag down to push everything below a line down and make room, up to close a gap. Not available on PDFs.")
                     }
                     if pdf == nil {
                         Button { model.beginAddingText() } label: {
