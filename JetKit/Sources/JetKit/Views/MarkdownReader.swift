@@ -139,7 +139,7 @@ struct MarkdownReader: ReaderRepresentable {
             let front = NoteSyntax.frontmatter(in: text)
             let body = front.lineCount == 0 ? text : text.components(separatedBy: "\n").dropFirst(front.lineCount).joined(separator: "\n")
             let properties = front.properties.map { ["key": $0.key, "values": $0.values] as [String: Any] }
-            return ["path": path, "body": body, "offset": front.lineCount, "properties": properties]
+            return ["path": path, "body": body, "offset": front.lineCount, "properties": properties, "tags": NoteSyntax.inlineTags(in: text)]
         }
 
         private func deliverActions(_ web: WKWebView) {
