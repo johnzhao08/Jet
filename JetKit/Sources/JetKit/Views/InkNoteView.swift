@@ -637,7 +637,7 @@ struct PDFPagesView: View {
                 }))
                 #endif
                 #if os(macOS)
-                .background { if let scrollMemory { PDFScrollRestorer(memory: scrollMemory, scale: scale) } }
+                .background { if let scrollMemory { PDFScrollRestorer(memory: scrollMemory, scale: scale, contentHeight: pages.height * scale) } }
                 #endif
                 .padding(.vertical, PDFPages.gap * scale)
                 .padding(.horizontal, 16)
@@ -680,12 +680,17 @@ struct PDFPagesView: View {
 private struct PDFScrollRestorer: NSViewRepresentable {
     let memory: PDFScrollMemory
     let scale: CGFloat
+    /// The height the scrolled content will have once laid out, in view points.
+    let contentHeight: CGFloat
 
     func makeNSView(context: Context) -> Anchor { Anchor() }
 
     func updateNSView(_ anchor: Anchor, context: Context) {
         anchor.memory = memory
         anchor.scale = scale
+        anchor.contentHeight = contentHeight
+        anchor.attach()
+        anchor.restoreIfReady()
     }
 
     static func dismantleNSView(_ anchor: Anchor, coordinator: ()) { anchor.stop() }
@@ -693,18 +698,32 @@ private struct PDFScrollRestorer: NSViewRepresentable {
     final class Anchor: NSView {
         var memory: PDFScrollMemory?
         var scale: CGFloat = 1
-        private var clip: NSClipView?
-        private var restored = false
-        private var saveTask: Task<Void, Never>?
+        var contentHeight: CGFloat = 0
+        private var scrollView: NSScrollView?
+        /// Where to scroll to (page points), taken when the view first has a memory.
+        private var target: CGFloat?
+        /// Set once the PDF is back where it was, or the person scrolled first. Nothing is saved before.
+        private var settled = false
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard window != nil, clip == nil, let clip = enclosingScrollView?.contentView else { return }
-            self.clip = clip
+            attach()
+            restoreIfReady()
+        }
+
+        func attach() {
+            guard scrollView == nil, window != nil, let scrollView = enclosingScrollView else {
+                if scrollView == nil, window != nil { DispatchQueue.main.async { [weak self] in self?.attach(); self?.restoreIfReady() } }
+                return
+            }
+            self.scrollView = scrollView
+            let clip = scrollView.contentView
             clip.postsBoundsChangedNotifications = true
-            NotificationCenter.default.addObserver(self, selector: #selector(scrolled),
-                                                   name: NSView.boundsDidChangeNotification, object: clip)
-            restore(triesLeft: 20)
+            clip.documentView?.postsFrameChangedNotifications = true
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: clip)
+            center.addObserver(self, selector: #selector(laidOut), name: NSView.frameDidChangeNotification, object: clip.documentView)
+            center.addObserver(self, selector: #selector(personScrolled), name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
         }
 
         private func top(of clip: NSClipView) -> CGFloat {
@@ -712,41 +731,34 @@ private struct PDFScrollRestorer: NSViewRepresentable {
             return document.isFlipped ? clip.bounds.minY : document.bounds.height - clip.bounds.maxY
         }
 
-        /// Waits for the pages to lay out, then scrolls (once).
-        private func restore(triesLeft: Int) {
-            guard let clip, let document = clip.documentView, let memory else { return }
-            let target = memory.offset * scale
-            if target <= 1 { restored = true; return }
-            if document.bounds.height >= target + clip.bounds.height || triesLeft == 0 {
-                let y = min(target, max(0, document.bounds.height - clip.bounds.height))
-                clip.scroll(to: NSPoint(x: clip.bounds.minX, y: document.isFlipped ? y : document.bounds.height - clip.bounds.height - y))
-                enclosingScrollView?.reflectScrolledClipView(clip)
-                restored = true
-            } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.restore(triesLeft: triesLeft - 1) }
-            }
+        /// Scrolls once the pages are laid out far enough to reach the saved place.
+        func restoreIfReady() {
+            guard !settled, let scrollView, let document = scrollView.contentView.documentView, let memory else { return }
+            let clip = scrollView.contentView
+            let wanted = target ?? memory.offset
+            target = wanted
+            let y = min(wanted * scale, max(0, contentHeight - clip.bounds.height))
+            if y <= 1 { settled = true; return }
+            guard document.bounds.height >= y + clip.bounds.height - 1 else { return }
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: document.isFlipped ? y : document.bounds.height - clip.bounds.height - y))
+            scrollView.reflectScrolledClipView(clip)
+            settled = true
         }
 
-        @objc private func scrolled() {
-            guard restored else { return }
-            saveTask?.cancel()
-            saveTask = Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(400))
-                guard !Task.isCancelled else { return }
-                self?.saveNow()
-            }
-        }
+        @objc private func laidOut() { restoreIfReady() }
+        @objc private func personScrolled() { settled = true }
 
-        private func saveNow() {
-            guard restored, let clip, scale > 0 else { return }
+        @objc private func scrolled() { save() }
+
+        private func save() {
+            guard settled, let clip = scrollView?.contentView, scale > 0 else { return }
             memory?.save(top(of: clip) / scale)
         }
 
         func stop() {
-            saveTask?.cancel()
-            saveNow()
+            save()
             NotificationCenter.default.removeObserver(self)
-            clip = nil
+            scrollView = nil
         }
     }
 }
