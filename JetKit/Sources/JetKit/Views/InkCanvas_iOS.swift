@@ -221,6 +221,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             // page's own scrolling waits for it, and only when a finger lands on the thumb does it matter.
             view.addGestureRecognizer(scrubber.pan)
             canvas.panGestureRecognizer.require(toFail: scrubber.pan)
+            canvas.drawingGestureRecognizer.require(toFail: scrubber.pan)
         }
 
         // A finger held on a picture selects it (the Pencil keeps writing over pictures).
@@ -1545,12 +1546,14 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     /// VoiceOver: moves to the top of the next (1) or previous (-1) page.
     private func scrubStep(_ step: Int) {
         guard let pdf else { return }
-        let progress = scrollRange.upperBound > scrollRange.lowerBound
-            ? (canvas.contentOffset.y - scrollRange.lowerBound) / (scrollRange.upperBound - scrollRange.lowerBound) : 0
-        let page = min(max(scrubberPage(progress: progress) - 1 + step, 0), pdf.frames.count - 1)
-        canvas.setContentOffset(clampedOffset(CGPoint(x: canvas.contentOffset.x,
-                                                      y: pdf.frames[page].minY * canvas.zoomScale - canvas.adjustedContentInset.top)),
-                                animated: false)
+        // The nearest page top past where the view is now, so every step moves (the last pages can't scroll
+        // to their own top, and clamping to the end must not make a step land where it started).
+        let inset = canvas.adjustedContentInset.top
+        let tops = pdf.frames.map { $0.minY * canvas.zoomScale - inset }
+        let now = canvas.contentOffset.y
+        let target = step > 0 ? tops.first { $0 > now + 1 } : tops.last { $0 < now - 1 }
+        guard let target else { return }
+        canvas.setContentOffset(clampedOffset(CGPoint(x: canvas.contentOffset.x, y: target)), animated: false)
         saveScroll()
     }
 
