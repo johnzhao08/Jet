@@ -9,6 +9,13 @@ func checkPDFScrollMemory(work: URL) throws {
     try fm.createDirectory(at: vault.appendingPathComponent("Docs"), withIntermediateDirectories: true)
     for name in ["A.pdf", "Docs/B.pdf", "Docs/C.pdf"] { try Data("x".utf8).write(to: vault.appendingPathComponent(name)) }
     let session = VaultSession(ref: VaultRef(name: "Scroll", location: vault.path))
+    defer {
+        // Nothing of this session stays in the device's defaults.
+        let prefix = "vault.\(session.ref.id.uuidString)."
+        for key in UserDefaults.standard.dictionaryRepresentation().keys where key.hasPrefix(prefix) {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
 
     let open = session.scrollMemory(for: "A.pdf")
     open.save(500)

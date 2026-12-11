@@ -99,12 +99,16 @@ public final class VaultSession {
     private var pdfScrollRetired: [(epoch: Int, path: String)] = []
     private(set) var pdfScrollEpoch = 0
     @ObservationIgnored private var pdfScrollWrite: Task<Void, Never>?
+    /// Whether `pdfScroll` has changed since it was last written to defaults.
+    @ObservationIgnored private var pdfScrollDirty = false
 
     func setPDFScroll(_ offset: CGFloat, for path: String) {
         let value = offset > 1 ? offset : nil
         guard pdfScroll[path] != value else { return }
         pdfScroll[path] = value
-        guard pdfScrollWrite == nil else { return }
+        pdfScrollDirty = true
+        // A debounce: each change restarts the wait.
+        pdfScrollWrite?.cancel()
         pdfScrollWrite = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
             guard !Task.isCancelled else { return }
@@ -116,6 +120,8 @@ public final class VaultSession {
     func writePDFScroll() {
         pdfScrollWrite?.cancel()
         pdfScrollWrite = nil
+        guard pdfScrollDirty else { return }
+        pdfScrollDirty = false
         defaults.set(pdfScroll.mapValues { Double($0) }, forKey: key("pdfScroll"))
     }
 
@@ -134,6 +140,7 @@ public final class VaultSession {
         guard !paths.isEmpty else { return }
         paths.forEach(retirePDFScroll)
         for path in paths { pdfScroll[path] = nil }
+        pdfScrollDirty = true
         writePDFScroll()
     }
 
@@ -163,7 +170,11 @@ public final class VaultSession {
         defaults.set(recentNotes, forKey: key("recentNotes"))
         // Views that were saving to the old path stop (see `scrollMemory(for:)`).
         retirePDFScroll(old)
-        for (path, offset) in pdfScroll where remap(path) != path { pdfScroll[path] = nil; pdfScroll[remap(path)] = offset }
+        for (path, offset) in pdfScroll where remap(path) != path {
+            pdfScroll[path] = nil
+            pdfScroll[remap(path)] = offset
+            pdfScrollDirty = true
+        }
         writePDFScroll()
     }
 
