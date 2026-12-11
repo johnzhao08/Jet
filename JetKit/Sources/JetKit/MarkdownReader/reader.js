@@ -28,7 +28,8 @@ md.renderer.rules.text = (tokens, i) => {
       html += m[1] ? '<span data-embed="' + escape(target) + '"></span>'
         : '<a href="#" data-wiki="' + escape(target) + '">' + escape(alias || target) + '</a>';
     } else if (m[3]) html += '<span data-render="math">' + escape(m[4]) + '</span>';
-    else html += escape(m[5]) + '<a href="#" data-tag="' + escape(m[6]) + '">#' + escape(m[6]) + '</a>';
+    else if (/[^\p{N}\/_-]/u.test(m[6])) html += escape(m[5]) + '<a href="#" data-tag="' + escape(m[6]) + '">#' + escape(m[6]) + '</a>';
+    else html += escape(m[0]);
     from = m.index + m[0].length;
   }
   return html + escape(text.slice(from));
