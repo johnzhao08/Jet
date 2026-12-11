@@ -211,11 +211,16 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
         if pdf != nil {
             // PDFs get a draggable scroll bar (the system's indicator can't be dragged).
-            canvas.showsVerticalScrollIndicator = false
             scrubber.frame = view.bounds
             scrubber.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             scrubber.onScrub = { [weak self] progress in self?.scrub(to: progress) }
+            scrubber.onScrubEnd = { [weak self] in self?.saveScroll() }
+            scrubber.onStep = { [weak self] step in self?.scrubStep(step) }
             view.addSubview(scrubber)
+            // On the controller's view so the scrubber never takes a touch that isn't on its thumb. The
+            // page's own scrolling waits for it, and only when a finger lands on the thumb does it matter.
+            view.addGestureRecognizer(scrubber.pan)
+            canvas.panGestureRecognizer.require(toFail: scrubber.pan)
         }
 
         // A finger held on a picture selects it (the Pencil keeps writing over pictures).
@@ -377,7 +382,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             // First layout, rotation, sidebar or split-view resize: keep the zoom (see `InkNoteModel.zoom(fitting:)`;
             // the plain page extends sideways into a wider view) and stay at the same place on the page.
             // The first time, a PDF opens where it was last left.
-            let pageY = laidOutWidth > 0 ? max(0, canvas.contentOffset.y) / max(canvas.zoomScale, 0.01)
+            let inset = canvas.adjustedContentInset.top
+            let pageY = laidOutWidth > 0 ? max(0, canvas.contentOffset.y + inset) / max(canvas.zoomScale, 0.01)
                 : scrollMemory?.offset ?? 0
             laidOutWidth = width
             let fit = width / InkDocument.pageWidth
@@ -388,7 +394,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             let zoom = min(max(model.zoom(fitting: fit), canvas.minimumZoomScale), canvas.maximumZoomScale)
             canvas.zoomScale = zoom
             updateContentSize()
-            canvas.contentOffset = clampedOffset(CGPoint(x: 0, y: pageY > 0 ? pageY * zoom : -canvas.adjustedContentInset.top))
+            canvas.contentOffset = clampedOffset(CGPoint(x: 0, y: pageY * zoom - inset))
         }
         updatePaper()
         updateScrubber()
@@ -1523,7 +1529,9 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         let length = range.upperBound - range.lowerBound
         let progress = length > 0 ? (canvas.contentOffset.y - range.lowerBound) / length : 0
         scrubber.update(progress: progress, page: scrubberPage(progress: progress), of: pdf.frames.count,
-                        scrollable: pdf.frames.count > 1 && length > canvas.bounds.height)
+                        scrollable: length > 1)
+        // The system's indicator stays whenever the scroll bar isn't shown.
+        canvas.showsVerticalScrollIndicator = scrubber.isHidden
     }
 
     /// The scroll bar was dragged to `progress` (0...1) down the PDF.
@@ -1532,6 +1540,17 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         canvas.contentOffset = CGPoint(x: canvas.contentOffset.x,
                                        y: range.lowerBound + progress * (range.upperBound - range.lowerBound))
         scrubber.showPage(scrubberPage(progress: progress), of: pdf?.frames.count ?? 1)
+    }
+
+    /// VoiceOver: moves to the top of the next (1) or previous (-1) page.
+    private func scrubStep(_ step: Int) {
+        guard let pdf else { return }
+        let progress = scrollRange.upperBound > scrollRange.lowerBound
+            ? (canvas.contentOffset.y - scrollRange.lowerBound) / (scrollRange.upperBound - scrollRange.lowerBound) : 0
+        let page = min(max(scrubberPage(progress: progress) - 1 + step, 0), pdf.frames.count - 1)
+        canvas.setContentOffset(clampedOffset(CGPoint(x: canvas.contentOffset.x,
+                                                      y: pdf.frames[page].minY * canvas.zoomScale - canvas.adjustedContentInset.top)),
+                                animated: false)
         saveScroll()
     }
 
@@ -1544,7 +1563,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     /// Remembers where a PDF is scrolled to (in page points), for the next time it opens.
     private func saveScroll() {
         guard let scrollMemory, laidOutWidth > 0 else { return }
-        scrollMemory.save(max(0, canvas.contentOffset.y) / max(canvas.zoomScale, 0.01))
+        scrollMemory.save(max(0, canvas.contentOffset.y + canvas.adjustedContentInset.top) / max(canvas.zoomScale, 0.01))
     }
 
     /// How much is written and where the page is scrolled to, e.g. "3 strokes, scroll y 120".

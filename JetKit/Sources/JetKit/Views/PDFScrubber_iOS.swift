@@ -3,13 +3,24 @@ import UIKit
 
 /// A slim draggable scroll bar along a PDF's right edge, with a page number bubble while it is dragged.
 /// UIKit's own scroll indicator can't be dragged, so on a long PDF this is the quick way down.
-/// It only takes touches that land on its thumb (and never the Pencil), so everything else reaches the page.
-final class PDFScrubberView: UIView {
+/// The view itself takes no touches. Its `pan` recognizer goes on the controller's view and only takes a
+/// finger that lands on the thumb, so the Pencil and everything else keep their usual targets.
+final class PDFScrubberView: UIView, UIGestureRecognizerDelegate {
     /// Told the thumb's new place while it is dragged: 0 at the top of the PDF, 1 at the bottom.
     var onScrub: ((CGFloat) -> Void)?
-    private let thumb = UIView()
+    /// Told when a drag ends or is cancelled.
+    var onScrubEnd: (() -> Void)?
+    /// VoiceOver's increment (1) and decrement (-1): one page.
+    var onStep: ((Int) -> Void)?
+    private(set) lazy var pan: UIPanGestureRecognizer = {
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        pan.delegate = self
+        return pan
+    }()
+    private let thumb = ThumbView()
     private let bubble = UILabel()
     private var progress: CGFloat = 0
+    private var dragStart: CGFloat = 0
     private var dragging = false
     private var fade: Task<Void, Never>?
 
@@ -20,10 +31,14 @@ final class PDFScrubberView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         isHidden = true
+        isUserInteractionEnabled = false
         thumb.backgroundColor = UIColor.black.withAlphaComponent(0.55)
         thumb.layer.cornerRadius = Self.thumbSize.width / 2
         thumb.alpha = 0.5
-        thumb.isUserInteractionEnabled = false
+        thumb.isAccessibilityElement = true
+        thumb.accessibilityLabel = "Page scroll bar"
+        thumb.accessibilityTraits = .adjustable
+        thumb.onStep = { [weak self] in self?.onStep?($0) }
         addSubview(thumb)
         bubble.font = .monospacedDigitSystemFont(ofSize: 15, weight: .semibold)
         bubble.textColor = .white
@@ -33,10 +48,7 @@ final class PDFScrubberView: UIView {
         bubble.clipsToBounds = true
         bubble.alpha = 0
         addSubview(bubble)
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
-        pan.allowedTouchTypes = [UITouch.TouchType.direct, .indirectPointer].map { NSNumber(value: $0.rawValue) }
-        addGestureRecognizer(pan)
-        isAccessibilityElement = false
+        accessibilityElements = [thumb]
     }
 
     @available(*, unavailable)
@@ -48,6 +60,7 @@ final class PDFScrubberView: UIView {
         guard !dragging else { return }
         self.progress = min(max(progress, 0), 1)
         bubble.text = "\(page) / \(count)"
+        thumb.accessibilityValue = "Page \(page) of \(count)"
         setNeedsLayout()
         thumb.alpha = 1
         fade?.cancel()
@@ -72,6 +85,7 @@ final class PDFScrubberView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         let frame = thumbFrame
+        thumb.transform = .identity
         thumb.frame = frame
         thumb.transform = dragging ? CGAffineTransform(scaleX: 1.6, y: 1) : .identity
         let size = bubble.sizeThatFits(CGSize(width: 200, height: 40))
@@ -79,27 +93,30 @@ final class PDFScrubberView: UIView {
         bubble.frame = CGRect(x: frame.minX - width - 12, y: frame.midY - height / 2, width: width, height: height)
     }
 
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard !isHidden, !(event?.allTouches?.contains { $0.type == .pencil } ?? false) else { return nil }
-        let area = thumbFrame.insetBy(dx: -Self.grab, dy: -8).intersection(bounds)
-        return area.contains(point) || dragging ? self : nil
+    // MARK: Dragging
+
+    /// Only a finger on the thumb, so the Pencil and touches elsewhere never reach this recognizer.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard !isHidden, touch.type == .direct else { return false }
+        return thumbFrame.insetBy(dx: -Self.grab, dy: -8).contains(touch.location(in: self))
     }
 
     @objc private func handlePan(_ pan: UIPanGestureRecognizer) {
-        let track = track
         let travel = max(1, track.height - Self.thumbSize.height)
         switch pan.state {
-        case .began, .changed:
-            if !dragging {
-                dragging = true
-                fade?.cancel()
-                UIView.animate(withDuration: 0.15) { self.bubble.alpha = 1; self.thumb.alpha = 1 }
-            }
-            progress = min(max((pan.location(in: self).y - track.minY - Self.thumbSize.height / 2) / travel, 0), 1)
+        case .began:
+            dragging = true
+            dragStart = progress
+            fade?.cancel()
+            UIView.animate(withDuration: 0.15) { self.bubble.alpha = 1; self.thumb.alpha = 1 }
+            fallthrough
+        case .changed:
+            // Relative to where the thumb was grabbed, so grabbing it off-center doesn't jump.
+            progress = min(max(dragStart + pan.translation(in: self).y / travel, 0), 1)
             setNeedsLayout()
             layoutIfNeeded()
             onScrub?(progress)
-        default:
+        case .ended, .cancelled, .failed:
             dragging = false
             UIView.animate(withDuration: 0.25) {
                 self.bubble.alpha = 0
@@ -107,6 +124,9 @@ final class PDFScrubberView: UIView {
                 self.layoutIfNeeded()
             }
             setNeedsLayout()
+            onScrubEnd?()
+        default:
+            break
         }
     }
 
@@ -116,5 +136,12 @@ final class PDFScrubberView: UIView {
         bubble.text = "\(page) / \(count)"
         setNeedsLayout()
     }
+}
+
+/// The thumb, which VoiceOver can adjust a page at a time.
+private final class ThumbView: UIView {
+    var onStep: ((Int) -> Void)?
+    override func accessibilityIncrement() { onStep?(1) }
+    override func accessibilityDecrement() { onStep?(-1) }
 }
 #endif
