@@ -76,7 +76,7 @@ struct VaultLibraryView: View {
     }
 
     private func noteButton(_ path: String) -> some View {
-        Button(path) { session.selection = path; dismiss() }.buttonStyle(.borderless)
+        Button(path) { session.openNote(path); dismiss() }.buttonStyle(.borderless)
     }
 
     @ViewBuilder private var conflictList: some View {

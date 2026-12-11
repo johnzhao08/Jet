@@ -105,7 +105,7 @@ public final class VaultSession {
             if back { forwardPaths.append(selection) } else { backPaths.append(selection) }
         }
         navigatingHistory = true
-        selection = destination
+        openNote(destination)
         navigatingHistory = false
     }
 
@@ -361,7 +361,7 @@ public final class VaultSession {
         } catch { return nil }
         didWriteFile()
         refreshTree()
-        selection = path
+        openNote(path)
         return path
     }
 
@@ -705,7 +705,7 @@ public final class VaultSession {
         guard !added.isEmpty else { return [] }
         didWriteFile()
         refreshTree()
-        selection = added.last
+        if let last = added.last { openNote(last) }
         return added
     }
 
@@ -740,7 +740,7 @@ public final class VaultSession {
             destination = createNote(kind: .markdown, named: (bare as NSString).lastPathComponent)
         }
         if let destination {
-            selection = destination
+            openNote(destination)
             headingJump = heading.isEmpty ? nil : MarkdownHeadingJump(path: destination, heading: heading)
         }
     }
@@ -850,7 +850,7 @@ public final class VaultSession {
             let template = "Templates/\(period.rawValue).md"
             guard writeTemplate(exists(template) ? template : nil, to: path, title: title, date: date) else { return }
         }
-        selection = path
+        openNote(path)
     }
 
     func createFromTemplate(_ template: String, named name: String) -> Bool {
@@ -859,7 +859,7 @@ public final class VaultSession {
         let path = uniquePath(folder: targetFolder, base: base.isEmpty ? "Untitled" : base, ext: "md")
         let title = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
         guard writeTemplate(template, to: path, title: title, date: .now) else { return false }
-        selection = path
+        openNote(path)
         return true
     }
 
@@ -897,7 +897,7 @@ public final class VaultSession {
     /// Bumped each time a note is opened from the sidebar, even if it was already selected.
     public private(set) var noteOpens = 0
 
-    /// Opens a note from the sidebar or its search results.
+    /// Opens a note the user asked for (sidebar, search, link, Quick Open), also in the compact layout.
     public func openNote(_ path: String) {
         selection = path
         noteOpens += 1

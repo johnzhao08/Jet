@@ -92,7 +92,7 @@ struct VaultView: View {
                     Label("Unsaved changes to “\(edit.relativePath)” couldn’t be saved or backed up.", systemImage: "exclamationmark.triangle")
                         .font(.callout)
                     Spacer(minLength: 8)
-                    Button("Open") { session.selection = edit.relativePath }
+                    Button("Open") { session.openNote(edit.relativePath) }
                 }
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)

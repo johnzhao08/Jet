@@ -121,7 +121,7 @@ public final class AppModel {
                 // A refused switch (unprotected edits) leaves the current vault alone: this path is not in it.
                 guard open(ref) else { continue }
                 session?.refreshTree()
-                session?.selection = path
+                session?.openNote(path)
             } else if locate(url) == nil {
                 outside.append(url)
             }
