@@ -699,31 +699,32 @@ private struct PDFScrollRestorer: NSViewRepresentable {
         var memory: PDFScrollMemory?
         var scale: CGFloat = 1
         var contentHeight: CGFloat = 0
-        private var scrollView: NSScrollView?
+        private weak var scrollView: NSScrollView?
+        private var stopped = false
         /// Where to scroll to (page points), taken when the view first has a memory.
         private var target: CGFloat?
         /// Set once the PDF is back where it was, or the person scrolled first. Nothing is saved before.
         private var settled = false
+        /// True while this view's own scroll is moving the clip view.
+        private var restoring = false
+        /// The scroll position (view points from the top) last seen, so a bounds change that moved nothing isn't a scroll.
+        private var lastTop: CGFloat = 0
 
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            attach()
-            restoreIfReady()
-        }
+        override func viewDidMoveToSuperview() { super.viewDidMoveToSuperview(); attach(); restoreIfReady() }
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); attach(); restoreIfReady() }
+        override func layout() { super.layout(); attach(); restoreIfReady() }
 
+        /// Finds the scroll view (when this view has one) and starts watching it.
         func attach() {
-            guard scrollView == nil, window != nil, let scrollView = enclosingScrollView else {
-                if scrollView == nil, window != nil { DispatchQueue.main.async { [weak self] in self?.attach(); self?.restoreIfReady() } }
-                return
-            }
+            guard scrollView == nil, !stopped, window != nil, let scrollView = enclosingScrollView else { return }
             self.scrollView = scrollView
             let clip = scrollView.contentView
             clip.postsBoundsChangedNotifications = true
             clip.documentView?.postsFrameChangedNotifications = true
+            lastTop = top(of: clip)
             let center = NotificationCenter.default
             center.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: clip)
             center.addObserver(self, selector: #selector(laidOut), name: NSView.frameDidChangeNotification, object: clip.documentView)
-            center.addObserver(self, selector: #selector(personScrolled), name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
         }
 
         private func top(of clip: NSClipView) -> CGFloat {
@@ -733,22 +734,31 @@ private struct PDFScrollRestorer: NSViewRepresentable {
 
         /// Scrolls once the pages are laid out far enough to reach the saved place.
         func restoreIfReady() {
-            guard !settled, let scrollView, let document = scrollView.contentView.documentView, let memory else { return }
+            guard !settled, !stopped, let scrollView, let document = scrollView.contentView.documentView, let memory else { return }
             let clip = scrollView.contentView
             let wanted = target ?? memory.offset
             target = wanted
             let y = min(wanted * scale, max(0, contentHeight - clip.bounds.height))
             if y <= 1 { settled = true; return }
             guard document.bounds.height >= y + clip.bounds.height - 1 else { return }
+            restoring = true
             clip.scroll(to: NSPoint(x: clip.bounds.minX, y: document.isFlipped ? y : document.bounds.height - clip.bounds.height - y))
             scrollView.reflectScrolledClipView(clip)
+            restoring = false
+            lastTop = top(of: clip)
             settled = true
         }
 
         @objc private func laidOut() { restoreIfReady() }
-        @objc private func personScrolled() { settled = true }
 
-        @objc private func scrolled() { save() }
+        /// Any move this view didn't make is the person scrolling (or the view being resized): the restore
+        /// gives way to it, and from then on the position is saved.
+        @objc private func scrolled() {
+            guard !restoring, let clip = scrollView?.contentView, abs(top(of: clip) - lastTop) > 0.5 else { return }
+            lastTop = top(of: clip)
+            settled = true
+            save()
+        }
 
         private func save() {
             guard settled, let clip = scrollView?.contentView, scale > 0 else { return }
@@ -757,8 +767,10 @@ private struct PDFScrollRestorer: NSViewRepresentable {
 
         func stop() {
             save()
+            stopped = true
             NotificationCenter.default.removeObserver(self)
             scrollView = nil
+            memory = nil
         }
     }
 }
