@@ -140,6 +140,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private var pendingLinkPoint: CGPoint?
     private var keyboardObserver: NSObjectProtocol?
     private var undoObservers: [NSObjectProtocol] = []
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     private var appliedGeneration = -1
     /// The editability the gestures were last set for (nil before the first apply).
@@ -222,6 +223,12 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             view.addGestureRecognizer(scrubber.pan)
             canvas.panGestureRecognizer.require(toFail: scrubber.pan)
             canvas.drawingGestureRecognizer.require(toFail: scrubber.pan)
+            // Backgrounding mid-drag or mid-fling doesn't pass through viewWillDisappear or a scroll end.
+            lifecycleObservers = [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification].map { name in
+                NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.saveScroll() }
+                }
+            }
         }
 
         // A finger held on a picture selects it (the Pencil keeps writing over pictures).
@@ -355,6 +362,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     deinit {
         if let keyboardObserver { NotificationCenter.default.removeObserver(keyboardObserver) }
         undoObservers.forEach(NotificationCenter.default.removeObserver)
+        lifecycleObservers.forEach(NotificationCenter.default.removeObserver)
     }
 
     override func viewDidAppear(_ animated: Bool) {
