@@ -109,13 +109,21 @@ final class PDFZoomTests: XCTestCase {
                          dy: CGFloat((blue.minY + blue.maxY) - (red.minY + red.maxY)) / 2 / size.height)
     }
 
-    private func assertInkAligned(_ step: String) {
-        guard let alignment = inkOffsetFromLandmark() else {
-            // Landmark cut off by the screen at this zoom: not measurable, the scroll checks still apply.
-            return
-        }
+    private func assertInkAligned(_ step: String) throws {
+        let alignment = try XCTUnwrap(inkOffsetFromLandmark(),
+                                      "\(step): the landmark and the ink are on screen to measure\n\(canvasValue)")
         XCTAssertEqual(alignment.dx, 0, accuracy: 0.1, "\(step): ink drifted sideways off the landmark\n\(canvasValue)")
         XCTAssertEqual(alignment.dy, 0, accuracy: 0.1, "\(step): ink drifted vertically off the landmark\n\(canvasValue)")
+    }
+
+    // MARK: Page geometry (the Debug seed's PDF, laid out the way `PDFPages` does)
+
+    /// Page points: the handwriting page width, the gap above and between pages, and a 612 x 792 PDF page
+    /// scaled to that width. The seeded landmark's centre is 360 PDF points up from the page's bottom.
+    private let pageWidth: CGFloat = 1024, gap: CGFloat = 24
+    private func landmarkCenterY(page index: Int) -> CGFloat {
+        let k = pageWidth / 612
+        return gap + CGFloat(index) * (792 * k + gap) + (792 - 360) * k
     }
 
     // MARK: Test
@@ -140,20 +148,20 @@ final class PDFZoomTests: XCTestCase {
         XCTAssertTrue(hand.waitForExistence(timeout: 10), app.debugDescription)
         hand.tap()
 
-        // Scroll to the landmark on page 3 (its centre is about 2,560 page points down).
+        // Scroll to the landmark on page 3.
+        let landmarkY = landmarkCenterY(page: 2)
         for _ in 0..<25 {
             guard let y = centerPageY else { break }
-            if abs(y - 2560) < 120 { break }
-            let from = y < 2560 ? 0.75 : 0.25, to = y < 2560 ? 0.25 : 0.75
+            if abs(y - landmarkY) < 60 { break }
+            let from = y < landmarkY ? 0.75 : 0.25, to = y < landmarkY ? 0.25 : 0.75
             canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: from))
                 .press(forDuration: 0.05, thenDragTo: canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: to)),
                        withVelocity: .slow, thenHoldForDuration: 0.1)
             waitUntilStable()
         }
         let start = try XCTUnwrap(centerPageY, canvasValue)
-        XCTAssertEqual(start, 2560, accuracy: 200, "Scrolled to page 3: \(canvasValue)")
-        XCTAssertNotNil(inkOffsetFromLandmark(), "The landmark is on screen to measure at the start")
-        assertInkAligned("before zooming")
+        XCTAssertEqual(start, landmarkY, accuracy: 100, "Scrolled to page 3's landmark: \(canvasValue)")
+        try assertInkAligned("before zooming")
 
         func pinch(_ name: String, scale: CGFloat, velocity: CGFloat, check: (CGFloat, CGFloat) -> Void) throws {
             let before = zoom
@@ -161,9 +169,9 @@ final class PDFZoomTests: XCTestCase {
             waitUntilStable()
             check(before, zoom)
             let now = try XCTUnwrap(centerPageY, canvasValue)
-            // 300 page points is a third of a page: the same place, not the next page.
-            XCTAssertEqual(now, start, accuracy: 300, "pinch \(name) moved the page (\(Int(now)) vs \(Int(start)))\n\(canvasValue)")
-            assertInkAligned("after pinch \(name)")
+            // 100 page points is a tenth of a page: the same place, not just the same page.
+            XCTAssertEqual(now, start, accuracy: 100, "pinch \(name) moved the page (\(Int(now)) vs \(Int(start)))\n\(canvasValue)")
+            try assertInkAligned("after pinch \(name)")
         }
 
         try pinch("in", scale: 2, velocity: 2) { before, after in
