@@ -28,6 +28,8 @@ struct InkCanvasRepresentable: View {
     let tools: [InkPickerTool]
     /// The page zoom (`InkNoteModel.currentZoom`), which the magnifier menu changes.
     var zoom: CGFloat = 0
+    /// Where a PDF was last scrolled to on this device, put back when it opens.
+    var scrollMemory: PDFScrollMemory?
 
     var body: some View {
         Canvas(settings: self, isReadOnly: !model.isEditable)
@@ -41,7 +43,8 @@ struct InkCanvasRepresentable: View {
         let isReadOnly: Bool
 
         func makeUIViewController(context: Context) -> InkCanvasController {
-            InkCanvasController(model: settings.model, root: settings.root, tools: settings.tools, pdf: settings.pdf)
+            InkCanvasController(model: settings.model, root: settings.root, tools: settings.tools, pdf: settings.pdf,
+                                scrollMemory: settings.scrollMemory)
         }
 
         func updateUIViewController(_ controller: InkCanvasController, context: Context) {
@@ -59,6 +62,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private let pdf: PDFPages?
     /// The links on the PDF's pages, followed by a finger tap.
     private let pdfLinks: PDFLinks?
+    private let scrollMemory: PDFScrollMemory?
     private let canvas = PKCanvasView()
     private let paperView = PaperLinesView()
     private let pageContent: PageContentView
@@ -148,10 +152,12 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     /// Page width in page points: at least `InkDocument.pageWidth`, wider when the view shows more than that.
     private var pageWidth: CGFloat = InkDocument.pageWidth
 
-    init(model: InkNoteModel, root: URL, tools: [InkPickerTool], pdf: PDFPages? = nil) {
+    init(model: InkNoteModel, root: URL, tools: [InkPickerTool], pdf: PDFPages? = nil,
+         scrollMemory: PDFScrollMemory? = nil) {
         self.model = model
         self.pdf = pdf
         pdfLinks = pdf.flatMap { $0.url == nil ? nil : PDFLinks(pages: $0) }
+        self.scrollMemory = scrollMemory
         self.tools = tools
         pageContent = PageContentView(root: root)
         toolPicker = PKToolPicker()
@@ -346,6 +352,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         endTextEditing(refocus: false)
         stopPlacingText()
         cancelSpaceDrag()
+        saveScroll()
         model.drawingChanged(canvas.drawing)
         model.saveNow()
         pendingToolEnd?.cancel()
@@ -359,7 +366,9 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         if abs(width - laidOutWidth) > 0.5 {
             // First layout, rotation, sidebar or split-view resize: keep the zoom (see `InkNoteModel.zoom(fitting:)`;
             // the plain page extends sideways into a wider view) and stay at the same place on the page.
-            let pageY = laidOutWidth > 0 ? max(0, canvas.contentOffset.y) / max(canvas.zoomScale, 0.01) : 0
+            // The first time, a PDF opens where it was last left.
+            let pageY = laidOutWidth > 0 ? max(0, canvas.contentOffset.y) / max(canvas.zoomScale, 0.01)
+                : scrollMemory?.offset ?? 0
             laidOutWidth = width
             let fit = width / InkDocument.pageWidth
             model.viewFits(fit)
@@ -369,7 +378,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             let zoom = min(max(model.zoom(fitting: fit), canvas.minimumZoomScale), canvas.maximumZoomScale)
             canvas.zoomScale = zoom
             updateContentSize()
-            canvas.contentOffset = CGPoint(x: 0, y: pageY > 0 ? pageY * zoom : -canvas.adjustedContentInset.top)
+            canvas.contentOffset = clampedOffset(CGPoint(x: 0, y: pageY > 0 ? pageY * zoom : -canvas.adjustedContentInset.top))
         }
         updatePaper()
         prefetchLinks()
@@ -1483,6 +1492,18 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         updateAccessibilityValue()
     }
 
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { saveScroll() }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { saveScroll() }
+
+    /// Remembers where a PDF is scrolled to (in page points), for the next time it opens.
+    private func saveScroll() {
+        guard let scrollMemory, laidOutWidth > 0 else { return }
+        scrollMemory.save(max(0, canvas.contentOffset.y) / max(canvas.zoomScale, 0.01))
+    }
+
     /// How much is written and where the page is scrolled to, e.g. "3 strokes, scroll y 120".
     private func updateAccessibilityValue() {
         let count = canvas.drawing.strokes.count
@@ -1526,6 +1547,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         layoutTextEditor()
         updateContentSize()
         updatePaper()
+        saveScroll()
     }
 
     // MARK: Apple Pencil double-tap and squeeze

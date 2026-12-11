@@ -160,7 +160,8 @@ struct InkNoteView: View {
             // The floating tool picker would sit on top of sheets, so it steps aside while one is up.
             showsToolPicker: model.showsToolPicker && imageSource == nil && !showTools,
             tools: InkPickerTool.decode(storedTools),
-            zoom: model.currentZoom
+            zoom: model.currentZoom,
+            scrollMemory: pdf == nil ? nil : session.scrollMemory(for: path)
         )
         .ignoresSafeArea(.container, edges: .bottom)
         #else
@@ -169,7 +170,8 @@ struct InkNoteView: View {
         Group {
             if let pdf {
                 PDFPagesView(pages: pdf, drawing: model.drawing, images: model.images, root: session.root,
-                             generation: model.generation, session: session, place: placePicture, writer: model)
+                             generation: model.generation, session: session, place: placePicture, writer: model,
+                             scrollMemory: session.scrollMemory(for: path))
             } else {
                 InkPagesView(drawing: model.drawing, images: model.images,
                              texts: model.texts.filter { $0.id != model.editingTextID },
@@ -540,6 +542,8 @@ struct PDFPagesView: View {
     var place: PicturePlacement?
     /// The PDF's ink; the pages take its pen, mouse and tablet input.
     var writer: InkNoteModel?
+    /// Where this PDF was last scrolled to, put back when it opens.
+    var scrollMemory: PDFScrollMemory?
     @State private var search = PDFSearch()
     @State private var finding = false
     @State private var query = ""
@@ -632,6 +636,9 @@ struct PDFPagesView: View {
                         ?? CGRect(x: 0, y: 0, width: InkDocument.pageWidth, height: pages.height)
                 }))
                 #endif
+                #if os(macOS)
+                .background { if let scrollMemory { PDFScrollRestorer(memory: scrollMemory, scale: scale) } }
+                #endif
                 .padding(.vertical, PDFPages.gap * scale)
                 .padding(.horizontal, 16)
                 .frame(minWidth: geometry.size.width)
@@ -666,6 +673,84 @@ struct PDFPagesView: View {
     }
     #endif
 }
+
+#if os(macOS)
+/// Scrolls a PDF back to where it was last left, and remembers where it is scrolled to. Sits inside the
+/// scroll view's content so it can find the scroll view.
+private struct PDFScrollRestorer: NSViewRepresentable {
+    let memory: PDFScrollMemory
+    let scale: CGFloat
+
+    func makeNSView(context: Context) -> Anchor { Anchor() }
+
+    func updateNSView(_ anchor: Anchor, context: Context) {
+        anchor.memory = memory
+        anchor.scale = scale
+    }
+
+    static func dismantleNSView(_ anchor: Anchor, coordinator: ()) { anchor.stop() }
+
+    final class Anchor: NSView {
+        var memory: PDFScrollMemory?
+        var scale: CGFloat = 1
+        private var clip: NSClipView?
+        private var restored = false
+        private var saveTask: Task<Void, Never>?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil, clip == nil, let clip = enclosingScrollView?.contentView else { return }
+            self.clip = clip
+            clip.postsBoundsChangedNotifications = true
+            NotificationCenter.default.addObserver(self, selector: #selector(scrolled),
+                                                   name: NSView.boundsDidChangeNotification, object: clip)
+            restore(triesLeft: 20)
+        }
+
+        private func top(of clip: NSClipView) -> CGFloat {
+            guard let document = clip.documentView else { return 0 }
+            return document.isFlipped ? clip.bounds.minY : document.bounds.height - clip.bounds.maxY
+        }
+
+        /// Waits for the pages to lay out, then scrolls (once).
+        private func restore(triesLeft: Int) {
+            guard let clip, let document = clip.documentView, let memory else { return }
+            let target = memory.offset * scale
+            if target <= 1 { restored = true; return }
+            if document.bounds.height >= target + clip.bounds.height || triesLeft == 0 {
+                let y = min(target, max(0, document.bounds.height - clip.bounds.height))
+                clip.scroll(to: NSPoint(x: clip.bounds.minX, y: document.isFlipped ? y : document.bounds.height - clip.bounds.height - y))
+                enclosingScrollView?.reflectScrolledClipView(clip)
+                restored = true
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.restore(triesLeft: triesLeft - 1) }
+            }
+        }
+
+        @objc private func scrolled() {
+            guard restored else { return }
+            saveTask?.cancel()
+            saveTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(400))
+                guard !Task.isCancelled else { return }
+                self?.saveNow()
+            }
+        }
+
+        private func saveNow() {
+            guard restored, let clip, scale > 0 else { return }
+            memory?.save(top(of: clip) / scale)
+        }
+
+        func stop() {
+            saveTask?.cancel()
+            saveNow()
+            NotificationCenter.default.removeObserver(self)
+            clip = nil
+        }
+    }
+}
+#endif
 
 private struct PDFPageTile: View {
     let pages: PDFPages

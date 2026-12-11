@@ -92,6 +92,15 @@ public final class VaultSession {
     var forwardPaths: [String] = []
     private var navigatingHistory = false
     private(set) var recentNotes: [String] = []
+    /// Where each PDF was last scrolled to, in page points from the top. Per device, by vault-relative path.
+    private(set) var pdfScroll: [String: CGFloat] = [:]
+
+    func setPDFScroll(_ offset: CGFloat, for path: String) {
+        let value = offset > 1 ? offset : nil
+        guard pdfScroll[path] != value else { return }
+        pdfScroll[path] = value
+        defaults.set(pdfScroll.mapValues { Double($0) }, forKey: key("pdfScroll"))
+    }
 
     func navigate(back: Bool) {
         var candidates = back ? backPaths : forwardPaths
@@ -117,6 +126,11 @@ public final class VaultSession {
         forwardPaths = forwardPaths.map(remap)
         recentNotes = recentNotes.map(remap)
         defaults.set(recentNotes, forKey: key("recentNotes"))
+        let moved = pdfScroll.filter { remap($0.key) != $0.key }
+        if !moved.isEmpty {
+            for (path, offset) in moved { pdfScroll[path] = nil; pdfScroll[remap(path)] = offset }
+            defaults.set(pdfScroll.mapValues { Double($0) }, forKey: key("pdfScroll"))
+        }
     }
 
     /// Where new notes and folders go when chosen apart from what's open (the sidebar's Home, or a
@@ -198,6 +212,8 @@ public final class VaultSession {
         self.autoSync = UserDefaults.standard.object(forKey: "vault.\(ref.id.uuidString).autoSync") as? Bool ?? true
         self.sortMode = (UserDefaults.standard.string(forKey: "vault.\(ref.id.uuidString).sortMode")).flatMap(SortMode.init) ?? .name
         self.recentNotes = UserDefaults.standard.stringArray(forKey: "vault.\(ref.id.uuidString).recentNotes") ?? []
+        let savedScroll = UserDefaults.standard.dictionary(forKey: "vault.\(ref.id.uuidString).pdfScroll") as? [String: Double]
+        self.pdfScroll = (savedScroll ?? [:]).mapValues { CGFloat($0) }
         self.lastConflictPaths = UserDefaults.standard.stringArray(forKey: "vault.\(ref.id.uuidString).lastConflicts") ?? []
         self.manualOrder = Self.loadOrder(root: ref.url)
         migrateRemoteApproval()
