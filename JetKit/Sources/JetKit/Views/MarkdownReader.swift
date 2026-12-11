@@ -251,7 +251,7 @@ struct MarkdownReader: ReaderRepresentable {
             case "toggle":
                 if let line = body["value"] as? Int { parent.model.toggleTask(atLine: line, onUserEdit: parent.onUserEdit) }
             case "tag":
-                if let tag = body["value"] as? String { session.showTag(tag) }
+                if let tag = (body["value"] as? String).flatMap(NoteSyntax.normalizedTag) { session.showTag(tag) }
             case "open", "embed":
                 guard let value = body["value"] as? [String: String], let target = value["target"], let source = value["path"] else {
                     replyHandler(nil, "Missing target"); return

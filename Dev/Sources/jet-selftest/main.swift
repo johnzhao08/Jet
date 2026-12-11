@@ -311,6 +311,8 @@ do {
     expect(front.properties.first { $0.key == "status" }?.values == ["draft"], "quoted value unquoted")
     let tags = NoteSyntax.tags(in: note, properties: front.properties)
     expect(tags == ["project", "jet/ideas", "heading-tag", "reading/books"], "tags from properties and text, no code/numbers/dupes (got \(tags))")
+    expect(NoteSyntax.normalizedTag("team/") == "team" && NoteSyntax.normalizedTag("123") == nil && NoteSyntax.normalizedTag("四") == nil
+           && NoteSyntax.normalizedTag("2026/q1") == "2026/q1", "reader tag taps use the index's tag rule")
     expect(NoteSyntax.linkTargets(in: note) == ["Graph View", "Daily Notes", "Graph View"], "link targets drop folders, extensions and headings")
 
     let mentions = "Graph view is neat. The [[Graph View]] link and `Graph View` code don't count; Graph Viewer is another word."
