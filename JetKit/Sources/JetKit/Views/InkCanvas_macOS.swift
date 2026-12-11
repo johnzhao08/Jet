@@ -191,6 +191,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         let toolChanged = tool != self.tool
         self.scale = scale
         self.origin = origin
+        defer { applyZoomAnchor() }
         self.tool = tool
         self.swatch = swatch
         self.thickness = thickness
@@ -326,6 +327,12 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
     override func layout() {
         super.layout()
         updatePDFPrefetch()
+        applyZoomAnchor()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        applyZoomAnchor()
     }
 
     private func updatePDFPrefetch() {
@@ -491,25 +498,50 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     // MARK: Trackpad zoom
 
-    /// Pinching on the trackpad zooms the page, like the magnifier menu.
+    /// A trackpad pinch in progress: the page point to keep under the pointer, where in the scroll area's
+    /// viewport the pointer is, and the zoom asked for. One at a time; each pinch event overwrites it.
+    private struct ZoomAnchor {
+        var page: CGPoint
+        var viewport: CGPoint
+        var scale: CGFloat
+        /// This view's size when the anchor was taken: the layout has caught up once it differs.
+        var size: CGSize
+        var expires: Date
+    }
+    private var zoomAnchor: ZoomAnchor?
+
+    /// Pinching on the trackpad zooms the page, like the magnifier menu. The page point under the pointer
+    /// stays under it: the scroll offset is corrected once the page has been laid out at the new zoom.
     override func magnify(with event: NSEvent) {
-        let old = max(model.currentZoom, 0.01)
-        // The page point under the pointer, and where in the window's scroll area the pointer is.
-        let clip = enclosingScrollView?.contentView
-        let anchor = clip.map { $0.convert(event.locationInWindow, from: nil) }
-        model.setZoom(old * (1 + event.magnification))
-        // The page is laid out at the new scale on the next pass; scroll so the anchor stays under the pointer
-        // (otherwise the offset stays in points and a different part of the page slides into view).
-        guard let clip, let anchor, let scrollView = enclosingScrollView else { return }
-        let ratio = model.currentZoom / old
-        guard abs(ratio - 1) > 0.0001 else { return }
-        let origin = clip.bounds.origin
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            var proposed = clip.bounds
-            proposed.origin = NSPoint(x: anchor.x * ratio - (anchor.x - origin.x), y: anchor.y * ratio - (anchor.y - origin.y))
-            self.scroll(to: proposed, in: scrollView)
+        let requested = model.currentZoom * (1 + event.magnification)
+        if let clip = enclosingScrollView?.contentView {
+            let pointer = clip.convert(event.locationInWindow, from: nil)
+            // Until the layout shows the last requested zoom, this view's scale is stale: keep the anchor's page point.
+            let page = zoomAnchor.flatMap { $0.expires > Date() ? $0.page : nil } ?? pagePoint(at: convert(event.locationInWindow, from: nil))
+            zoomAnchor = ZoomAnchor(page: page, viewport: CGPoint(x: pointer.x - clip.bounds.minX, y: pointer.y - clip.bounds.minY),
+                                    scale: 0, size: frame.size, expires: Date().addingTimeInterval(1))
         }
+        model.setZoom(requested)
+        zoomAnchor?.scale = max(model.currentZoom, 0.01)
+        if let anchor = zoomAnchor, abs(anchor.scale - scale) < 0.0001 { zoomAnchor = nil }  // clamped: nothing changes
+    }
+
+    /// Scrolls so the anchored page point is under the pointer, once this view is laid out at the asked zoom.
+    private func applyZoomAnchor() {
+        guard let anchor = zoomAnchor else { return }
+        guard anchor.expires > Date(), let scrollView = enclosingScrollView else { zoomAnchor = nil; return }
+        guard abs(scale - anchor.scale) < 0.0001, frame.size != anchor.size else { return }
+        let clip = scrollView.contentView
+        let local = CGPoint(x: (anchor.page.x - origin.x) * scale, y: (anchor.page.y - origin.y) * scale)
+        let target = clip.convert(local, from: self)
+        var proposed = clip.bounds
+        proposed.origin = CGPoint(x: target.x - anchor.viewport.x, y: target.y - anchor.viewport.y)
+        scroll(to: proposed, in: scrollView)
+        // Done once the point is under the pointer (or as near as the page's edges allow); else the next layout retries.
+        let now = clip.convert(local, from: self)
+        let landed = abs(now.x - clip.bounds.minX - anchor.viewport.x) < 0.5 && abs(now.y - clip.bounds.minY - anchor.viewport.y) < 0.5
+        let atEdge = clip.constrainBoundsRect(proposed).origin != proposed.origin
+        if landed || atEdge { zoomAnchor = nil }
     }
 
     // MARK: Moving the page around
