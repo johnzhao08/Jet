@@ -178,6 +178,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     deinit {
         observers.forEach(NotificationCenter.default.removeObserver)
+        scrollObserver.map { NotificationCenter.default.removeObserver($0.token) }
     }
 
     // MARK: Configuration
@@ -190,22 +191,11 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         }
         let toolChanged = tool != self.tool
         // A zoom that didn't come from a trackpad pinch (the zoom menu, Zoom In and Out, a window resize)
-        // keeps the page point at the middle of the view in the middle. Not for the opening scale: only once
-        // the page has been laid out at the scale it is changing from.
-        if scale != self.scale, window != nil, laidOutScale == self.scale, let clip = enclosingScrollView?.contentView {
-            if var anchor = zoomAnchor, anchor.expires > Date() {
-                if anchor.kind == .centre {
-                    // Another resize before the first one was laid out: same page point, newest target.
-                    anchor.scale = scale
-                    anchor.laidOut = false
-                    zoomAnchor = anchor
-                }
-            } else {
-                let middle = CGPoint(x: clip.bounds.midX, y: clip.bounds.midY)
-                zoomAnchor = ZoomAnchor(kind: .centre, page: pagePoint(at: convert(middle, from: clip)),
-                                        viewport: CGPoint(x: clip.bounds.width / 2, y: clip.bounds.height / 2),
-                                        scale: scale, expires: Date().addingTimeInterval(1))
-            }
+        // keeps the page point at the middle of the view in the middle.
+        if scale != self.scale, window != nil, let clip = enclosingScrollView?.contentView {
+            let middle = CGPoint(x: clip.bounds.midX, y: clip.bounds.midY)
+            anchorZoom(.centre, to: scale, page: pagePoint(at: convert(middle, from: clip)),
+                       viewport: CGPoint(x: clip.bounds.width / 2, y: clip.bounds.height / 2))
         }
         self.scale = scale
         self.origin = origin
@@ -314,20 +304,17 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         // Leaving the page (closing the note) keeps what was being typed.
-        if newWindow == nil { endTextEditing() }
+        if newWindow == nil {
+            endTextEditing()
+            observeScrolling(of: nil)
+        }
         super.viewWillMove(toWindow: newWindow)
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         updatePDFPrefetch()
-        // The user scrolling takes over from any zoom anchor still waiting for its layout.
-        if window != nil, let scrollView = enclosingScrollView, scrollView !== observedScrollView {
-            observedScrollView = scrollView
-            observers.append(NotificationCenter.default.addObserver(
-                forName: NSScrollView.willStartLiveScrollNotification, object: scrollView, queue: .main
-            ) { [weak self] _ in self?.zoomAnchor = nil })
-        }
+        observeScrolling(of: window == nil ? nil : enclosingScrollView)
         if window != nil, pointerMonitor == nil {
             // A tablet reports which end of the pen is near before any touch: the eraser end erases.
             pointerMonitor = NSEvent.addLocalMonitorForEvents(matching: [.tabletProximity, .flagsChanged]) { [weak self] event in
@@ -522,50 +509,101 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         }
     }
 
-    override func scrollWheel(with event: NSEvent) {
-        zoomAnchor = nil
-        super.scrollWheel(with: event)
-    }
+    // MARK: Zoom anchoring
 
-    // MARK: Trackpad zoom
-
-    /// A trackpad pinch in progress: the page point to keep under the pointer, where in the scroll area's
-    /// viewport the pointer is, and the zoom asked for. One at a time; each pinch event overwrites it.
+    /// The page point to keep at a place in the scroll area's viewport while the page changes zoom. A trackpad
+    /// pinch keeps it under the pointer; a zoom from the menu or a resize keeps the view's middle. At most one
+    /// is pending; it is applied when this view shows the target zoom, and done once a layout has run at it.
     private struct ZoomAnchor {
         enum Kind { case pinch, centre }
         var kind: Kind
+        /// Which pinch gesture made it (pinch anchors only).
+        var gesture: Int
         var page: CGPoint
         var viewport: CGPoint
         var scale: CGFloat
-        /// Whether a layout pass has run since this view was given the asked zoom.
+        /// Whether a layout pass has run since this view was given the target zoom.
         var laidOut = false
         var expires: Date
     }
     private var zoomAnchor: ZoomAnchor?
     /// The scale this view was last laid out at (nil before its first layout).
     private var laidOutScale: CGFloat?
-    private weak var observedScrollView: NSScrollView?
+    private var pinchGesture = 0
+    private var magnifying = false
+    private var scrollObserver: (token: NSObjectProtocol, scrollView: NSScrollView)?
 
-    /// Pinching on the trackpad zooms the page, like the magnifier menu. The page point under the pointer
-    /// stays under it: the scroll offset is corrected once the page has been laid out at the new zoom.
-    override func magnify(with event: NSEvent) {
-        let requested = model.currentZoom * (1 + event.magnification)
-        if let clip = enclosingScrollView?.contentView {
-            let pointer = clip.convert(event.locationInWindow, from: nil)
-            // Until the layout shows the last requested zoom, this view's scale is stale: keep the anchor's page point.
-            let page = zoomAnchor.flatMap { $0.expires > Date() ? $0.page : nil } ?? pagePoint(at: convert(event.locationInWindow, from: nil))
-            zoomAnchor = ZoomAnchor(kind: .pinch, page: page, viewport: CGPoint(x: pointer.x - clip.bounds.minX, y: pointer.y - clip.bounds.minY),
-                                    scale: 0, expires: Date().addingTimeInterval(1))
+    /// The one place that decides what an asked-for zoom does to the pending anchor. `page` is the page point
+    /// at `viewport` under the zoom this view shows now.
+    private func anchorZoom(_ kind: ZoomAnchor.Kind, to target: CGFloat, page: CGPoint, viewport: CGPoint) {
+        let live = zoomAnchor.flatMap { $0.expires > Date() ? $0 : nil }
+        switch kind {
+        case .centre:
+            if var live {
+                // A pinch keeps its own anchor; another resize before the layout only moves a centre anchor's target.
+                if live.kind == .centre { live.scale = target; live.laidOut = false; zoomAnchor = live }
+                return
+            }
+            // Not for the opening scale: only once the page has been laid out at the scale it is changing from.
+            guard laidOutScale == scale else { return }
+            zoomAnchor = ZoomAnchor(kind: .centre, gesture: 0, page: page, viewport: viewport, scale: target,
+                                    expires: Date().addingTimeInterval(1))
+        case .pinch:
+            // Within one gesture the displayed scale lags, so its first page point stays; any other anchor is replaced.
+            var page = page
+            if let live, live.kind == .pinch, live.gesture == pinchGesture { page = live.page }
+            zoomAnchor = ZoomAnchor(kind: .pinch, gesture: pinchGesture, page: page, viewport: viewport, scale: target,
+                                    expires: Date().addingTimeInterval(1))
         }
-        model.setZoom(requested)
-        zoomAnchor?.scale = max(model.currentZoom, 0.01)
-        if let anchor = zoomAnchor, abs(anchor.scale - scale) < 0.0001 { zoomAnchor = nil }  // clamped: nothing changes
     }
 
-    /// Scrolls so the anchored page point is under the pointer, once this view shows the asked zoom. Runs
-    /// from `configure` (the zoom arrived) and `layout` (the page was laid out at it); it is done once a
-    /// layout pass after the zoom arrived has put the point there (or it expires, if no layout ran because
-    /// the page's size did not change; the first fix from `configure` has already placed it then).
+    /// Pinching on the trackpad zooms the page, like the magnifier menu, keeping the page point under the pointer.
+    override func magnify(with event: NSEvent) {
+        switch event.phase {
+        case .began: pinchGesture += 1; magnifying = true
+        case .ended, .cancelled: magnifying = false
+        default: magnifying = true
+        }
+        let clip = enclosingScrollView?.contentView
+        let page = pagePoint(at: convert(event.locationInWindow, from: nil))
+        let pointer = clip.map { $0.convert(event.locationInWindow, from: nil) }
+        model.setZoom(model.currentZoom * (1 + event.magnification))
+        let target = max(model.currentZoom, 0.01)
+        guard let clip, let pointer, abs(target - scale) > 0.0001 else { return }  // clamped: nothing changes
+        anchorZoom(.pinch, to: target, page: page,
+                   viewport: CGPoint(x: pointer.x - clip.bounds.minX, y: pointer.y - clip.bounds.minY))
+    }
+
+    /// The user scrolling takes over from an anchor still waiting for its layout, except for scrolling that is
+    /// part of (or just after) a pinch: those events are interleaved with it.
+    private func userScrolled() {
+        guard let anchor = zoomAnchor else { return }
+        if anchor.kind == .pinch, magnifying || !anchor.laidOut { return }
+        zoomAnchor = nil
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        // Only a scroll that begins now counts: a wheel with no phases, or a gesture's start.
+        if event.phase.contains(.began) || (event.phase.isEmpty && event.momentumPhase.isEmpty) { userScrolled() }
+        super.scrollWheel(with: event)
+    }
+
+    /// Watches one scroll view (or none) for the user starting a scroll; never more than one observer.
+    private func observeScrolling(of scrollView: NSScrollView?) {
+        guard scrollObserver?.scrollView !== scrollView else { return }
+        scrollObserver.map { NotificationCenter.default.removeObserver($0.token) }
+        scrollObserver = nil
+        guard let scrollView else { return }
+        let token = NotificationCenter.default.addObserver(
+            forName: NSScrollView.willStartLiveScrollNotification, object: scrollView, queue: .main
+        ) { [weak self] _ in self?.userScrolled() }
+        scrollObserver = (token, scrollView)
+    }
+
+    /// Scrolls so the anchored page point is at its place in the viewport, once this view shows the target zoom.
+    /// Runs from `configure` (the zoom arrived) and `layout` (the page was laid out at it); done once a layout
+    /// pass after the zoom arrived has put the point there (or it expires, if no layout ran because the page's
+    /// size did not change; the first fix from `configure` has already placed it then).
     private func applyZoomAnchor() {
         guard let anchor = zoomAnchor else { return }
         guard anchor.expires > Date(), let scrollView = enclosingScrollView else { zoomAnchor = nil; return }
