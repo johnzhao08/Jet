@@ -13,7 +13,7 @@ func removeUITestVault(_ vault: UUID, dir: String? = nil) {
     if let dir {
         for suffix in ["", "-Recovery"] {
             let folder = URL(fileURLWithPath: dir).appendingPathComponent("JetUITest-\(vault.uuidString)\(suffix)")
-            do { try FileManager.default.removeItem(at: folder) } catch CocoaError.fileNoSuchFile {
+            do { try FileManager.default.removeItem(at: folder) } catch CocoaError.fileNoSuchFile, CocoaError.fileReadNoSuchFile {
             } catch { XCTFail("UI test cleanup failed: \(folder.lastPathComponent): \(error.localizedDescription)") }
         }
         return
