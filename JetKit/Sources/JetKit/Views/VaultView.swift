@@ -269,9 +269,11 @@ private struct SidebarView: View {
 
     private var searchKey: String { "\(session.sidebarQuery)|\(session.indexVersion)" }
 
+    private var isSearching: Bool { !session.sidebarQuery.trimmingCharacters(in: .whitespaces).isEmpty }
+
     @ViewBuilder
     private var rows: some View {
-        if session.sidebarQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+        if !isSearching {
             let rows = visibleRows
             ForEach(Array(rows.enumerated()), id: \.element.node.path) { index, row in
                 TreeRow(node: row.node, depth: row.depth,
@@ -445,6 +447,9 @@ private struct SidebarView: View {
         GeometryReader { viewport in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) { rows }
+                    // Search results and tree rows share ids (note paths), so the lazy stack could keep
+                    // a result's row up after the search cleared. A fresh stack per mode avoids that.
+                    .id(isSearching)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     // At least as tall as the sidebar, so every empty spot is part of the list.
