@@ -1,6 +1,5 @@
-Jet 1.0 (6) for Mac
+Jet 1.0 (7) for Mac
 
-- Find and replace text in Markdown notes.
-- Search for text in PDFs and jump between matches. Click PDF links to open their destinations.
-- Ink notes and PDFs now open with the Hand tool selected, so you can pan immediately.
-- Markdown notes open without a white flash in the reader.
+- Reopen a PDF where you left off. Jet remembers your reading position on each device.
+- Pinch to zoom around the pointer. Zooming from the menu keeps the center of the page in view.
+- Click a tag in the Markdown reader to find related notes. Search results show the matching tags and each note’s folder.

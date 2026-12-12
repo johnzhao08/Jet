@@ -1,5 +1,6 @@
-Jet 1.0 (18) for iPad
+Jet 1.0 (19) for iPad
 
-- Find and replace text in Markdown notes.
-- Handwriting moves as you drag Insert Space, so you can see where your strokes will land.
-- Markdown notes open without a white flash in the reader.
+- Reopen a PDF where you left off, or drag the new scroll bar to jump through pages by number.
+- Follow PDF links with a finger tap. Pinch to zoom without losing your place, and keep ink legible on PDF pages in Dark Mode.
+- Tap a tag in the Markdown reader to find related notes. Search results show the matching tags and each note’s folder.
+- Fixes a crash when writing while Jet indexes handwriting. Each note now has its own undo history.
