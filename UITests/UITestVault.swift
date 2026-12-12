@@ -1,13 +1,26 @@
 import XCTest
 
-/// Deletes the vault (and recovery folder) one UI test run created, by relaunching the app with the same
-/// JET_UI_TEST_VAULT id and JET_UI_TEST_CLEANUP. The app removes only folders named for that id, in its
-/// own container (or `dir` on the Mac), and opens nothing; it reports the result in an element with identifier `ui-test-cleanup`. On iPad this is the only way to reach them.
+/// Deletes the vault (and recovery folder) one UI test run created.
+///
+/// With `dir` (Mac), the test passed the app a folder in the runner's own container, so the runner deletes
+/// them itself: another running Jet on the same vault can take events meant for the next test.
+///
+/// Without it, they are in the app's container (iPad) or temporary folder (Mac), which the sandboxed
+/// runner cannot write. So the app is relaunched with the same JET_UI_TEST_VAULT id and
+/// JET_UI_TEST_CLEANUP: it removes only folders named for that id, opens nothing, and reports the result
+/// in an element with identifier `ui-test-cleanup`.
 func removeUITestVault(_ vault: UUID, dir: String? = nil) {
+    if let dir {
+        for suffix in ["", "-Recovery"] {
+            let folder = URL(fileURLWithPath: dir).appendingPathComponent("JetUITest-\(vault.uuidString)\(suffix)")
+            do { try FileManager.default.removeItem(at: folder) } catch CocoaError.fileNoSuchFile {
+            } catch { XCTFail("UI test cleanup failed: \(folder.lastPathComponent): \(error.localizedDescription)") }
+        }
+        return
+    }
     let app = XCUIApplication()
     app.launchEnvironment["JET_UI_TEST_VAULT"] = vault.uuidString
     app.launchEnvironment["JET_UI_TEST_CLEANUP"] = "1"
-    if let dir { app.launchEnvironment["JET_UI_TEST_DIR"] = dir }
     app.launch()
     // The cleanup launch shows "ok" or "failed: <message>" once both folders are gone.
     let status = app.staticTexts["ui-test-cleanup"]
