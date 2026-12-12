@@ -69,7 +69,7 @@ struct GraphView: View {
                 .onTapGesture(coordinateSpace: .local) { location in
                     // Tap a dot to open that note.
                     guard let index = node(at: location, size: geometry.size) else { return }
-                    session.selection = layout.nodes[index].path
+                    session.openNote(layout.nodes[index].path)
                     dismiss()
                 }
                 .gesture(dragGesture(size: geometry.size))

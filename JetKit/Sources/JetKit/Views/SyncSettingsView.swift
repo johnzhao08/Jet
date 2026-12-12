@@ -210,7 +210,7 @@ struct QuickOpenView: View {
     }
 
     private func open(_ node: FileNode) {
-        session.selection = node.path
+        session.openNote(node.path)
         dismiss()
     }
 
