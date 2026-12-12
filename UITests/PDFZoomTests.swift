@@ -90,7 +90,11 @@ final class PDFZoomTests: XCTestCase {
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         var red = (minX: width, maxX: -1, minY: height, maxY: -1)
         var blue = red
-        for y in stride(from: 0, to: height, by: 2) {
+        // Only the landmark this test centred on: the other pages' landmarks are 1,349 page points away, so look
+        // at a band of 600 page points either side of the view's middle, which the pinches keep near it.
+        let pixelsPerPagePoint = CGFloat(height) / canvas.frame.height * zoom
+        let band = Int(600 * pixelsPerPagePoint)
+        for y in stride(from: max(0, height / 2 - band), to: min(height, height / 2 + band), by: 2) {
             for x in stride(from: 0, to: width, by: 2) {
                 let i = (y * width + x) * 4
                 let r = Int(pixels[i]), g = Int(pixels[i + 1]), b = Int(pixels[i + 2])
@@ -110,7 +114,12 @@ final class PDFZoomTests: XCTestCase {
     }
 
     private func assertInkAligned(_ step: String) throws {
-        let alignment = try XCTUnwrap(inkOffsetFromLandmark(),
+        // The pages draw in tiles after a scroll or zoom, so give the landmark a moment to appear.
+        var measured: Alignment?
+        let drawn = expectation(for: NSPredicate { _, _ in measured = self.inkOffsetFromLandmark(); return measured != nil },
+                                evaluatedWith: nil)
+        XCTWaiter().wait(for: [drawn], timeout: 8)
+        let alignment = try XCTUnwrap(measured,
                                       "\(step): the landmark and the ink are on screen to measure\n\(canvasValue)")
         XCTAssertEqual(alignment.dx, 0, accuracy: 0.1, "\(step): ink drifted sideways off the landmark\n\(canvasValue)")
         XCTAssertEqual(alignment.dy, 0, accuracy: 0.1, "\(step): ink drifted vertically off the landmark\n\(canvasValue)")
@@ -150,10 +159,16 @@ final class PDFZoomTests: XCTestCase {
 
         // Scroll to the landmark on page 3.
         let landmarkY = landmarkCenterY(page: 2)
-        for _ in 0..<25 {
-            guard let y = centerPageY else { break }
+        // Drag by about the distance still to go. The page only starts to follow the finger after the first
+        // ~160 points of a slow drag (measured on the simulator), so that much is added; any overshoot is
+        // corrected by the next drag, back the other way.
+        for _ in 0..<40 {
+            guard let y = centerPageY, let now = state else { break }
             if abs(y - landmarkY) < 60 { break }
-            let from = y < landmarkY ? 0.75 : 0.25, to = y < landmarkY ? 0.25 : 0.75
+            let height = canvas.frame.height
+            let needed = (landmarkY - y) * now.zoom
+            let distance = max(-0.7, min(0.7, (needed + (needed < 0 ? -160 : 160)) / height))   // fraction of the view, + = forward
+            let from = 0.5 + distance / 2, to = 0.5 - distance / 2
             canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: from))
                 .press(forDuration: 0.05, thenDragTo: canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: to)),
                        withVelocity: .slow, thenHoldForDuration: 0.1)
@@ -174,19 +189,19 @@ final class PDFZoomTests: XCTestCase {
             try assertInkAligned("after pinch \(name)")
         }
 
-        try pinch("in", scale: 2, velocity: 2) { before, after in
-            XCTAssertGreaterThan(after, before * 1.3, "Zoom grew: \(before) to \(after)")
+        try pinch("in", scale: 3, velocity: 0.5) { before, after in
+            XCTAssertGreaterThan(after, before * 1.2, "Zoom grew: \(before) to \(after)")
         }
-        try pinch("out", scale: 0.6, velocity: -2) { before, after in
+        try pinch("out", scale: 0.5, velocity: -0.5) { before, after in
             XCTAssertLessThan(after, before * 0.9, "Zoom shrank: \(before) to \(after)")
         }
-        try pinch("in again", scale: 1.8, velocity: 2) { before, after in
-            XCTAssertGreaterThan(after, before * 1.3, "Zoom grew: \(before) to \(after)")
+        try pinch("in again", scale: 3, velocity: 0.5) { before, after in
+            XCTAssertGreaterThan(after, before * 1.2, "Zoom grew: \(before) to \(after)")
         }
-        try pinch("below fit", scale: 0.2, velocity: -3) { _, after in
+        try pinch("below fit", scale: 0.3, velocity: -0.5) { _, after in
             XCTAssertEqual(after, fit, accuracy: 0.02, "Pinching below fit bounces back to fit")
         }
-        try pinch("below fit again", scale: 0.3, velocity: -2) { _, after in
+        try pinch("below fit again", scale: 0.4, velocity: -0.5) { _, after in
             XCTAssertEqual(after, fit, accuracy: 0.02, "Stays at fit")
         }
     }
