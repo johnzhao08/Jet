@@ -92,6 +92,57 @@ public final class VaultSession {
     var forwardPaths: [String] = []
     private var navigatingHistory = false
     private(set) var recentNotes: [String] = []
+    /// Where each PDF was last scrolled to, in page points from the top. Per device, by vault-relative path.
+    private(set) var pdfScroll: [String: CGFloat] = [:]
+    /// Paths that moved or were deleted, with the `pdfScrollEpoch` after it: a view's `scrollMemory` made
+    /// earlier can no longer save under them.
+    private var pdfScrollRetired: [(epoch: Int, path: String)] = []
+    private(set) var pdfScrollEpoch = 0
+    @ObservationIgnored private var pdfScrollWrite: Task<Void, Never>?
+    /// Whether `pdfScroll` has changed since it was last written to defaults.
+    @ObservationIgnored private var pdfScrollDirty = false
+
+    func setPDFScroll(_ offset: CGFloat, for path: String) {
+        let value = offset > 1 ? offset : nil
+        guard pdfScroll[path] != value else { return }
+        pdfScroll[path] = value
+        pdfScrollDirty = true
+        // A debounce: each change restarts the wait.
+        pdfScrollWrite?.cancel()
+        pdfScrollWrite = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled else { return }
+            self?.writePDFScroll()
+        }
+    }
+
+    /// Writes the positions to this device's defaults now (they are otherwise written shortly after a change).
+    func writePDFScroll() {
+        pdfScrollWrite?.cancel()
+        pdfScrollWrite = nil
+        guard pdfScrollDirty else { return }
+        pdfScrollDirty = false
+        defaults.set(pdfScroll.mapValues { Double($0) }, forKey: key("pdfScroll"))
+    }
+
+    func retirePDFScroll(_ path: String) {
+        pdfScrollEpoch += 1
+        pdfScrollRetired.append((pdfScrollEpoch, path))
+    }
+
+    /// Whether a memory made at `epoch` may still save under `path`.
+    func canSavePDFScroll(_ path: String, since epoch: Int) -> Bool {
+        !pdfScrollRetired.contains { $0.epoch > epoch && Self.covers($0.path, path) }
+    }
+
+    /// Drops the positions of these PDFs.
+    func forgetPDFScroll(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        paths.forEach(retirePDFScroll)
+        for path in paths { pdfScroll[path] = nil }
+        pdfScrollDirty = true
+        writePDFScroll()
+    }
 
     func navigate(back: Bool) {
         var candidates = back ? backPaths : forwardPaths
@@ -117,6 +168,14 @@ public final class VaultSession {
         forwardPaths = forwardPaths.map(remap)
         recentNotes = recentNotes.map(remap)
         defaults.set(recentNotes, forKey: key("recentNotes"))
+        // Views that were saving to the old path stop (see `scrollMemory(for:)`).
+        retirePDFScroll(old)
+        for (path, offset) in pdfScroll where remap(path) != path {
+            pdfScroll[path] = nil
+            pdfScroll[remap(path)] = offset
+            pdfScrollDirty = true
+        }
+        writePDFScroll()
     }
 
     /// Where new notes and folders go when chosen apart from what's open (the sidebar's Home, or a
@@ -198,6 +257,8 @@ public final class VaultSession {
         self.autoSync = UserDefaults.standard.object(forKey: "vault.\(ref.id.uuidString).autoSync") as? Bool ?? true
         self.sortMode = (UserDefaults.standard.string(forKey: "vault.\(ref.id.uuidString).sortMode")).flatMap(SortMode.init) ?? .name
         self.recentNotes = UserDefaults.standard.stringArray(forKey: "vault.\(ref.id.uuidString).recentNotes") ?? []
+        let savedScroll = UserDefaults.standard.dictionary(forKey: "vault.\(ref.id.uuidString).pdfScroll") as? [String: Double]
+        self.pdfScroll = (savedScroll ?? [:]).mapValues { CGFloat($0) }
         self.lastConflictPaths = UserDefaults.standard.stringArray(forKey: "vault.\(ref.id.uuidString).lastConflicts") ?? []
         self.manualOrder = Self.loadOrder(root: ref.url)
         migrateRemoteApproval()
@@ -495,7 +556,7 @@ public final class VaultSession {
     /// How `delete` removes a file or folder. Tests replace it to make removal fail partway.
     nonisolated(unsafe) static var removeItem: (URL) throws -> Void = { try VaultSession.forceRemove($0) }
 
-    private static func covers(_ target: String, _ path: String) -> Bool {
+    static func covers(_ target: String, _ path: String) -> Bool {
         path == target || path.hasPrefix(target + "/")
     }
 
@@ -538,7 +599,9 @@ public final class VaultSession {
         unprotectedEdits.removeAll { covered($0.relativePath) && removed($0.relativePath) }
         strandedRecords.removeAll { covered($0.relativePath) && removed($0.relativePath) }
         if let selected = selection, covered(selected), presence(selected) == .absent { selection = nil }
-        if pathGone { orderRenamed(from: path, to: nil) }
+        if pathGone { orderRenamed(from: path, to: nil); retirePDFScroll(path) }
+        // Positions of whatever is confirmed gone, even when the rest of the delete failed.
+        forgetPDFScroll(pdfScroll.keys.filter { Self.covers(path, $0) && presence($0) == .absent })
         if firstError == nil, presence(path) == .unknown {
             firstError = CocoaError(.fileReadNoPermission)
         }
@@ -972,6 +1035,7 @@ public final class VaultSession {
     /// everything is on disk, `.unprotected` when some edit is only in memory.
     @discardableResult
     public func flushEditors() -> SaveOutcome {
+        writePDFScroll()
         let outcomes = editors.values.map { $0.saveNow(allowCreate: false) }
         retryUnprotectedEdits()
         return (outcomes + [unprotectedEdits.isEmpty ? .clean : .unprotected]).max() ?? .clean
@@ -979,6 +1043,7 @@ public final class VaultSession {
 
     /// Saves everything and returns the notes whose edits are still only in memory (they block quitting).
     public func protectEdits() -> [String] {
+        writePDFScroll()
         var names: [String] = []
         for editor in editors.values where editor.saveNow(allowCreate: false) == .unprotected {
             names.append(editor.pendingEdit?.relativePath ?? editor.url.lastPathComponent)
