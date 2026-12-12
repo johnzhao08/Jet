@@ -161,6 +161,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         if let pdf {
             // PDF pages are white paper, so ink keeps its light-mode colours here even in dark mode.
             overrideUserInterfaceStyle = .light
+            canvas.overrideUserInterfaceStyle = .light
             view.backgroundColor = .systemGray5
             paperView.isHidden = true
             pageContent.setPDF(pdf)
@@ -504,6 +505,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     private func configureToolPicker() {
         toolPicker.stateAutosaveName = "jet.ink.toolpicker"
+        // The picker lives in its own window, so the controller's light override doesn't reach it.
+        if pdf != nil { toolPicker.colorUserInterfaceStyle = .light }
         toolPicker.addObserver(canvas)
         toolPicker.addObserver(self)
         // A fresh page always starts with a writing tool, never the lasso or insert space.
