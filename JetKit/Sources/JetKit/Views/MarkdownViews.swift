@@ -246,12 +246,12 @@ struct MarkdownNoteView: View {
             Section("Linked from") {
                 let backlinks = (session.index.backlinks[path] ?? []).sorted()
                 if backlinks.isEmpty { Text("No backlinks").foregroundStyle(.secondary) }
-                ForEach(backlinks, id: \.self) { source in Button(source) { inspector = false; session.selection = source } }
+                ForEach(backlinks, id: \.self) { source in Button(source) { inspector = false; session.openNote(source) } }
             }
             if !unlinked.isEmpty {
                 Section("Mentioned in (not linked)") {
                     ForEach(unlinked) { hit in
-                        UnlinkedMentionRow(hit: hit) { inspector = false; session.selection = hit.path } link: {
+                        UnlinkedMentionRow(hit: hit) { inspector = false; session.openNote(hit.path) } link: {
                             session.linkMention(in: hit.path, to: path)
                         }
                     }
@@ -272,7 +272,7 @@ struct MarkdownNoteView: View {
     }
 
     private func open(_ path: String?) {
-        if let path { session.selection = path }
+        if let path { session.openNote(path) }
     }
 
     /// The closest existing daily note before or after this one.

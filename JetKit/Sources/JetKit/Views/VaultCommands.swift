@@ -110,7 +110,7 @@ struct BrokenLinksView: View {
                 } else {
                     List(missing.keys.sorted(), id: \.self) { path in
                         Button {
-                            session.selection = path
+                            session.openNote(path)
                             dismiss()
                         } label: {
                             VStack(alignment: .leading) {

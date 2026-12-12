@@ -17,7 +17,12 @@ md.renderer.rules.fence = (tokens, i) => {
   const html = lang && hljs.getLanguage(lang) ? hljs.highlight(token.content, {language: lang}).value : escape(token.content);
   return '<pre><code>' + html + '</code></pre>';
 };
-md.renderer.rules.text = (tokens, i) => {
+// Swift decides what is a tag (NoteSyntax.inlineTags) and sends the note's tags; only those are linked.
+const tagName = (raw, tags) => {
+  const tag = raw.replace(/^[/-]+|[/-]+$/g, '');
+  return tags.has(tag) ? tag : null;
+};
+md.renderer.rules.text = (tokens, i, options, env) => {
   const text = tokens[i].content;
   const pattern = /(!?)\[\[([^\]\n]+)\]\]|(\$)(?!\s)([^$\n]+?)\$|(^|\s)#([\p{L}\p{N}_/-]+)/gu;
   let html = '', from = 0;
@@ -28,7 +33,8 @@ md.renderer.rules.text = (tokens, i) => {
       html += m[1] ? '<span data-embed="' + escape(target) + '"></span>'
         : '<a href="#" data-wiki="' + escape(target) + '">' + escape(alias || target) + '</a>';
     } else if (m[3]) html += '<span data-render="math">' + escape(m[4]) + '</span>';
-    else html += escape(m[5]) + '<a href="#" data-tag="' + escape(m[6]) + '">#' + escape(m[6]) + '</a>';
+    else if (tagName(m[6], env.tags)) html += escape(m[5]) + '<a href="#" data-tag="' + escape(tagName(m[6], env.tags)) + '">#' + escape(m[6]) + '</a>';
+    else html += escape(m[0]);
     from = m.index + m[0].length;
   }
   return html + escape(text.slice(from));
@@ -56,7 +62,7 @@ async function fill(container, note, ancestors) {
       tokens[i].attrSet('class', 'task');
     }
   }
-  container.innerHTML = md.renderer.render(tokens, md.options, {});
+  container.innerHTML = md.renderer.render(tokens, md.options, {tags: new Set(note.tags)});
   if (note.properties?.length) {
     const dl = document.createElement('dl'); dl.className = 'properties';
     for (const p of note.properties) {
