@@ -122,6 +122,7 @@ final class InkHandTests: XCTestCase {
     private var surface: XCUIElement { element("ink-surface") }
     private var penTool: XCUIElement { element("ink-tool-pen") }
     private var addText: XCUIElement { element("ink-add-text") }
+    private var vaultRoot: URL { testDirectory.appendingPathComponent("JetUITest-\(vault.uuidString)") }
 
     private func openNewHandwrittenNote() {
         XCTAssertTrue(row("Root.md").waitForExistence(timeout: 15), app.debugDescription)
@@ -135,36 +136,30 @@ final class InkHandTests: XCTestCase {
         zoomToThreeHundredPercent()
     }
 
-    private func openFromOutside(_ file: URL, as name: String) {
-        XCTAssertTrue(row("Root.md").waitForExistence(timeout: 15), app.debugDescription)
-        app.open(file)
-        let window = app.windows.matching(NSPredicate(format: "title == %@", name)).firstMatch
-        XCTAssertTrue(window.waitForExistence(timeout: 15), app.debugDescription)
-        pinnedWindow = window
-        XCTAssertTrue(row(name).waitForExistence(timeout: 15), app.debugDescription)
-        XCTAssertTrue(surface.waitForExistence(timeout: 10), app.debugDescription)
-    }
-
     private let pdfPageBounds = CGRect(x: 0, y: 0, width: 612, height: 792)
     private let pdfLinkBounds = CGRect(x: 0, y: 400, width: 612, height: 392)
 
-    /// A three-page PDF, imported with "Open With", so there is page below the window.
+    /// Puts the file `write` makes straight into the vault and opens it from the sidebar. Not "Open With":
+    /// with more than one Jet running, the open event can reach the wrong one.
+    private func openInVault(_ name: String, write: (URL) throws -> Void) throws {
+        XCTAssertTrue(row("Root.md").waitForExistence(timeout: 15), app.debugDescription)
+        let file = testDirectory.appendingPathComponent(name)
+        try write(file)
+        // Moved in whole, so the vault never lists a half-written file.
+        try FileManager.default.moveItem(at: file, to: vaultRoot.appendingPathComponent(name))
+        let fileRow = row(name)
+        XCTAssertTrue(fileRow.waitForExistence(timeout: 10), app.debugDescription)
+        fileRow.click()
+        XCTAssertTrue(surface.waitForExistence(timeout: 10), app.debugDescription)
+    }
+
+    /// A three-page PDF, so there is page below the window.
     private func openPDF(withLink: Bool = false, readOnly: Bool = false) throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
-        let file = folder.appendingPathComponent("Pages.pdf")
-        try writePDF(to: file, pageCount: 3, withLink: withLink)
-        if readOnly {
-            let root = testDirectory.appendingPathComponent("JetUITest-\(vault.uuidString)")
-            try Data(#"{"version":999}"#.utf8).write(to: root.appendingPathComponent(".Pages.pdf.ink"))
-            try FileManager.default.moveItem(at: file, to: root.appendingPathComponent("Pages.pdf"))
-            let pdfRow = row("Pages.pdf")
-            XCTAssertTrue(pdfRow.waitForExistence(timeout: 10), app.debugDescription)
-            pdfRow.click()
-            XCTAssertTrue(surface.waitForExistence(timeout: 10), app.debugDescription)
-        } else {
-            openFromOutside(file, as: "Pages.pdf")
+        try openInVault("Pages.pdf") { file in
+            try writePDF(to: file, pageCount: 3, withLink: withLink)
+            if readOnly {
+                try Data(#"{"version":999}"#.utf8).write(to: vaultRoot.appendingPathComponent(".Pages.pdf.ink"))
+            }
         }
     }
 
@@ -185,8 +180,7 @@ final class InkHandTests: XCTestCase {
 
     func testOpenPDFKeepsSnapshotUntilReopened() throws {
         XCTAssertTrue(row("Root.md").waitForExistence(timeout: 15), app.debugDescription)
-        let root = testDirectory.appendingPathComponent("JetUITest-\(vault.uuidString)")
-        let file = root.appendingPathComponent("Pages.pdf")
+        let file = vaultRoot.appendingPathComponent("Pages.pdf")
         try writePDF(to: file, pageCount: 3)
         let pdfRow = row("Pages.pdf")
         XCTAssertTrue(pdfRow.waitForExistence(timeout: 10), app.debugDescription)
@@ -197,7 +191,7 @@ final class InkHandTests: XCTestCase {
         let replacement = testDirectory.appendingPathComponent("Replacement.pdf")
         try writePDF(to: replacement, pageCount: 1)
         try Data(contentsOf: replacement).write(to: file, options: .atomic)
-        try Data().write(to: root.appendingPathComponent("After.md"))
+        try Data().write(to: vaultRoot.appendingPathComponent("After.md"))
         XCTAssertTrue(row("After.md").waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertEqual(surface.frame.height / surface.frame.width, originalRatio, accuracy: 0.01)
 
@@ -210,20 +204,17 @@ final class InkHandTests: XCTestCase {
 
     /// A tall PNG (it becomes one page four times as tall as it is wide).
     private func openImage() throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
-        let file = folder.appendingPathComponent("Tall.png")
         let context = try XCTUnwrap(CGContext(data: nil, width: 600, height: 2400, bitsPerComponent: 8, bytesPerRow: 0,
                                               space: CGColorSpaceCreateDeviceRGB(),
                                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         context.setFillColor(CGColor(red: 0.8, green: 0.9, blue: 1, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: 600, height: 2400))
         let image = try XCTUnwrap(context.makeImage())
-        let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(file as CFURL, UTType.png.identifier as CFString, 1, nil))
-        CGImageDestinationAddImage(destination, image, nil)
-        XCTAssertTrue(CGImageDestinationFinalize(destination))
-        openFromOutside(file, as: "Tall.png")
+        try openInVault("Tall.png") { file in
+            let destination = try XCTUnwrap(CGImageDestinationCreateWithURL(file as CFURL, UTType.png.identifier as CFString, 1, nil))
+            CGImageDestinationAddImage(destination, image, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(destination))
+        }
     }
 
     /// A point on the part of the page that shows in the window (the page's own frame, cut to the window,
