@@ -23,7 +23,9 @@ Plain-file notes with git sync, for iPad and Mac.
   notes without the text and drop it if they save them.
 - **Other files**: PDFs open on the handwriting canvas, so you can write on them with the same tools;
   the ink is kept in a hidden `.Name.pdf.ink` beside the PDF (which is never modified) and can be
-  shared as an annotated copy. Text and code files (`.txt`, `.csv`, `.json`, …) open in a plain editor;
+  shared as an annotated copy. A PDF reopens where you left it scrolled (remembered on each device,
+  not synced), and on iPad a slim scroll bar on its right edge can be dragged to jump through it, with the
+  page number shown. Text and code files (`.txt`, `.csv`, `.json`, …) open in a plain editor;
   everything else (pictures, Office/iWork documents, audio, video…) in Quick Look. Bring files in with
   New → Import Files…, or "Open in Jet" / share to Jet from other iPad apps.
 - **Files from elsewhere**: drop files on the window (or on a sidebar folder) on Mac or iPad, or on the

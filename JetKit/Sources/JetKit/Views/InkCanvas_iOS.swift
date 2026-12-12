@@ -28,6 +28,8 @@ struct InkCanvasRepresentable: View {
     let tools: [InkPickerTool]
     /// The page zoom (`InkNoteModel.currentZoom`), which the magnifier menu changes.
     var zoom: CGFloat = 0
+    /// Where a PDF was last scrolled to on this device, put back when it opens.
+    var scrollMemory: PDFScrollMemory?
 
     var body: some View {
         Canvas(settings: self, isReadOnly: !model.isEditable)
@@ -41,7 +43,8 @@ struct InkCanvasRepresentable: View {
         let isReadOnly: Bool
 
         func makeUIViewController(context: Context) -> InkCanvasController {
-            InkCanvasController(model: settings.model, root: settings.root, tools: settings.tools, pdf: settings.pdf)
+            InkCanvasController(model: settings.model, root: settings.root, tools: settings.tools, pdf: settings.pdf,
+                                scrollMemory: settings.scrollMemory)
         }
 
         func updateUIViewController(_ controller: InkCanvasController, context: Context) {
@@ -59,10 +62,12 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private let pdf: PDFPages?
     /// The links on the PDF's pages, followed by a finger tap.
     private let pdfLinks: PDFLinks?
+    private let scrollMemory: PDFScrollMemory?
     private let canvas = PKCanvasView()
     private let paperView = PaperLinesView()
     private let pageContent: PageContentView
     private let imageOverlay = ImageSelectionOverlay()
+    private let scrubber = PDFScrubberView()
     private let spaceGuide = InsertSpaceGuideView()
     private lazy var insertSpacePan = UIPanGestureRecognizer(target: self, action: #selector(handleInsertSpace(_:)))
     /// A secondary-button (right mouse) drag moves the page around, with any tool.
@@ -135,6 +140,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private var pendingLinkPoint: CGPoint?
     private var keyboardObserver: NSObjectProtocol?
     private var undoObservers: [NSObjectProtocol] = []
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     private var appliedGeneration = -1
     /// The editability the gestures were last set for (nil before the first apply).
@@ -148,10 +154,12 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     /// Page width in page points: at least `InkDocument.pageWidth`, wider when the view shows more than that.
     private var pageWidth: CGFloat = InkDocument.pageWidth
 
-    init(model: InkNoteModel, root: URL, tools: [InkPickerTool], pdf: PDFPages? = nil) {
+    init(model: InkNoteModel, root: URL, tools: [InkPickerTool], pdf: PDFPages? = nil,
+         scrollMemory: PDFScrollMemory? = nil) {
         self.model = model
         self.pdf = pdf
         pdfLinks = pdf.flatMap { $0.url == nil ? nil : PDFLinks(pages: $0) }
+        self.scrollMemory = scrollMemory
         self.tools = tools
         pageContent = PageContentView(root: root)
         toolPicker = PKToolPicker()
@@ -201,6 +209,27 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         imageOverlay.box.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(handleImageMove(_:))))
         imageOverlay.handle.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(handleImageResize(_:))))
         view.addSubview(imageOverlay)
+
+        if pdf != nil {
+            // PDFs get a draggable scroll bar (the system's indicator can't be dragged).
+            scrubber.frame = view.bounds
+            scrubber.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            scrubber.onScrub = { [weak self] progress in self?.scrub(to: progress) }
+            scrubber.onScrubEnd = { [weak self] in self?.saveScroll() }
+            scrubber.onStep = { [weak self] step in self?.scrubStep(step) }
+            view.addSubview(scrubber)
+            // On the controller's view so the scrubber never takes a touch that isn't on its thumb. The
+            // page's own scrolling waits for it, and only when a finger lands on the thumb does it matter.
+            view.addGestureRecognizer(scrubber.pan)
+            canvas.panGestureRecognizer.require(toFail: scrubber.pan)
+            canvas.drawingGestureRecognizer.require(toFail: scrubber.pan)
+            // Backgrounding mid-drag or mid-fling doesn't pass through viewWillDisappear or a scroll end.
+            lifecycleObservers = [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification].map { name in
+                NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.saveScroll() }
+                }
+            }
+        }
 
         // A finger held on a picture selects it (the Pencil keeps writing over pictures).
         imageLongPress.minimumPressDuration = 0.4
@@ -333,6 +362,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     deinit {
         if let keyboardObserver { NotificationCenter.default.removeObserver(keyboardObserver) }
         undoObservers.forEach(NotificationCenter.default.removeObserver)
+        lifecycleObservers.forEach(NotificationCenter.default.removeObserver)
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -346,6 +376,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         endTextEditing(refocus: false)
         stopPlacingText()
         cancelSpaceDrag()
+        saveScroll()
         model.drawingChanged(canvas.drawing)
         model.saveNow()
         pendingToolEnd?.cancel()
@@ -359,7 +390,10 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         if abs(width - laidOutWidth) > 0.5 {
             // First layout, rotation, sidebar or split-view resize: keep the zoom (see `InkNoteModel.zoom(fitting:)`;
             // the plain page extends sideways into a wider view) and stay at the same place on the page.
-            let pageY = laidOutWidth > 0 ? max(0, canvas.contentOffset.y) / max(canvas.zoomScale, 0.01) : 0
+            // The first time, a PDF opens where it was last left.
+            let inset = canvas.adjustedContentInset.top
+            let pageY = laidOutWidth > 0 ? max(0, canvas.contentOffset.y + inset) / max(canvas.zoomScale, 0.01)
+                : scrollMemory?.offset ?? 0
             laidOutWidth = width
             let fit = width / InkDocument.pageWidth
             model.viewFits(fit)
@@ -369,9 +403,10 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             let zoom = min(max(model.zoom(fitting: fit), canvas.minimumZoomScale), canvas.maximumZoomScale)
             canvas.zoomScale = zoom
             updateContentSize()
-            canvas.contentOffset = CGPoint(x: 0, y: pageY > 0 ? pageY * zoom : -canvas.adjustedContentInset.top)
+            canvas.contentOffset = clampedOffset(CGPoint(x: 0, y: pageY * zoom - inset))
         }
         updatePaper()
+        updateScrubber()
         prefetchLinks()
     }
 
@@ -1481,6 +1516,65 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         updatePaper()
         updateImageOverlay()
         updateAccessibilityValue()
+        updateScrubber()
+    }
+
+    /// The content offsets of the top and the bottom of the PDF.
+    private var scrollRange: ClosedRange<CGFloat> {
+        let top = -canvas.adjustedContentInset.top
+        return top...max(top, clampedOffset(CGPoint(x: 0, y: CGFloat.greatestFiniteMagnitude)).y)
+    }
+
+    /// The page at the top of the view when the PDF is at its top, and at the bottom when it is at its bottom.
+    private func scrubberPage(progress: CGFloat) -> Int {
+        guard let pdf, !pdf.frames.isEmpty else { return 1 }
+        let pageY = (canvas.contentOffset.y + canvas.bounds.height * progress) / max(canvas.zoomScale, 0.01)
+        return (pdf.frames.firstIndex { $0.maxY >= pageY } ?? pdf.frames.count - 1) + 1
+    }
+
+    private func updateScrubber() {
+        guard let pdf, laidOutWidth > 0 else { return }
+        let range = scrollRange
+        let length = range.upperBound - range.lowerBound
+        let progress = length > 0 ? (canvas.contentOffset.y - range.lowerBound) / length : 0
+        scrubber.update(progress: progress, page: scrubberPage(progress: progress), of: pdf.frames.count,
+                        scrollable: length > 1)
+        // The system's indicator stays whenever the scroll bar isn't shown.
+        canvas.showsVerticalScrollIndicator = scrubber.isHidden
+    }
+
+    /// The scroll bar was dragged to `progress` (0...1) down the PDF.
+    private func scrub(to progress: CGFloat) {
+        let range = scrollRange
+        canvas.contentOffset = CGPoint(x: canvas.contentOffset.x,
+                                       y: range.lowerBound + progress * (range.upperBound - range.lowerBound))
+        scrubber.showPage(scrubberPage(progress: progress), of: pdf?.frames.count ?? 1)
+    }
+
+    /// VoiceOver: moves to the top of the next (1) or previous (-1) page.
+    private func scrubStep(_ step: Int) {
+        guard let pdf else { return }
+        // The nearest page top past where the view is now, so every step moves (the last pages can't scroll
+        // to their own top, and clamping to the end must not make a step land where it started).
+        let inset = canvas.adjustedContentInset.top
+        let tops = pdf.frames.map { $0.minY * canvas.zoomScale - inset }
+        let now = canvas.contentOffset.y
+        let target = step > 0 ? tops.first { $0 > now + 1 } : tops.last { $0 < now - 1 }
+        guard let target else { return }
+        canvas.setContentOffset(clampedOffset(CGPoint(x: canvas.contentOffset.x, y: target)), animated: false)
+        saveScroll()
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { saveScroll() }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) { saveScroll() }
+
+    /// Remembers where a PDF is scrolled to (in page points), for the next time it opens.
+    private func saveScroll() {
+        guard let scrollMemory, laidOutWidth > 0 else { return }
+        scrollMemory.save(max(0, canvas.contentOffset.y + canvas.adjustedContentInset.top) / max(canvas.zoomScale, 0.01))
     }
 
     /// How much is written and where the page is scrolled to, e.g. "3 strokes, scroll y 120".
@@ -1526,6 +1620,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         layoutTextEditor()
         updateContentSize()
         updatePaper()
+        saveScroll()
     }
 
     // MARK: Apple Pencil double-tap and squeeze

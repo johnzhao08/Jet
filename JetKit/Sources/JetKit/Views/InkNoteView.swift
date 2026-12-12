@@ -160,7 +160,8 @@ struct InkNoteView: View {
             // The floating tool picker would sit on top of sheets, so it steps aside while one is up.
             showsToolPicker: model.showsToolPicker && imageSource == nil && !showTools,
             tools: InkPickerTool.decode(storedTools),
-            zoom: model.currentZoom
+            zoom: model.currentZoom,
+            scrollMemory: pdf == nil ? nil : session.scrollMemory(for: path)
         )
         .ignoresSafeArea(.container, edges: .bottom)
         #else
@@ -169,7 +170,8 @@ struct InkNoteView: View {
         Group {
             if let pdf {
                 PDFPagesView(pages: pdf, drawing: model.drawing, images: model.images, root: session.root,
-                             generation: model.generation, session: session, place: placePicture, writer: model)
+                             generation: model.generation, session: session, place: placePicture, writer: model,
+                             scrollMemory: session.scrollMemory(for: path))
             } else {
                 InkPagesView(drawing: model.drawing, images: model.images,
                              texts: model.texts.filter { $0.id != model.editingTextID },
@@ -540,6 +542,8 @@ struct PDFPagesView: View {
     var place: PicturePlacement?
     /// The PDF's ink; the pages take its pen, mouse and tablet input.
     var writer: InkNoteModel?
+    /// Where this PDF was last scrolled to, put back when it opens.
+    var scrollMemory: PDFScrollMemory?
     @State private var search = PDFSearch()
     @State private var finding = false
     @State private var query = ""
@@ -632,6 +636,9 @@ struct PDFPagesView: View {
                         ?? CGRect(x: 0, y: 0, width: InkDocument.pageWidth, height: pages.height)
                 }))
                 #endif
+                #if os(macOS)
+                .background { if let scrollMemory { PDFScrollRestorer(memory: scrollMemory, scale: scale, contentHeight: pages.height * scale) } }
+                #endif
                 .padding(.vertical, PDFPages.gap * scale)
                 .padding(.horizontal, 16)
                 .frame(minWidth: geometry.size.width)
@@ -666,6 +673,139 @@ struct PDFPagesView: View {
     }
     #endif
 }
+
+#if os(macOS)
+/// Scrolls a PDF back to where it was last left, and remembers where it is scrolled to. Sits inside the
+/// scroll view's content so it can find the scroll view.
+private struct PDFScrollRestorer: NSViewRepresentable {
+    let memory: PDFScrollMemory
+    let scale: CGFloat
+    /// The height the scrolled content will have once laid out, in view points.
+    let contentHeight: CGFloat
+
+    func makeNSView(context: Context) -> Anchor { Anchor() }
+
+    func updateNSView(_ anchor: Anchor, context: Context) {
+        anchor.memory = memory
+        anchor.scale = scale
+        anchor.contentHeight = contentHeight
+        anchor.attach()
+        anchor.restoreIfReady()
+    }
+
+    static func dismantleNSView(_ anchor: Anchor, coordinator: ()) { anchor.stop() }
+
+    final class Anchor: NSView {
+        var memory: PDFScrollMemory?
+        var scale: CGFloat = 1
+        var contentHeight: CGFloat = 0
+        private weak var scrollView: NSScrollView?
+        private var stopped = false
+        /// Where to scroll to (page points), taken when the view first has a memory.
+        private var target: CGFloat?
+        /// Set once the PDF is back where it was, or the person scrolled first. Nothing is saved before.
+        private var settled = false
+        /// True while this view's own scroll is moving the clip view.
+        private var restoring = false
+        /// The scroll position (view points from the top) last seen, so a bounds change that moved nothing isn't a scroll.
+        private var lastTop: CGFloat = 0
+        /// The clip view's and document's sizes when last looked at: a move while they change is layout, not scrolling.
+        private var lastSizes: [CGSize] = []
+
+        override func viewDidMoveToSuperview() { super.viewDidMoveToSuperview(); attach(); restoreIfReady() }
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); attach(); restoreIfReady() }
+        override func layout() { super.layout(); attach(); restoreIfReady() }
+
+        /// Finds the scroll view (when this view has one) and starts watching it.
+        func attach() {
+            guard scrollView == nil, !stopped, window != nil, let scrollView = enclosingScrollView else { return }
+            self.scrollView = scrollView
+            let clip = scrollView.contentView
+            clip.postsBoundsChangedNotifications = true
+            clip.documentView?.postsFrameChangedNotifications = true
+            noteGeometry(of: clip)
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: clip)
+            center.addObserver(self, selector: #selector(laidOut), name: NSView.frameDidChangeNotification, object: clip.documentView)
+            // A trackpad or scroller drag is the person scrolling, even while the pages are still resizing.
+            center.addObserver(self, selector: #selector(userScrolls), name: NSScrollView.willStartLiveScrollNotification,
+                               object: scrollView)
+            center.addObserver(self, selector: #selector(userScrolled), name: NSScrollView.didEndLiveScrollNotification,
+                               object: scrollView)
+        }
+
+        /// Where a drag ended is saved, even if the pages were still resizing while it ran.
+        @objc private func userScrolled() {
+            guard settled, let clip = scrollView?.contentView else { return }
+            noteGeometry(of: clip)
+            save()
+        }
+
+        @objc private func userScrolls() {
+            guard !restoring else { return }
+            settled = true
+        }
+
+        /// Remembers where the clip view is and how big it and its document are.
+        private func noteGeometry(of clip: NSClipView) {
+            lastTop = top(of: clip)
+            lastSizes = [clip.bounds.size, clip.documentView?.bounds.size ?? .zero]
+        }
+
+        private func top(of clip: NSClipView) -> CGFloat {
+            guard let document = clip.documentView else { return 0 }
+            return document.isFlipped ? clip.bounds.minY : document.bounds.height - clip.bounds.maxY
+        }
+
+        /// Scrolls once the pages are laid out far enough to reach the saved place.
+        func restoreIfReady() {
+            guard !settled, !stopped, let scrollView, let document = scrollView.contentView.documentView, let memory else { return }
+            let clip = scrollView.contentView
+            let wanted = target ?? memory.offset
+            target = wanted
+            let y = min(wanted * scale, max(0, contentHeight - clip.bounds.height))
+            if y <= 1 { settled = true; return }
+            guard document.bounds.height >= y + clip.bounds.height - 1 else { return }
+            restoring = true
+            clip.scroll(to: NSPoint(x: clip.bounds.minX, y: document.isFlipped ? y : document.bounds.height - clip.bounds.height - y))
+            scrollView.reflectScrolledClipView(clip)
+            restoring = false
+            noteGeometry(of: clip)
+            settled = true
+        }
+
+        @objc private func laidOut() {
+            if let clip = scrollView?.contentView { noteGeometry(of: clip) }
+            restoreIfReady()
+        }
+
+        /// Any move this view didn't make is the person scrolling (or the view being resized): the restore
+        /// gives way to it, and from then on the position is saved.
+        @objc private func scrolled() {
+            guard !restoring, let clip = scrollView?.contentView else { return }
+            let sizes = [clip.bounds.size, clip.documentView?.bounds.size ?? .zero]
+            guard sizes == lastSizes else { noteGeometry(of: clip); return }
+            guard abs(top(of: clip) - lastTop) > 0.5 else { return }
+            lastTop = top(of: clip)
+            settled = true
+            save()
+        }
+
+        private func save() {
+            guard settled, let clip = scrollView?.contentView, scale > 0 else { return }
+            memory?.save(top(of: clip) / scale)
+        }
+
+        func stop() {
+            save()
+            stopped = true
+            NotificationCenter.default.removeObserver(self)
+            scrollView = nil
+            memory = nil
+        }
+    }
+}
+#endif
 
 private struct PDFPageTile: View {
     let pages: PDFPages
