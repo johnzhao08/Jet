@@ -286,6 +286,47 @@ enum InkRenderer {
         return context.makeImage()
     }
 
+    /// Ink as black on white, for text recognition only, drawn without PencilKit. PencilKit's images live
+    /// in GPU memory, which crashed the app when it was taken away while the background index was reading it.
+    static func cpuRecognitionImage(_ drawing: PKDrawing, rect: CGRect, scale requested: CGFloat) -> CGImage? {
+        let scale = budgetedScale(for: rect.size, scale: requested)
+        guard scale.isFinite, scale > 0, rect.minX.isFinite, rect.minY.isFinite,
+              let pixelWidth = Int(exactly: (rect.width * scale).rounded()),
+              let pixelHeight = Int(exactly: (rect.height * scale).rounded()),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: max(1, pixelWidth), height: max(1, pixelHeight), bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: context.width, height: context.height))
+        context.translateBy(x: 0, y: CGFloat(context.height))
+        context.scaleBy(x: scale, y: -scale)
+        context.translateBy(x: -rect.minX, y: -rect.minY)
+        context.setLineCap(.round)
+        // Highlighter goes underneath in grey, so it never blots out the writing it marks.
+        let visible = drawing.strokes.filter { $0.renderBounds.intersects(rect) }
+        for highlighter in [true, false] {
+            context.setStrokeColor(CGColor(gray: highlighter ? 0.6 : 0, alpha: 1))
+            for stroke in visible where (stroke.ink.inkType == .marker) == highlighter {
+                let transform = stroke.transform
+                let widthScale = abs(transform.a * transform.d - transform.b * transform.c).squareRoot()
+                // The masked ranges leave out whatever the pixel eraser removed.
+                for range in stroke.maskedPathRanges {
+                    var previous: CGPoint?
+                    for point in stroke.path.interpolatedPoints(in: range, by: .parametricStep(0.25)) {
+                        let location = point.location.applying(transform)
+                        context.setLineWidth(point.size.width * widthScale)
+                        context.move(to: previous ?? location)
+                        context.addLine(to: location)
+                        context.strokePath()
+                        previous = location
+                    }
+                }
+            }
+        }
+        return context.makeImage()
+    }
+
     /// A number that changes when the typed text touching `rect` changes.
     static func signature(of texts: [InkText], in rect: CGRect) -> Int {
         var hasher = Hasher()

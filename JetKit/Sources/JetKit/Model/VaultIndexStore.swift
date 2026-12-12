@@ -132,8 +132,7 @@ final class VaultIndexFiles {
             let result: [String]? = autoreleasepool {
                 let rect = CGRect(x: 0, y: CGFloat(page) * pageHeight, width: max(InkDocument.pageWidth, drawing.bounds.maxX),
                                   height: pageHeight)
-                guard let image = InkRenderer.compose(drawing, images: [], root: url.deletingLastPathComponent(),
-                    rect: rect, scale: 1.5, dark: false, background: CGColor(gray: 1, alpha: 1)) else { return nil }
+                guard let image = InkRenderer.cpuRecognitionImage(drawing, rect: rect, scale: 1.5) else { return nil }
                 let request = VNRecognizeTextRequest()
                 request.recognitionLevel = .accurate
                 do { try VNImageRequestHandler(cgImage: image).perform([request]) } catch { return nil }

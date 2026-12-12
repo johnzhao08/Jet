@@ -363,6 +363,22 @@ do {
         }
     }
     try inkFile(strokes).write(to: vault.appendingPathComponent("Handwriting.ink"))
+    // Recognition draws ink on the CPU: check what it puts on the page.
+    func inkedPixels(_ strokes: [PKStroke]) -> Int? {
+        guard let image = InkRenderer.cpuRecognitionImage(PKDrawing(strokes: strokes),
+                rect: CGRect(x: 0, y: 0, width: 200, height: 200), scale: 1),
+              let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else { return nil }
+        return (0..<image.height).reduce(0) { total, row in
+            total + (0..<image.width).filter { bytes[row * image.bytesPerRow + $0 * 4] < 255 }.count
+        }
+    }
+    expect(inkedPixels([]) == 0, "an empty page rasterises all white for recognition")
+    expect((inkedPixels([stroke(y: 50, at: Date())]) ?? 0) > 400, "a stroke shows up in the recognition image")
+    let dot = PKStrokePoint(location: CGPoint(x: 100, y: 100), timeOffset: 0, size: CGSize(width: 8, height: 8),
+                            opacity: 1, force: 1, azimuth: 0, altitude: 0)
+    expect((inkedPixels([PKStroke(ink: PKInk(.pen, color: .black),
+                                  path: PKStrokePath(controlPoints: [dot], creationDate: Date()))]) ?? 0) > 20,
+           "a single-point dot shows up too")
     let (first, files) = snapshot(store)
     expect(first.search("hello", notes: files).map(\.path) == ["Handwriting.ink"], "Vision recognizes actual PencilKit strokes in search")
     expect(first.search(#"path:Projects tag:team [status:active] task-todo:launch "green rocket" /gr.en/"#, notes: files).map(\.path) == ["Projects/Tasks.md"],
