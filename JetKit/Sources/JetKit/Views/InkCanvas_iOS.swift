@@ -385,29 +385,35 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        let width = canvas.bounds.width
-        guard width > 0 else { return }
-        if abs(width - laidOutWidth) > 0.5 {
-            // First layout, rotation, sidebar or split-view resize: keep the zoom (see `InkNoteModel.zoom(fitting:)`;
-            // the plain page extends sideways into a wider view) and stay at the same place on the page.
-            // The first time, a PDF opens where it was last left.
-            let inset = canvas.adjustedContentInset.top
-            let pageY = laidOutWidth > 0 ? max(0, canvas.contentOffset.y + inset) / max(canvas.zoomScale, 0.01)
-                : scrollMemory?.offset ?? 0
-            laidOutWidth = width
-            let fit = width / InkDocument.pageWidth
-            model.viewFits(fit)
-            // Pinching out past the page's width shows more of a plain page; a PDF's pages stop at the width.
-            canvas.minimumZoomScale = pdf == nil ? InkNoteModel.zoomLimits.lowerBound : fit
-            canvas.maximumZoomScale = InkNoteModel.zoomLimits.upperBound
-            let zoom = min(max(model.zoom(fitting: fit), canvas.minimumZoomScale), canvas.maximumZoomScale)
-            canvas.zoomScale = zoom
-            updateContentSize()
-            canvas.contentOffset = clampedOffset(CGPoint(x: 0, y: pageY * zoom - inset))
-        }
+        reconcileWidth()
         updatePaper()
         updateScrubber()
         prefetchLinks()
+    }
+
+    /// Fits the page to a new view width (first layout, rotation, sidebar or split-view resize): keeps the
+    /// zoom (see `InkNoteModel.zoom(fitting:)`; the plain page extends sideways into a wider view) and the
+    /// same place on the page. Not mid-pinch: the width stays unreconciled until the pinch ends
+    /// (`scrollViewDidEndZooming`), or the next layout after it, so UIKit's own zoom is not fought.
+    private func reconcileWidth() {
+        let width = canvas.bounds.width
+        guard width > 0, abs(width - laidOutWidth) > 0.5, !canvas.isZooming, !canvas.isZoomBouncing else { return }
+        let oldZoom = max(canvas.zoomScale, 0.01)
+        // The first time, a PDF opens where it was last left.
+        let inset = canvas.adjustedContentInset.top
+        let pageY = laidOutWidth > 0 ? max(0, canvas.contentOffset.y + inset) / oldZoom : scrollMemory?.offset ?? 0
+        let pageX = laidOutWidth > 0 ? max(0, canvas.contentOffset.x) / oldZoom : 0
+        laidOutWidth = width
+        let fit = width / InkDocument.pageWidth
+        model.viewFits(fit)
+        // Pinching out past the page's width shows more of a plain page; a PDF's pages stop at the width.
+        canvas.minimumZoomScale = pdf == nil ? InkNoteModel.zoomLimits.lowerBound : fit
+        canvas.maximumZoomScale = InkNoteModel.zoomLimits.upperBound
+        let zoom = min(max(model.zoom(fitting: fit), canvas.minimumZoomScale), canvas.maximumZoomScale)
+        canvas.zoomScale = zoom
+        updateContentSize()
+        let wanted = CGPoint(x: pageX * zoom, y: pageY * zoom - inset)
+        canvas.contentOffset = clampedOffset(wanted)
     }
 
     // MARK: State from SwiftUI
@@ -420,7 +426,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         let old = max(canvas.zoomScale, 0.01)
         guard abs(target - old) > 0.001 else {
             // Out of this canvas's range (a PDF can't be smaller than its width): show what it really is.
-            if abs(target - zoom) > 0.001 { DispatchQueue.main.async { self.model.setZoom(target) } }
+            correctZoom(from: zoom, to: target)
             return
         }
         let size = canvas.bounds.size
@@ -433,7 +439,17 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
                                                      y: center.y * target - size.height / 2))
         updatePaper()
         updateImageOverlay()
-        if abs(target - zoom) > 0.001 { DispatchQueue.main.async { self.model.setZoom(target) } }
+        correctZoom(from: zoom, to: target)
+    }
+
+    /// Shows what the canvas really is when it can't be `requested` (out of its range), unless the model has
+    /// moved on from that request by the time this runs.
+    private func correctZoom(from requested: CGFloat, to target: CGFloat) {
+        guard abs(target - requested) > 0.001 else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, abs(self.model.currentZoom - requested) < 0.001 else { return }
+            self.model.setZoom(target)
+        }
     }
 
     /// `offset` kept within the page: the canvas's scroll range, insets included.
@@ -1582,11 +1598,13 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         let count = canvas.drawing.strokes.count
         canvas.accessibilityValue = (count == 1 ? "1 stroke" : "\(count) strokes")
             + ", scroll y \(Int(canvas.contentOffset.y.rounded()))"
+            + ", zoom \(String(format: "%.3f", canvas.zoomScale))"
     }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         pendingLinkPoint = nil
         prefetchLinks()
+        updateAccessibilityValue()
         pageContent.layout(pageSize: CGSize(width: pageWidth, height: pageHeight), zoom: canvas.zoomScale)
         syncMovingInk()
         updateSpaceGuide()
@@ -1620,6 +1638,9 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         layoutTextEditor()
         updateContentSize()
         updatePaper()
+        updateImageOverlay()
+        // A width change that came mid-pinch (rotation, sidebar) is handled now.
+        reconcileWidth()
         saveScroll()
     }
 
