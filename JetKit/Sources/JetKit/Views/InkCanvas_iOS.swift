@@ -1636,14 +1636,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
         model.setZoom(scale)
         layoutTextEditor()
-        // Fixing the content size to the page can make UIKit clamp the scroll position, which jumps to
-        // another place (or page). The pinch already left the right spot under the fingers: keep it.
-        let offset = canvas.contentOffset
         updateContentSize()
-        let kept = clampedOffset(offset)
-        if abs(canvas.contentOffset.x - kept.x) > 0.5 || abs(canvas.contentOffset.y - kept.y) > 0.5 {
-            canvas.contentOffset = kept
-        }
         updatePaper()
         updateImageOverlay()
         // A width change that came mid-pinch (rotation, sidebar) is handled now.
