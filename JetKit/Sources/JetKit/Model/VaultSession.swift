@@ -105,7 +105,7 @@ public final class VaultSession {
             if back { forwardPaths.append(selection) } else { backPaths.append(selection) }
         }
         navigatingHistory = true
-        selection = destination
+        openNote(destination)
         navigatingHistory = false
     }
 
@@ -164,6 +164,8 @@ public final class VaultSession {
     public private(set) var indexVersion = 0
     /// The sidebar's search field. Tapping a `#tag` in a note fills it with that tag.
     public var sidebarQuery = ""
+    /// Bumped each time a tapped tag asks for the sidebar, even for the tag already searched.
+    public private(set) var sidebarReveal = 0
     /// A note waiting for its name in the "New note" prompt (iPad).
     public var pendingNewNote: NewNoteRequest?
 
@@ -359,7 +361,7 @@ public final class VaultSession {
         } catch { return nil }
         didWriteFile()
         refreshTree()
-        selection = path
+        openNote(path)
         return path
     }
 
@@ -703,7 +705,7 @@ public final class VaultSession {
         guard !added.isEmpty else { return [] }
         didWriteFile()
         refreshTree()
-        selection = added.last
+        if let last = added.last { openNote(last) }
         return added
     }
 
@@ -738,7 +740,7 @@ public final class VaultSession {
             destination = createNote(kind: .markdown, named: (bare as NSString).lastPathComponent)
         }
         if let destination {
-            selection = destination
+            openNote(destination)
             headingJump = heading.isEmpty ? nil : MarkdownHeadingJump(path: destination, heading: heading)
         }
     }
@@ -848,7 +850,7 @@ public final class VaultSession {
             let template = "Templates/\(period.rawValue).md"
             guard writeTemplate(exists(template) ? template : nil, to: path, title: title, date: date) else { return }
         }
-        selection = path
+        openNote(path)
     }
 
     func createFromTemplate(_ template: String, named name: String) -> Bool {
@@ -857,7 +859,7 @@ public final class VaultSession {
         let path = uniquePath(folder: targetFolder, base: base.isEmpty ? "Untitled" : base, ext: "md")
         let title = ((path as NSString).lastPathComponent as NSString).deletingPathExtension
         guard writeTemplate(template, to: path, title: title, date: .now) else { return false }
-        selection = path
+        openNote(path)
         return true
     }
 
@@ -892,9 +894,27 @@ public final class VaultSession {
 
     // MARK: Search
 
+    /// Bumped each time a note is opened from the sidebar, even if it was already selected.
+    public private(set) var noteOpens = 0
+
+    /// Opens a note the user asked for (sidebar, search, link, Quick Open), also in the compact layout.
+    public func openNote(_ path: String) {
+        selection = path
+        // A folder has no detail to show: compact width stays on the file list.
+        if !isDirectory(path) { noteOpens += 1 }
+    }
+
+    /// Fills the sidebar search with `#tag` and asks the window to show the sidebar.
+    public func showTag(_ tag: String) {
+        sidebarQuery = "#" + tag
+        sidebarReveal += 1
+    }
+
     /// Full-text search of note titles and Markdown. A query starting with `#` lists notes with that tag.
     public func search(_ query: String) async -> [SearchHit] {
-        await indexTask?.value
+        // Search the last published index right away; only the first search waits for it.
+        if indexVersion == 0 { await indexTask?.value }
+        guard !Task.isCancelled else { return [] }
         let snapshot = index, notes = allNotes
         return await Task.detached(priority: .userInitiated) { snapshot.search(query, notes: notes) }.value
     }

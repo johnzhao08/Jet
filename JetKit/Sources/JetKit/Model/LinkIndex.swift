@@ -66,9 +66,14 @@ public enum NoteSyntax {
     public static func inlineTags(in text: String) -> [String] {
         let masked = maskedBody(text, [codePattern, wikilinkPattern, markdownLinkPattern]) as NSString
         return tagRegex.matches(in: masked as String, range: NSRange(location: 0, length: masked.length)).compactMap {
-            let tag = masked.substring(with: $0.range(at: 2)).trimmingCharacters(in: CharacterSet(charactersIn: "/-"))
-            return isTag(tag) ? tag : nil
+            normalizedTag(masked.substring(with: $0.range(at: 2)))
         }
+    }
+
+    /// A tag as the index stores it (no leading or trailing `/` or `-`), or nil if it isn't a valid tag.
+    public static func normalizedTag(_ raw: String) -> String? {
+        let tag = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/-"))
+        return isTag(tag) ? tag : nil
     }
 
     /// Tags from the `tags`/`tag` property plus every inline `#tag`, de-duplicated case-insensitively.

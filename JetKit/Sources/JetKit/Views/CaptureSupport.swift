@@ -64,7 +64,7 @@ extension AppModel {
             guard open(ref) else { return }
         }
         guard let session, (try? session.root.vaultFile(path)) != nil, session.exists(path), !session.isDirectory(path) else { return }
-        session.selection = path
+        session.openNote(path)
     }
 }
 

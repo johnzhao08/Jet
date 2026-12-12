@@ -311,6 +311,8 @@ do {
     expect(front.properties.first { $0.key == "status" }?.values == ["draft"], "quoted value unquoted")
     let tags = NoteSyntax.tags(in: note, properties: front.properties)
     expect(tags == ["project", "jet/ideas", "heading-tag", "reading/books"], "tags from properties and text, no code/numbers/dupes (got \(tags))")
+    expect(NoteSyntax.normalizedTag("team/") == "team" && NoteSyntax.normalizedTag("123") == nil && NoteSyntax.normalizedTag("四") == nil
+           && NoteSyntax.normalizedTag("2026/q1") == "2026/q1", "reader tag taps use the index's tag rule")
     expect(NoteSyntax.linkTargets(in: note) == ["Graph View", "Daily Notes", "Graph View"], "link targets drop folders, extensions and headings")
 
     let mentions = "Graph view is neat. The [[Graph View]] link and `Graph View` code don't count; Graph Viewer is another word."
@@ -369,6 +371,8 @@ do {
            "combined property, path, tag, task, phrase and regex filters use the same note")
     expect(first.search(#""rocket green""#, notes: files).isEmpty && first.search("/[/", notes: files).isEmpty,
            "quoted phrases preserve word order and malformed regex is safe")
+    expect(first.search("#team", notes: files).map(\.snippet) == ["#team/test  ·  Projects"],
+           "a tag hit shows the matching tags and the folder")
     try "other content".write(to: vault.appendingPathComponent("Projects/Tasks.md"), atomically: true, encoding: .utf8)
     expect(snapshot(store).0.search("#team", notes: files).isEmpty, "incremental indexing removes obsolete tags")
     expect(snapshot(VaultIndexFiles(root: vault)).0.search("other content", notes: files).count == 1, "a fresh index uses persisted text")
