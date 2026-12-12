@@ -364,21 +364,44 @@ do {
     }
     try inkFile(strokes).write(to: vault.appendingPathComponent("Handwriting.ink"))
     // Recognition draws ink on the CPU: check what it puts on the page.
-    func inkedPixels(_ strokes: [PKStroke]) -> Int? {
+    /// The inked pixels of a 200 by 200 point page, by row then column.
+    func recognitionInk(_ strokes: [PKStroke]) -> [[Bool]] {
         guard let image = InkRenderer.cpuRecognitionImage(PKDrawing(strokes: strokes),
                 rect: CGRect(x: 0, y: 0, width: 200, height: 200), scale: 1),
-              let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else { return nil }
-        return (0..<image.height).reduce(0) { total, row in
-            total + (0..<image.width).filter { bytes[row * image.bytesPerRow + $0 * 4] < 255 }.count
-        }
+              let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else { return [] }
+        return (0..<image.height).map { row in (0..<image.width).map { bytes[row * image.bytesPerRow + $0 * 4] < 128 } }
     }
-    expect(inkedPixels([]) == 0, "an empty page rasterises all white for recognition")
-    expect((inkedPixels([stroke(y: 50, at: Date())]) ?? 0) > 400, "a stroke shows up in the recognition image")
-    let dot = PKStrokePoint(location: CGPoint(x: 100, y: 100), timeOffset: 0, size: CGSize(width: 8, height: 8),
-                            opacity: 1, force: 1, azimuth: 0, altitude: 0)
-    expect((inkedPixels([PKStroke(ink: PKInk(.pen, color: .black),
-                                  path: PKStrokePath(controlPoints: [dot], creationDate: Date()))]) ?? 0) > 20,
-           "a single-point dot shows up too")
+    func inkedPixels(_ strokes: [PKStroke]) -> Int { recognitionInk(strokes).joined().filter { $0 }.count }
+    func dot(_ size: CGSize, azimuth: CGFloat = 0, ink: PKInk.InkType = .pen) -> PKStroke {
+        let point = PKStrokePoint(location: CGPoint(x: 100, y: 100), timeOffset: 0, size: size,
+                                  opacity: 1, force: 1, azimuth: azimuth, altitude: 0)
+        return PKStroke(ink: PKInk(ink, color: .black), path: PKStrokePath(controlPoints: [point], creationDate: Date()))
+    }
+    expect(recognitionInk([]).count == 200 && inkedPixels([]) == 0, "an empty page rasterises all white for recognition")
+    expect(inkedPixels([stroke(y: 50, at: Date())]) > 400, "a stroke shows up in the recognition image")
+    expect(inkedPixels([dot(CGSize(width: 8, height: 8))]) > 20, "a single-point dot shows up too")
+
+    let flat = recognitionInk([dot(CGSize(width: 24, height: 6))])
+    let turned = recognitionInk([dot(CGSize(width: 24, height: 6), azimuth: .pi / 2)])
+    expect(!flat.isEmpty && flat[100][109] && !flat[109][100] && !turned.isEmpty && turned[109][100] && !turned[100][109],
+           "a flat nib is drawn flat, turned to its azimuth")
+    let fountain = recognitionInk([dot(CGSize(width: 24, height: 24), ink: .fountainPen)])
+    expect(!fountain.isEmpty && fountain[100][109] && !fountain[109][100], "the fountain pen's nib is flat like PencilKit's")
+
+    // Pixel erasing: the mask is in the stroke's own coordinates and cuts along the side of a wide line.
+    let wide = (0..<8).map { i in
+        PKStrokePoint(location: CGPoint(x: 40 + CGFloat(i) * 20, y: 60), timeOffset: Double(i) * 0.01,
+                      size: CGSize(width: 20, height: 20), opacity: 1, force: 1, azimuth: 0, altitude: 0)
+    }
+    #if os(macOS)
+    let kept = NSBezierPath(rect: CGRect(x: 0, y: 0, width: 100, height: 60))
+    #else
+    let kept = UIBezierPath(rect: CGRect(x: 0, y: 0, width: 100, height: 60))
+    #endif
+    let erased = recognitionInk([PKStroke(ink: PKInk(.pen, color: .black), path: PKStrokePath(controlPoints: wide, creationDate: Date()),
+                                          transform: CGAffineTransform(translationX: 0, y: 40), mask: kept)])
+    expect(!erased.isEmpty && erased[95][70] && !erased[105][70] && !erased[95][130],
+           "pixel-erased ink stays white in the recognition image")
     let (first, files) = snapshot(store)
     expect(first.search("hello", notes: files).map(\.path) == ["Handwriting.ink"], "Vision recognizes actual PencilKit strokes in search")
     expect(first.search(#"path:Projects tag:team [status:active] task-todo:launch "green rocket" /gr.en/"#, notes: files).map(\.path) == ["Projects/Tasks.md"],

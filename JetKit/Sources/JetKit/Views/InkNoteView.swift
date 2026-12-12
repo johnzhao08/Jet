@@ -308,20 +308,36 @@ enum InkRenderer {
         for highlighter in [true, false] {
             context.setStrokeColor(CGColor(gray: highlighter ? 0.6 : 0, alpha: 1))
             for stroke in visible where (stroke.ink.inkType == .marker) == highlighter {
-                let transform = stroke.transform
-                let widthScale = abs(transform.a * transform.d - transform.b * transform.c).squareRoot()
-                // The masked ranges leave out whatever the pixel eraser removed.
-                for range in stroke.maskedPathRanges {
-                    var previous: CGPoint?
-                    for point in stroke.path.interpolatedPoints(in: range, by: .parametricStep(0.25)) {
-                        let location = point.location.applying(transform)
-                        context.setLineWidth(point.size.width * widthScale)
-                        context.move(to: previous ?? location)
-                        context.addLine(to: location)
-                        context.strokePath()
-                        previous = location
-                    }
+                context.saveGState()
+                // Everything below is in the stroke's own coordinates, so its transform stretches ink, nib and mask alike.
+                context.concatenate(stroke.transform)
+                // The mask is what the pixel eraser left.
+                if let mask = stroke.mask {
+                    #if os(macOS)
+                    let evenOdd = mask.windingRule == .evenOdd
+                    #else
+                    let evenOdd = mask.usesEvenOddFillRule
+                    #endif
+                    context.addPath(mask.cgPath)
+                    context.clip(using: evenOdd ? .evenOdd : .winding)
                 }
+                // PencilKit draws the fountain pen's nib flat (4 to 1) even when a point's size is square.
+                let flat = stroke.ink.inkType == .fountainPen
+                var previous: CGPoint?
+                for point in stroke.path.interpolatedPoints(by: .parametricStep(0.25)) {
+                    context.move(to: previous ?? point.location)
+                    context.addLine(to: point.location)
+                    // A width 1 line through a turned, stretched pen leaves the nib's oval. The path stays put.
+                    context.saveGState()
+                    context.rotate(by: point.azimuth)
+                    let height = flat ? min(point.size.height, point.size.width / 4) : point.size.height
+                    context.scaleBy(x: max(point.size.width, 0.1), y: max(height, 0.1))
+                    context.setLineWidth(1)
+                    context.strokePath()
+                    context.restoreGState()
+                    previous = point.location
+                }
+                context.restoreGState()
             }
         }
         return context.makeImage()
