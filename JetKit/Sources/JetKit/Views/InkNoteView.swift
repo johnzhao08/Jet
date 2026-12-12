@@ -288,6 +288,71 @@ enum InkRenderer {
         return context.makeImage()
     }
 
+    /// Ink as black on white, for text recognition only, drawn without PencilKit. PencilKit's images live
+    /// in GPU memory, which crashed the app when it was taken away while the background index was reading it.
+    static func cpuRecognitionImage(_ drawing: PKDrawing, rect: CGRect, scale requested: CGFloat) -> CGImage? {
+        let scale = budgetedScale(for: rect.size, scale: requested)
+        guard scale.isFinite, scale > 0, rect.minX.isFinite, rect.minY.isFinite,
+              let pixelWidth = Int(exactly: (rect.width * scale).rounded()),
+              let pixelHeight = Int(exactly: (rect.height * scale).rounded()),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: max(1, pixelWidth), height: max(1, pixelHeight), bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: context.width, height: context.height))
+        context.translateBy(x: 0, y: CGFloat(context.height))
+        context.scaleBy(x: scale, y: -scale)
+        context.translateBy(x: -rect.minX, y: -rect.minY)
+        context.setLineCap(.round)
+        // Highlighter goes underneath in grey, so it never blots out the writing it marks.
+        let visible = drawing.strokes.filter { $0.renderBounds.intersects(rect) }
+        for highlighter in [true, false] {
+            context.setStrokeColor(CGColor(gray: highlighter ? 0.6 : 0, alpha: 1))
+            for stroke in visible where (stroke.ink.inkType == .marker) == highlighter {
+                context.saveGState()
+                // Everything below is in the stroke's own coordinates, so its transform stretches ink, nib and mask alike.
+                context.concatenate(stroke.transform)
+                // The mask is what the pixel eraser left.
+                if let mask = stroke.mask {
+                    #if os(macOS)
+                    let evenOdd = mask.windingRule == .evenOdd
+                    #else
+                    let evenOdd = mask.usesEvenOddFillRule
+                    #endif
+                    context.addPath(mask.cgPath)
+                    context.clip(using: evenOdd ? .evenOdd : .winding)
+                }
+                // The fountain pen's nib is drawn flat (4 to 1, near PencilKit's) and turned to the pen's azimuth.
+                // Other inks get a round nib the size of the point's thinner side: PencilKit doesn't turn their
+                // points the same way, and thinner ink can't close the gaps recognition needs.
+                let flat = stroke.ink.inkType == .fountainPen
+                var previous: CGPoint?
+                for point in stroke.path.interpolatedPoints(by: .parametricStep(0.25)) {
+                    context.move(to: previous ?? point.location)
+                    context.addLine(to: point.location)
+                    // A width 1 line through a turned, stretched pen leaves the nib's oval. The path stays put.
+                    context.saveGState()
+                    let nib: CGSize
+                    if flat {
+                        context.rotate(by: point.azimuth)
+                        nib = CGSize(width: point.size.width, height: min(point.size.height, point.size.width / 4))
+                    } else {
+                        let side = min(point.size.width, point.size.height)
+                        nib = CGSize(width: side, height: side)
+                    }
+                    context.scaleBy(x: max(nib.width, 0.1), y: max(nib.height, 0.1))
+                    context.setLineWidth(1)
+                    context.strokePath()
+                    context.restoreGState()
+                    previous = point.location
+                }
+                context.restoreGState()
+            }
+        }
+        return context.makeImage()
+    }
+
     /// A number that changes when the typed text touching `rect` changes.
     static func signature(of texts: [InkText], in rect: CGRect) -> Int {
         var hasher = Hasher()
