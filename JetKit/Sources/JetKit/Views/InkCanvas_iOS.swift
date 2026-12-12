@@ -57,7 +57,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     PKToolPickerObserver, UIGestureRecognizerDelegate, UITextViewDelegate {
     private let model: InkNoteModel
     private let pdf: PDFPages?
-    private let canvas = PKCanvasView()
+    private let canvas = InkPageCanvas()
     private let paperView = PaperLinesView()
     private let pageContent: PageContentView
     private let imageOverlay = ImageSelectionOverlay()
@@ -1615,6 +1615,14 @@ final class InsertSpaceGuideView: UIView {
         line.isHidden = true
         band.isHidden = true
     }
+}
+
+/// The page's canvas, with an undo history of its own (as on the Mac) for both PencilKit's strokes and
+/// Jet's changes. The default is the window's, which outlives the note without retaining undo targets,
+/// so undoing could reach a closed note's freed controller and crash.
+private final class InkPageCanvas: PKCanvasView {
+    private let history = UndoManager()
+    override var undoManager: UndoManager? { history }
 }
 
 /// The editor for typed text on the page: plain multiline text laid out like `InkTextLayout` draws
