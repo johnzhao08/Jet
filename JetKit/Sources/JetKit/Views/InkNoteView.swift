@@ -321,7 +321,9 @@ enum InkRenderer {
                     context.addPath(mask.cgPath)
                     context.clip(using: evenOdd ? .evenOdd : .winding)
                 }
-                // PencilKit draws the fountain pen's nib flat (4 to 1) even when a point's size is square.
+                // The fountain pen's nib is drawn flat (4 to 1, near PencilKit's) and turned to the pen's azimuth.
+                // Other inks get a round nib the size of the point's thinner side: PencilKit doesn't turn their
+                // points the same way, and thinner ink can't close the gaps recognition needs.
                 let flat = stroke.ink.inkType == .fountainPen
                 var previous: CGPoint?
                 for point in stroke.path.interpolatedPoints(by: .parametricStep(0.25)) {
@@ -329,9 +331,15 @@ enum InkRenderer {
                     context.addLine(to: point.location)
                     // A width 1 line through a turned, stretched pen leaves the nib's oval. The path stays put.
                     context.saveGState()
-                    context.rotate(by: point.azimuth)
-                    let height = flat ? min(point.size.height, point.size.width / 4) : point.size.height
-                    context.scaleBy(x: max(point.size.width, 0.1), y: max(height, 0.1))
+                    let nib: CGSize
+                    if flat {
+                        context.rotate(by: point.azimuth)
+                        nib = CGSize(width: point.size.width, height: min(point.size.height, point.size.width / 4))
+                    } else {
+                        let side = min(point.size.width, point.size.height)
+                        nib = CGSize(width: side, height: side)
+                    }
+                    context.scaleBy(x: max(nib.width, 0.1), y: max(nib.height, 0.1))
                     context.setLineWidth(1)
                     context.strokePath()
                     context.restoreGState()

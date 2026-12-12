@@ -381,10 +381,11 @@ do {
     expect(inkedPixels([stroke(y: 50, at: Date())]) > 400, "a stroke shows up in the recognition image")
     expect(inkedPixels([dot(CGSize(width: 8, height: 8))]) > 20, "a single-point dot shows up too")
 
-    let flat = recognitionInk([dot(CGSize(width: 24, height: 6))])
-    let turned = recognitionInk([dot(CGSize(width: 24, height: 6), azimuth: .pi / 2)])
-    expect(!flat.isEmpty && flat[100][109] && !flat[109][100] && !turned.isEmpty && turned[109][100] && !turned[100][109],
-           "a flat nib is drawn flat, turned to its azimuth")
+    let stretched = recognitionInk([dot(CGSize(width: 24, height: 6), azimuth: .pi / 4)])
+    expect(!stretched.isEmpty && stretched[100][100] && !stretched[100][106] && !stretched[106][100],
+           "a stretched pen point is drawn round, no wider than its thin side")
+    let turned = recognitionInk([dot(CGSize(width: 24, height: 24), azimuth: .pi / 2, ink: .fountainPen)])
+    expect(!turned.isEmpty && turned[109][100] && !turned[100][109], "the fountain pen's flat nib turns with its azimuth")
     let fountain = recognitionInk([dot(CGSize(width: 24, height: 24), ink: .fountainPen)])
     expect(!fountain.isEmpty && fountain[100][109] && !fountain[109][100], "the fountain pen's nib is flat like PencilKit's")
 
