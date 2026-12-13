@@ -77,6 +77,11 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     /// PencilKit's own settings for the canvas's scrolling, put back when the Hand is put down.
     private var scrollDefaults: (touchTypes: [NSNumber], minimumTouches: Int)?
     private lazy var lassoWatcher = TouchWatcher { [weak self] path, touchType in self?.lassoGestureEnded(path, touchType) }
+    /// Two fingers double-tapped undo, three redo. They ignore touches while the Pencil writes (see `pencilWatcher`).
+    private lazy var undoTap = UITapGestureRecognizer(target: self, action: #selector(handleUndoTap))
+    private lazy var redoTap = UITapGestureRecognizer(target: self, action: #selector(handleRedoTap))
+    /// Knows when the Pencil is on the glass, so a resting palm's taps never undo or redo while writing.
+    private lazy var pencilWatcher = PencilWatcher { [weak self] in self?.resetFingerTaps() }
 
     // The tool picker holds the pens the user picked (Pens & Tools) plus the lasso and Jet's own
     // Insert Space tool, so it shows which one is active, and the Pencil's "switch to previous tool"
@@ -325,18 +330,20 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         canvas.addGestureRecognizer(lassoWatcher)
 
         // Two-finger double tap undoes, three-finger double tap redoes.
-        let undoTap = UITapGestureRecognizer(target: self, action: #selector(handleUndoTap))
         undoTap.numberOfTouchesRequired = 2
         undoTap.numberOfTapsRequired = 2
         undoTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         undoTap.delegate = self
         canvas.addGestureRecognizer(undoTap)
-        let redoTap = UITapGestureRecognizer(target: self, action: #selector(handleRedoTap))
         redoTap.numberOfTouchesRequired = 3
         redoTap.numberOfTapsRequired = 2
         redoTap.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
         redoTap.delegate = self
         canvas.addGestureRecognizer(redoTap)
+        // Three fingers never land at once, so two of them would undo before the third arrives:
+        // undo waits until the touches can't be a three-finger redo.
+        undoTap.require(toFail: redoTap)
+        canvas.addGestureRecognizer(pencilWatcher)
 
         updatePencilInteraction()
 
@@ -1430,7 +1437,21 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         canvas.undoManager?.redo()
     }
 
+    /// The Pencil touched down: a finger tap under way (a palm resting as the writing starts) is dropped.
+    private func resetFingerTaps() {
+        for tap in [undoTap, redoTap] where tap.state == .possible {
+            tap.isEnabled = false
+            tap.isEnabled = true
+        }
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === undoTap || gestureRecognizer === redoTap {
+            // Typing has iPadOS's own undo and redo taps; Jet's would close the editor and change the page too.
+            guard textEditor == nil else { return false }
+            // A palm resting while writing, or lifted just after, isn't a finger tap.
+            return !pencilWatcher.isWriting(at: touch.timestamp)
+        }
         if gestureRecognizer === editTextTap {
             guard mode == .draw, !placingText, textEditor == nil else { return false }
             return model.text(at: pagePoint(touch.location(in: canvas))) != nil
@@ -1746,6 +1767,51 @@ final class TouchWatcher: UIGestureRecognizer {
     }
 }
 
+/// Watches Pencil touches on the page without taking part in any gesture, so finger taps can tell
+/// whether the Pencil is writing. It never recognizes, so nothing waits for it.
+final class PencilWatcher: UIGestureRecognizer {
+    /// How long after the Pencil lifts finger taps still count as a palm (between letters and words).
+    static let settleTime: TimeInterval = 0.6
+    private let onPencilDown: () -> Void
+    private var touching = 0
+    private var liftedAt: TimeInterval = -.infinity
+
+    init(onPencilDown: @escaping () -> Void) {
+        self.onPencilDown = onPencilDown
+        super.init(target: nil, action: nil)
+        allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+    }
+
+    /// Whether the Pencil is on the glass, or lifted less than `settleTime` before `time` (a touch timestamp).
+    func isWriting(at time: TimeInterval) -> Bool {
+        touching > 0 || time - liftedAt < Self.settleTime
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        touching += touches.count
+        onPencilDown()
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { lifted(touches) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { lifted(touches) }
+
+    private func lifted(_ touches: Set<UITouch>) {
+        touching = max(0, touching - touches.count)
+        liftedAt = touches.map(\.timestamp).max() ?? ProcessInfo.processInfo.systemUptime
+    }
+
+    override func reset() {
+        // Fingers can keep the sequence going after the Pencil lifts; its touches are over by now.
+        touching = 0
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
+}
+
 /// The Insert Space tool as drawn in the tool picker: a slim tool with an up-and-down arrow.
 enum InsertSpaceToolImage {
     static let image: UIImage = {
@@ -1834,6 +1900,12 @@ final class InsertSpaceGuideView: UIView {
 private final class InkPageCanvas: PKCanvasView {
     private let history = UndoManager()
     override var undoManager: UndoManager? { history }
+    /// iPadOS's own three-finger gestures (double tap undoes, swipes undo and redo) are off on the page:
+    /// Jet's three-finger double tap redoes, and both firing at once undid and redid together.
+    /// Only while the page itself has focus: typed text's editor sits inside it and keeps the system's.
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration {
+        isFirstResponder ? .none : super.editingInteractionConfiguration
+    }
 }
 
 /// The editor for typed text on the page: plain multiline text laid out like `InkTextLayout` draws
