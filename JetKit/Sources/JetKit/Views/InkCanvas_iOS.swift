@@ -1451,9 +1451,18 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         resetFingerTaps()
     }
 
+    /// When the page last actually scrolled or zoomed (a finger holding it still doesn't count).
+    private var pageMovedAt: CFTimeInterval = -.infinity
+    private var lastPagePosition = (offset: CGPoint.zero, zoom: CGFloat(1))
+
     /// Whether the page is scrolling or zooming, so whatever touches it slides across the ink.
-    private var pageIsMoving: Bool {
-        canvas.isDragging || canvas.isDecelerating || canvas.isZooming || canvas.isZoomBouncing
+    private var pageIsMoving: Bool { CACurrentMediaTime() - pageMovedAt < 0.15 }
+
+    private func notePageMoved() {
+        let position = (offset: canvas.contentOffset, zoom: canvas.zoomScale)
+        guard position.offset != lastPagePosition.offset || position.zoom != lastPagePosition.zoom else { return }
+        lastPagePosition = position
+        pageMovedAt = CACurrentMediaTime()
     }
 
     private func resetFingerTaps() {
@@ -1559,8 +1568,11 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         // Insert Space has lifted some strokes off the canvas for the drag; they're still in the note.
         if spaceDrag != nil { return }
         // An eraser resting on the glass while the page scrolls sweeps a line through everything that
-        // passes under it, far from where it was meant to erase: such erasing is put back.
-        if pageIsMoving, canvasView.tool is PKEraserTool, canvasView.drawing.strokes.count < model.drawing.strokes.count {
+        // passes under it, far from where it was meant to erase: such erasing (whole strokes or pixels)
+        // is put back. An eraser adds nothing, so any change it makes then is that sweep.
+        // Undo and Redo change the page on purpose, whatever tool is selected.
+        let undoing = canvasView.undoManager.map { $0.isUndoing || $0.isRedoing } ?? false
+        if pageIsMoving, !undoing, canvasView.tool is PKEraserTool, canvasView.drawing != model.drawing {
             canvasView.drawing = model.drawing
             return
         }
@@ -1574,6 +1586,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        notePageMoved()
         pendingLinkPoint = nil
         prefetchLinks()
         syncMovingInk()
@@ -1651,6 +1664,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        notePageMoved()
         pendingLinkPoint = nil
         prefetchLinks()
         updateAccessibilityValue()
