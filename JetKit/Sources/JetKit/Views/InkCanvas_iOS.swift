@@ -1452,6 +1452,9 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         if gestureRecognizer === undoTap || gestureRecognizer === redoTap {
+            // Focus elsewhere (the sidebar's search field, say) keeps iPadOS's own three-finger gestures,
+            // which act on that field; Jet's taps stay out so the two never fire together.
+            if let focused = UIResponder.currentFirstResponder, focused !== canvas, focused !== textEditor { return false }
             // A palm resting while writing, or lifted just after, isn't a finger tap.
             return !pencilWatcher.isWriting(at: touch.timestamp)
         }
