@@ -1447,6 +1447,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         if gestureRecognizer === undoTap || gestureRecognizer === redoTap {
+            // Typing has iPadOS's own undo and redo taps; Jet's would close the editor and change the page too.
+            guard textEditor == nil else { return false }
             // A palm resting while writing, or lifted just after, isn't a finger tap.
             return !pencilWatcher.isWriting(at: touch.timestamp)
         }
@@ -1900,7 +1902,10 @@ private final class InkPageCanvas: PKCanvasView {
     override var undoManager: UndoManager? { history }
     /// iPadOS's own three-finger gestures (double tap undoes, swipes undo and redo) are off on the page:
     /// Jet's three-finger double tap redoes, and both firing at once undid and redid together.
-    override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
+    /// Only while the page itself has focus: typed text's editor sits inside it and keeps the system's.
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration {
+        isFirstResponder ? .none : super.editingInteractionConfiguration
+    }
 }
 
 /// The editor for typed text on the page: plain multiline text laid out like `InkTextLayout` draws
