@@ -81,7 +81,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private lazy var undoTap = UITapGestureRecognizer(target: self, action: #selector(handleUndoTap))
     private lazy var redoTap = UITapGestureRecognizer(target: self, action: #selector(handleRedoTap))
     /// Knows when the Pencil is on the glass, so a resting palm's taps never undo or redo while writing.
-    private lazy var pencilWatcher = PencilWatcher { [weak self] in self?.resetFingerTaps() }
+    private lazy var pencilWatcher = PencilWatcher { [weak self] in self?.pencilDown() }
 
     // The tool picker holds the pens the user picked (Pens & Tools) plus the lasso and Jet's own
     // Insert Space tool, so it shows which one is active, and the Pencil's "switch to previous tool"
@@ -1442,7 +1442,20 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         canvas.undoManager?.redo()
     }
 
-    /// The Pencil touched down: a finger tap under way (a palm resting as the writing starts) is dropped.
+    /// The Pencil touched down: the page stops gliding, so it doesn't slide under the Pencil, and a finger
+    /// tap under way (a palm resting as the writing starts) is dropped.
+    private func pencilDown() {
+        if canvas.isDecelerating, !canvas.isDragging {
+            canvas.setContentOffset(canvas.contentOffset, animated: false)
+        }
+        resetFingerTaps()
+    }
+
+    /// Whether the page is scrolling or zooming, so whatever touches it slides across the ink.
+    private var pageIsMoving: Bool {
+        canvas.isDragging || canvas.isDecelerating || canvas.isZooming || canvas.isZoomBouncing
+    }
+
     private func resetFingerTaps() {
         for tap in [undoTap, redoTap] where tap.state == .possible {
             tap.isEnabled = false
@@ -1545,6 +1558,12 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
         // Insert Space has lifted some strokes off the canvas for the drag; they're still in the note.
         if spaceDrag != nil { return }
+        // An eraser resting on the glass while the page scrolls sweeps a line through everything that
+        // passes under it, far from where it was meant to erase: such erasing is put back.
+        if pageIsMoving, canvasView.tool is PKEraserTool, canvasView.drawing.strokes.count < model.drawing.strokes.count {
+            canvasView.drawing = model.drawing
+            return
+        }
         // Deleting or cutting the lassoed handwriting from its menu ends the lasso too.
         if mode == .lasso, lassoSelection != nil, canvasView.drawing.strokes.count < model.drawing.strokes.count {
             DispatchQueue.main.async { self.returnToPreviousTool() }
