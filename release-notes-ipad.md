@@ -1,5 +1,5 @@
-Jet 1.0 (21) for iPad
+Jet 1.0 (22) for iPad
 
-- Fixes strokes disappearing while you write, like a letter missing from the middle of a word. A palm resting on the screen could count as the two-finger undo tap. Finger taps are now ignored while the Pencil is writing and for a moment after it lifts.
-- Fixes the three-finger double tap undoing and redoing at the same time. It now only redoes, and two of its fingers no longer count as an undo.
-- While typing text on a page, two- and three-finger taps undo and redo your typing only.
+- Fixes older writing disappearing, like a bracket or a few letters at the start of lines. With the eraser on the glass, a scrolling page slid under it and erased a line straight down the note. Erasing now does nothing while the page is scrolling, and touching the Pencil down stops a gliding page.
+- Fixes the three-finger double tap only sometimes redoing. iPadOS's own Undo bar no longer appears over the page or undoes at the same time.
+- Two- and three-finger taps now also undo and redo typing on a page, without closing the text box.
