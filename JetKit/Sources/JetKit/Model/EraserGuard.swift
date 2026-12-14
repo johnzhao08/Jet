@@ -82,25 +82,57 @@ struct EraserTrace {
         path.joined().reduce(CGRect.null) { $0.union(CGRect(origin: $1, size: .zero)) }
     }
 
-    /// Whether `point` is within `reach` of the path.
-    static func path(_ path: [[CGPoint]], reaches point: CGPoint, within reach: CGFloat) -> Bool {
-        for run in path {
-            guard let first = run.first else { continue }
-            if run.count == 1 {
-                if hypot(point.x - first.x, point.y - first.y) <= reach { return true }
-                continue
-            }
-            for (a, b) in zip(run, run.dropFirst()) where distance(from: point, toSegment: a, b) <= reach { return true }
-        }
-        return false
-    }
-
-    private static func distance(from p: CGPoint, toSegment a: CGPoint, _ b: CGPoint) -> CGFloat {
+    static func distance(from p: CGPoint, toSegment a: CGPoint, _ b: CGPoint) -> CGFloat {
         let dx = b.x - a.x, dy = b.y - a.y
         let length = dx * dx + dy * dy
         guard length > 0 else { return hypot(p.x - a.x, p.y - a.y) }
         let t = min(max(((p.x - a.x) * dx + (p.y - a.y) * dy) / length, 0), 1)
         return hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy))
+    }
+}
+
+/// A traced path's segments sorted into a grid, so a point is only measured against the segments near it.
+struct EraserPathIndex {
+    let bounds: CGRect
+    private static let cell: CGFloat = 32
+    private var segments: [(CGPoint, CGPoint)] = []
+    private var grid: [Int64: [Int]] = [:]
+
+    init(_ path: [[CGPoint]]) {
+        bounds = path.joined().reduce(CGRect.null) { $0.union(CGRect(origin: $1, size: .zero)) }
+        for run in path {
+            guard let first = run.first else { continue }
+            let pairs = run.count == 1 ? [(first, first)] : Array(zip(run, run.dropFirst()))
+            for (a, b) in pairs {
+                let index = segments.count
+                segments.append((a, b))
+                let box = CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(b.x - a.x), height: abs(b.y - a.y))
+                for key in Self.cells(covering: box) { grid[key, default: []].append(index) }
+            }
+        }
+    }
+
+    /// Whether `point` is within `reach` of the path.
+    func reaches(_ point: CGPoint, within reach: CGFloat) -> Bool {
+        let box = CGRect(x: point.x - reach, y: point.y - reach, width: 2 * reach, height: 2 * reach)
+        guard !bounds.isNull, box.intersects(bounds.insetBy(dx: -1, dy: -1)) else { return false }
+        for key in Self.cells(covering: box) {
+            for index in grid[key] ?? [] where EraserTrace.distance(from: point, toSegment: segments[index].0,
+                                                                     segments[index].1) <= reach {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func cells(covering box: CGRect) -> [Int64] {
+        let x0 = Int64((box.minX / cell).rounded(.down)), x1 = Int64((box.maxX / cell).rounded(.down))
+        let y0 = Int64((box.minY / cell).rounded(.down)), y1 = Int64((box.maxY / cell).rounded(.down))
+        guard x1 >= x0, y1 >= y0 else { return [] }
+        var keys: [Int64] = []
+        keys.reserveCapacity(Int((x1 - x0 + 1) * (y1 - y0 + 1)))
+        for x in x0...x1 { for y in y0...y1 { keys.append((x << 32) ^ (y & 0xFFFF_FFFF)) } }
+        return keys
     }
 }
 
@@ -138,8 +170,7 @@ enum EraserGuard {
             next += 1
         }
         guard next == newKeys.count else { return nil }
-        let path = trace.path
-        let pathBounds = trace.bounds
+        let pathIndex = EraserPathIndex(trace.path)
         var removed: [PKStroke] = []
         var stray: [PKStroke] = []
         var strokes: [PKStroke] = []
@@ -150,7 +181,7 @@ enum EraserGuard {
             }
             let stroke = oldStrokes[index]
             removed.append(stroke)
-            if !touched(stroke, by: path, within: pathBounds) {
+            if !touched(stroke, by: pathIndex) {
                 stray.append(stroke)
                 strokes.append(stroke)
             }
@@ -160,17 +191,18 @@ enum EraserGuard {
     }
 
     /// Whether some part of `stroke` (as drawn, with its transform and width) is within reach of `path`.
-    static func touched(_ stroke: PKStroke, by path: [[CGPoint]], within pathBounds: CGRect) -> Bool {
+    static func touched(_ stroke: PKStroke, by index: EraserPathIndex) -> Bool {
         let t = stroke.transform
         // The transform's largest stretch, rounded up: never smaller than how much it widens the stroke.
         let scale = max(sqrt(t.a * t.a + t.b * t.b + t.c * t.c + t.d * t.d), 0.0001)
         let halfWidth = (stroke.path.map { max($0.size.width, $0.size.height) }.max() ?? 0) / 2 * scale
         let reach = Self.reach + halfWidth
-        guard !pathBounds.insetBy(dx: -reach, dy: -reach).intersection(stroke.renderBounds).isNull else { return false }
+        guard !index.bounds.isNull,
+              !index.bounds.insetBy(dx: -reach, dy: -reach).intersection(stroke.renderBounds).isNull else { return false }
         // Points every 3 page points along the stroke's centre.
         var points = stroke.path.interpolatedPoints(by: .distance(3 / scale)).map { $0.location.applying(t) }
         if points.isEmpty { points = [CGPoint(x: stroke.renderBounds.midX, y: stroke.renderBounds.midY)] }
-        return points.contains { EraserTrace.path(path, reaches: $0, within: reach) }
+        return points.contains { index.reaches($0, within: reach) }
     }
 
     /// What tells strokes apart: PencilKit's strokes aren't Equatable.

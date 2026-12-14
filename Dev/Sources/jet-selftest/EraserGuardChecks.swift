@@ -61,7 +61,7 @@ func checkEraserGuard() {
     // samples on either side of it counts as touched.
     let gap = trace([CGPoint(x: 150, y: 0), CGPoint(x: 150, y: 500), CGPoint(x: 150, y: 100)], zoom: 0.25)
     expect(gap.isClear && gap.jumps.count == 2, "a stray sample zoomed out is recognised")
-    expect(EraserGuard.touched(line(y: 50, created: 88), by: gap.path, within: gap.bounds),
+    expect(EraserGuard.touched(line(y: 50, created: 88), by: EraserPathIndex(gap.path)),
            "a line crossed between the real samples on either side of it counts as touched")
 
     // Jumps that can't be explained leave the page alone.
@@ -79,14 +79,25 @@ func checkEraserGuard() {
     let zoomedOut = trace([CGPoint(x: 0, y: 100), CGPoint(x: 64, y: 100), CGPoint(x: 66, y: 100)], zoom: 0.25, every: 0.004)
     expect(zoomedOut.jumps.isEmpty, "at 25% zoom a quick move on the page is no jump")
     let short = line(y: 100, from: 0, to: 4, created: 99)
-    expect(EraserGuard.touched(short, by: zoomedOut.path, within: zoomedOut.bounds),
+    expect(EraserGuard.touched(short, by: EraserPathIndex(zoomedOut.path)),
            "and a short stroke under its first sample counts as touched")
 
     // A wide stroke scaled up is touched anywhere within its drawn width.
     let wide = line(y: 20, from: 0, to: 20, created: 77, width: 30, transform: CGAffineTransform(scaleX: 5, y: 5))
     let nearEdge = trace([CGPoint(x: 50, y: 150), CGPoint(x: 52, y: 150)])
-    expect(EraserGuard.touched(wide, by: nearEdge.path, within: nearEdge.bounds),
+    expect(EraserGuard.touched(wide, by: EraserPathIndex(nearEdge.path)),
            "a scaled-up wide stroke counts its scaled width")
+
+    // A long eraser stroke over a full page is judged quickly: 150 long lines, a four-second trace down their
+    // right ends.
+    let page = PKDrawing(strokes: (1...150).map { line(y: CGFloat($0) * 12, from: 0, to: 1500, created: 1000 + Double($0)) })
+    var down: [CGPoint] = []
+    for step in 0..<500 { down.append(CGPoint(x: 1490 + CGFloat(step % 2) * 4, y: CGFloat(step) * 3.6)) }
+    let long = trace(down)
+    let started = Date()
+    _ = EraserGuard.check(old: page, new: PKDrawing(strokes: []), trace: long)
+    let seconds = Date().timeIntervalSince(started)
+    expect(seconds < 0.1, "a long stroke over a full page is judged in \(Int(seconds * 1000)) ms (under 100)")
 
     // Strokes that can't be told apart leave the page alone.
     let twin = line(y: 100, created: 2)
