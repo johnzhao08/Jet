@@ -64,10 +64,18 @@ struct EraserTrace {
         return stray
     }
 
-    /// The hand's path in page points: every run except lone stray samples.
+    /// The hand's path in page points: lone stray samples are left out, and the runs on either side of one
+    /// are joined again, since the hand went straight from one to the other.
     var path: [[CGPoint]] {
         let stray = strayRuns ?? []
-        return runs.indices.filter { !stray.contains($0) }.map { runs[$0].page }
+        var path: [[CGPoint]] = []
+        var joinNext = false
+        for index in runs.indices {
+            if stray.contains(index) { joinNext = true; continue }
+            if joinNext, !path.isEmpty { path[path.count - 1] += runs[index].page } else { path.append(runs[index].page) }
+            joinNext = false
+        }
+        return path
     }
 
     var bounds: CGRect {

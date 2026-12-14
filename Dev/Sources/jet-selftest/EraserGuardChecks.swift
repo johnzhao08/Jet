@@ -57,6 +57,13 @@ func checkEraserGuard() {
     expect(jumpy.bounds.maxY < 120, "and left out of the path")
     expect(EraserGuard.check(old: old, new: swept, trace: jumpy)?.stray.count == 8, "the stripe to it is put back too")
 
+    // The hand's path is joined again across a stray sample: zoomed out, a line crossed between the two real
+    // samples on either side of it counts as touched.
+    let gap = trace([CGPoint(x: 150, y: 0), CGPoint(x: 150, y: 500), CGPoint(x: 150, y: 100)], zoom: 0.25)
+    expect(gap.isClear && gap.jumps.count == 2, "a stray sample zoomed out is recognised")
+    expect(EraserGuard.touched(line(y: 50, created: 88), by: gap.path, within: gap.bounds),
+           "a line crossed between the real samples on either side of it counts as touched")
+
     // Jumps that can't be explained leave the page alone.
     let away = trace(stride(from: CGFloat(120), through: 150, by: 4).map { CGPoint(x: $0, y: 100) } + [CGPoint(x: 150, y: 500)])
     expect(!away.isClear && EraserGuard.check(old: old, new: swept, trace: away) == nil,

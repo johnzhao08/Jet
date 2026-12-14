@@ -292,6 +292,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
                     guard let self, let manager = note.object as? UndoManager,
                           manager === self.canvas.undoManager else { return }
                     self.cancelSpaceDrag()
+                    // An eraser stroke's snapshot holds the page from before the undo: it can't judge any more.
+                    self.eraserStroke = nil
                     // Strokes still on show from a drag just dropped would sit over the undone page.
                     if self.spaceDrag == nil { self.hideMovingInk() }
                 }
@@ -1483,6 +1485,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         var ended = false
         /// The touch was cancelled: the path may be missing its end, so it judges nothing.
         var cancelled = false
+        /// The drawing last judged, so the same page isn't judged (or logged) twice.
+        var judged: PKDrawing?
     }
     private var eraserStroke: EraserStroke?
     private var eraserStrokeCount = 0
@@ -1494,7 +1498,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             // A new stroke: the last one is judged one final time and let go.
             judgeEraserStroke()
             eraserStroke = nil
-            guard (canvas.tool as? PKEraserTool)?.eraserType == .vector, mode == .draw,
+            // Not when fingers draw too: a finger's erasing isn't traced, and would look stray.
+            guard (canvas.tool as? PKEraserTool)?.eraserType == .vector, mode == .draw, !fingersDraw,
                   canvas.drawingGestureRecognizer.isEnabled else { return }
             eraserStrokeCount += 1
             eraserStroke = EraserStroke(id: eraserStrokeCount, touch: ObjectIdentifier(touch), before: canvas.drawing)
@@ -1528,11 +1533,13 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private func judgeEraserStroke() {
         guard let stroke = eraserStroke, stroke.ended else { return }
         let undoing = canvas.undoManager.map { $0.isUndoing || $0.isRedoing } ?? false
-        guard !undoing, mode == .draw, (canvas.tool as? PKEraserTool)?.eraserType == .vector else {
+        guard !undoing, mode == .draw, !fingersDraw, (canvas.tool as? PKEraserTool)?.eraserType == .vector else {
             eraserStroke = nil
             return
         }
         let drawing = canvas.drawing
+        guard drawing != stroke.judged else { return }
+        eraserStroke?.judged = drawing
         guard drawing.strokes.count < stroke.before.strokes.count else { return }
         let trace = stroke.trace
         let jumps = trace.jumps.map {
@@ -1553,8 +1560,11 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         let stray = verdict.stray.reduce(CGRect.null) { $0.union($1.renderBounds) }
         EraserGuard.log("put back \(verdict.stray.count) of \(verdict.removed.count) erased strokes; stray "
             + EraserGuard.describe(stray) + "; " + context)
+        eraserStroke?.judged = verdict.repaired
         canvas.drawing = verdict.repaired
         model.drawingChanged(verdict.repaired)
+        updateContentSize()
+        updateAccessibilityValue()
     }
 
     private func resetFingerTaps() {
