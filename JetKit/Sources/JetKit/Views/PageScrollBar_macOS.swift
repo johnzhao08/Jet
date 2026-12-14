@@ -187,6 +187,12 @@ final class PageScrollBarView: NSView {
     /// Only the thumb (and a little around it) takes the pointer; the rest of the edge stays the page's.
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard scrollable, !isHidden, let superview else { return nil }
+        // A horizontal scroller that appeared since the bar last laid itself out (zooming in) keeps its clicks.
+        if let scrollView, scrollView.hasHorizontalScroller, let scroller = scrollView.horizontalScroller,
+           !scroller.isHidden, scroller.frame.contains(scrollView.convert(point, from: superview)) {
+            update()
+            return nil
+        }
         let local = convert(point, from: superview)
         return thumbFrame.insetBy(dx: -6, dy: -4).contains(local) ? self : nil
     }

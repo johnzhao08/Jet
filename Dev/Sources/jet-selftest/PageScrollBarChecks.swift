@@ -134,6 +134,30 @@ func checkPageScrollBarEdges() {
     overlayAnchor.detach()
     overlay.removeFromSuperview()
 
+    // A horizontal scroller that turns on after the bar is placed (zooming in) still gets its clicks.
+    let late = makeScrollView(x: 0)
+    late.scrollerStyle = .overlay
+    late.hasHorizontalScroller = false
+    late.tile()
+    let lateAnchor = PageScrollBar.Anchor(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+    late.documentView?.addSubview(lateAnchor)
+    lateAnchor.attach()
+    // At the bottom, so the thumb sits where the scroller will be.
+    let lateClip = late.contentView
+    lateClip.scroll(to: NSPoint(x: 0, y: (lateClip.documentView?.bounds.height ?? 0) - lateClip.bounds.height))
+    late.reflectScrolledClipView(lateClip)
+    late.hasHorizontalScroller = true
+    late.tile()
+    if let bar = bars(in: late).first, let scroller = late.horizontalScroller {
+        let corner = NSPoint(x: bar.frame.maxX - 6, y: scroller.frame.midY)
+        expect(bar.hitTest(corner) == nil,
+               "a horizontal scroller that appears later keeps the clicks on it")
+    } else {
+        expect(false, "the late scroll view has a bar and a horizontal scroller")
+    }
+    lateAnchor.detach()
+    late.removeFromSuperview()
+
     second.documentView?.addSubview(anchor)
     anchor.attach()
     expect(bars(in: first).isEmpty && bars(in: second).count == 1, "moving the anchor moves the bar")
