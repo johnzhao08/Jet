@@ -157,6 +157,8 @@ final class PageScrollBarView: NSView {
         isHidden = !scrollable
         setAccessibilityValue(NSNumber(value: Double(progress)))
         needsDisplay = true
+        // The arrow cursor follows the thumb.
+        window?.invalidateCursorRects(for: self)
     }
 
     private var track: NSRect { bounds.insetBy(dx: 0, dy: Self.inset) }
@@ -242,6 +244,7 @@ final class PageScrollBarView: NSView {
         let y = convert(event.locationInWindow, from: nil).y - dragOffset
         progress = min(max((y - track.minY) / travel, 0), 1)
         scroll(to: progress, in: scrollView)
+        window?.invalidateCursorRects(for: self)
         showBubble()
         needsDisplay = true
     }
