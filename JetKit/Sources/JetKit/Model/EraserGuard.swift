@@ -8,54 +8,83 @@ import PencilKit
 /// iPad with the page still and a hand resting on the glass), as if PencilKit joined the real path to a stray
 /// point. The trace is the path from the Pencil's own touches, so the erasing can be checked against it.
 struct EraserTrace {
-    /// Runs of samples. A jump no hand can make starts a new run, so a stray sample isn't joined to the rest.
-    private(set) var runs: [[CGPoint]] = []
-    /// Jumps that started a new run: from, to, and the time between them (seconds).
+    private struct Run {
+        var page: [CGPoint]
+        var screenFirst: CGPoint
+        var screenLast: CGPoint
+    }
+
+    private var runs: [Run] = []
+    /// Jumps that started a new run, in screen points: from, to, and the time between them (seconds).
     private(set) var jumps: [(from: CGPoint, to: CGPoint, seconds: TimeInterval)] = []
     private var lastTime: TimeInterval?
-    /// When the stroke's last sample came (a touch timestamp).
-    var endTime: TimeInterval? { lastTime }
 
-    /// A jump this far, this fast, is not the hand (a quick flick is a few thousand points a second).
+    /// A jump this far on the screen, this fast, is not the hand (a quick flick is a few thousand points a second).
     static let jumpDistance: CGFloat = 60
     static let jumpSpeed: CGFloat = 8000
 
-    mutating func add(_ point: CGPoint, at time: TimeInterval) {
-        guard point.x.isFinite, point.y.isFinite else { return }
-        if let last = runs.last?.last, let lastTime {
-            let distance = hypot(point.x - last.x, point.y - last.y)
+    var runCount: Int { runs.count }
+    var isEmpty: Bool { runs.isEmpty }
+
+    /// Adds a sample: where it is on the page, and on the screen (jumps are judged there, whatever the zoom).
+    mutating func add(page: CGPoint, screen: CGPoint, at time: TimeInterval) {
+        guard page.x.isFinite, page.y.isFinite, screen.x.isFinite, screen.y.isFinite else { return }
+        defer { lastTime = time }
+        if let last = runs.last, let lastTime {
+            let distance = hypot(screen.x - last.screenLast.x, screen.y - last.screenLast.y)
             let seconds = max(time - lastTime, 0.0001)
             if distance > Self.jumpDistance, distance / CGFloat(seconds) > Self.jumpSpeed {
-                jumps.append((last, point, time - lastTime))
-                runs.append([point])
-                self.lastTime = time
+                jumps.append((last.screenLast, screen, time - lastTime))
+                runs.append(Run(page: [page], screenFirst: screen, screenLast: screen))
                 return
             }
-            runs[runs.count - 1].append(point)
+            runs[runs.count - 1].page.append(page)
+            runs[runs.count - 1].screenLast = screen
         } else {
-            runs.append([point])
+            runs.append(Run(page: [page], screenFirst: screen, screenLast: screen))
         }
-        lastTime = time
     }
 
-    /// The runs that are the hand's path: a lone sample between two jumps is a stray and is left out.
+    /// Whether every jump is a lone stray sample: one sample off somewhere, with the hand's path picking up again
+    /// where it left off. Anything else (a jump that never comes back, a stray first or last sample, a run of
+    /// several stray samples) can't be told apart from the hand, so the path isn't trusted to judge erasing.
+    var isClear: Bool { strayRuns != nil }
+
+    /// The indices of runs that are lone stray samples, or nil when the jumps aren't all explained that way.
+    private var strayRuns: Set<Int>? {
+        var stray = Set<Int>()
+        for index in runs.indices.dropFirst() {
+            if stray.contains(index - 1) { continue }  // the jump back from a stray sample
+            let isInterior = index + 1 < runs.count
+            guard isInterior, runs[index].page.count == 1 else { return nil }
+            let before = runs[index - 1].screenLast, after = runs[index + 1].screenFirst
+            guard hypot(after.x - before.x, after.y - before.y) <= Self.jumpDistance else { return nil }
+            stray.insert(index)
+        }
+        return stray
+    }
+
+    /// The hand's path in page points: every run except lone stray samples.
     var path: [[CGPoint]] {
-        runs.count > 1 ? runs.filter { $0.count > 1 } : runs
+        let stray = strayRuns ?? []
+        return runs.indices.filter { !stray.contains($0) }.map { runs[$0].page }
     }
 
     var bounds: CGRect {
         path.joined().reduce(CGRect.null) { $0.union(CGRect(origin: $1, size: .zero)) }
     }
 
-    /// The shortest distance from `point` to the traced path.
-    func distance(to point: CGPoint) -> CGFloat {
-        var best = CGFloat.infinity
+    /// Whether `point` is within `reach` of the path.
+    static func path(_ path: [[CGPoint]], reaches point: CGPoint, within reach: CGFloat) -> Bool {
         for run in path {
             guard let first = run.first else { continue }
-            if run.count == 1 { best = min(best, hypot(point.x - first.x, point.y - first.y)); continue }
-            for (a, b) in zip(run, run.dropFirst()) { best = min(best, Self.distance(from: point, toSegment: a, b)) }
+            if run.count == 1 {
+                if hypot(point.x - first.x, point.y - first.y) <= reach { return true }
+                continue
+            }
+            for (a, b) in zip(run, run.dropFirst()) where distance(from: point, toSegment: a, b) <= reach { return true }
         }
-        return best
+        return false
     }
 
     private static func distance(from p: CGPoint, toSegment a: CGPoint, _ b: CGPoint) -> CGFloat {
@@ -72,7 +101,7 @@ enum EraserGuard {
     /// reach plus room for PencilKit's hit-testing and the gap between samples.
     static let reach: CGFloat = 24
 
-    /// What an object-eraser change did, judged against where the Pencil went.
+    /// What one object-eraser stroke did, judged against where the Pencil went.
     struct Verdict {
         /// The drawing with every stroke the Pencil never came near put back, in its old place.
         let repaired: PKDrawing
@@ -82,66 +111,105 @@ enum EraserGuard {
         let removed: [PKStroke]
     }
 
-    /// Checks a change from `old` to `new` that only removed strokes (an object eraser). Returns nil when nothing
-    /// needs putting back: the change added or altered strokes, there is no trace, or every removed stroke was
-    /// within reach of the Pencil's path in one of `traces`.
-    static func check(old: PKDrawing, new: PKDrawing, traces: [EraserTrace]) -> Verdict? {
-        let traces = traces.filter { !$0.path.isEmpty }
-        guard !traces.isEmpty, new.strokes.count < old.strokes.count else { return nil }
+    /// Checks one eraser stroke's change, from the drawing when the Pencil touched down (`old`) to now (`new`).
+    /// Returns nil when nothing needs putting back, and whenever the answer isn't certain: the change added or
+    /// altered strokes, strokes can't be told apart, the path isn't clear, or every removed stroke was within
+    /// reach of the path.
+    static func check(old: PKDrawing, new: PKDrawing, trace: EraserTrace) -> Verdict? {
+        let oldStrokes = old.strokes, newStrokes = new.strokes
+        guard newStrokes.count < oldStrokes.count, trace.isClear, !trace.isEmpty else { return nil }
+        let oldKeys = oldStrokes.map(StrokeKey.init)
+        // Two strokes that look the same could be matched the wrong way round: leave such a page alone.
+        guard Set(oldKeys).count == oldKeys.count else { return nil }
+        let newKeys = newStrokes.map(StrokeKey.init)
         // The new strokes must be the old ones with some left out, in order.
-        var kept = [Bool](repeating: false, count: old.strokes.count)
+        var survivor = [Int?](repeating: nil, count: oldStrokes.count)
         var next = 0
-        for (index, stroke) in old.strokes.enumerated() where next < new.strokes.count && same(stroke, new.strokes[next]) {
-            kept[index] = true
+        for index in oldKeys.indices where next < newKeys.count && oldKeys[index] == newKeys[next] {
+            survivor[index] = next
             next += 1
         }
-        guard next == new.strokes.count else { return nil }
+        guard next == newKeys.count else { return nil }
+        let path = trace.path
+        let pathBounds = trace.bounds
         var removed: [PKStroke] = []
-        var restore = kept
-        for (index, stroke) in old.strokes.enumerated() where !kept[index] {
+        var stray: [PKStroke] = []
+        var strokes: [PKStroke] = []
+        for index in oldStrokes.indices {
+            if let kept = survivor[index] {
+                strokes.append(newStrokes[kept])
+                continue
+            }
+            let stroke = oldStrokes[index]
             removed.append(stroke)
-            if !touched(stroke, by: traces) { restore[index] = true }
+            if !touched(stroke, by: path, within: pathBounds) {
+                stray.append(stroke)
+                strokes.append(stroke)
+            }
         }
-        let stray = old.strokes.indices.filter { restore[$0] && !kept[$0] }.map { old.strokes[$0] }
         guard !stray.isEmpty else { return nil }
-        let strokes = old.strokes.indices.filter { restore[$0] }.map { old.strokes[$0] }
         return Verdict(repaired: PKDrawing(strokes: strokes), stray: stray, removed: removed)
     }
 
-    /// Whether some part of `stroke` is within reach of a traced path.
-    static func touched(_ stroke: PKStroke, by traces: [EraserTrace]) -> Bool {
-        let halfWidth = stroke.path.map { max($0.size.width, $0.size.height) / 2 }.max() ?? 0
+    /// Whether some part of `stroke` (as drawn, with its transform and width) is within reach of `path`.
+    static func touched(_ stroke: PKStroke, by path: [[CGPoint]], within pathBounds: CGRect) -> Bool {
+        let t = stroke.transform
+        // The transform's largest stretch, rounded up: never smaller than how much it widens the stroke.
+        let scale = max(sqrt(t.a * t.a + t.b * t.b + t.c * t.c + t.d * t.d), 0.0001)
+        let halfWidth = (stroke.path.map { max($0.size.width, $0.size.height) }.max() ?? 0) / 2 * scale
         let reach = Self.reach + halfWidth
-        let near = traces.filter { !$0.bounds.insetBy(dx: -reach, dy: -reach).intersection(stroke.renderBounds).isNull }
-        guard !near.isEmpty else { return false }
-        var points = stroke.path.interpolatedPoints(by: .distance(3)).map { $0.location.applying(stroke.transform) }
+        guard !pathBounds.insetBy(dx: -reach, dy: -reach).intersection(stroke.renderBounds).isNull else { return false }
+        // Points every 3 page points along the stroke's centre.
+        var points = stroke.path.interpolatedPoints(by: .distance(3 / scale)).map { $0.location.applying(t) }
         if points.isEmpty { points = [CGPoint(x: stroke.renderBounds.midX, y: stroke.renderBounds.midY)] }
-        return points.contains { point in near.contains { $0.distance(to: point) <= reach } }
+        return points.contains { EraserTrace.path(path, reaches: $0, within: reach) }
     }
 
-    /// The same stroke: PencilKit's strokes aren't Equatable, so compare what identifies one.
-    static func same(_ a: PKStroke, _ b: PKStroke) -> Bool {
-        a.path.creationDate == b.path.creationDate && a.path.count == b.path.count
-            && a.transform == b.transform && a.renderBounds == b.renderBounds && a.ink.inkType == b.ink.inkType
+    /// What tells strokes apart: PencilKit's strokes aren't Equatable.
+    struct StrokeKey: Hashable {
+        let values: [Double]
+        let inkType: String
+        let hasMask: Bool
+
+        init(_ stroke: PKStroke) {
+            let t = stroke.transform, b = stroke.renderBounds, path = stroke.path
+            let first = path.first?.location ?? .zero, last = path.last?.location ?? .zero
+            values = [path.creationDate.timeIntervalSinceReferenceDate, Double(path.count),
+                      t.a, t.b, t.c, t.d, t.tx, t.ty, b.minX, b.minY, b.width, b.height,
+                      first.x, first.y, last.x, last.y].map { Double($0) }
+            inkType = stroke.ink.inkType.rawValue
+            hasMask = stroke.mask != nil
+        }
     }
 
     // MARK: Log
 
     /// Notes of stray erasing, kept on this device (outside the vault, so never synced), to find out what makes
-    /// PencilKit do it. Newest last; trimmed to the last ~200 KB.
+    /// PencilKit do it. Newest last; trimmed to the last ~150 KB.
     static var logURL: URL {
         let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return folder.appendingPathComponent("eraser-log.txt")
     }
 
+    private static let logQueue = DispatchQueue(label: "Jet.EraserGuard.log", qos: .utility)
+
+    /// Appends a line to the log off the main thread.
     static func log(_ line: String) {
+        let stamped = ISO8601DateFormatter().string(from: Date()) + " " + line + "\n"
         let url = logURL
-        let fm = FileManager.default
-        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        var text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        text += ISO8601DateFormatter().string(from: Date()) + " " + line + "\n"
-        if text.utf8.count > 200_000 { text = String(text.suffix(150_000)) }
-        try? text.write(to: url, atomically: true, encoding: .utf8)
+        logQueue.async {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: nil) }
+            guard let handle = try? FileHandle(forWritingTo: url) else { return }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data(stamped.utf8))
+            let size = (try? handle.offset()) ?? 0
+            try? handle.close()
+            if size > 200_000, let text = try? String(contentsOf: url, encoding: .utf8) {
+                try? String(text.suffix(150_000)).write(to: url, atomically: true, encoding: .utf8)
+            }
+        }
     }
 
     static func describe(_ rect: CGRect) -> String {

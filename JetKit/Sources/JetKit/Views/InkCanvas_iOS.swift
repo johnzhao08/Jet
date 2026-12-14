@@ -82,7 +82,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private lazy var redoTap = UITapGestureRecognizer(target: self, action: #selector(handleRedoTap))
     /// Knows when the Pencil is on the glass, so a resting palm's taps never undo or redo while writing.
     private lazy var pencilWatcher = PencilWatcher(onPencilDown: { [weak self] in self?.pencilDown() },
-                                                   onPencilTouches: { [weak self] in self?.tracePencil($0, $1, began: $2) })
+                                                   onPencilTouches: { [weak self] in self?.tracePencil($0, $1, $2) })
 
     // The tool picker holds the pens the user picked (Pens & Tools) plus the lasso and Jet's own
     // Insert Space tool, so it shows which one is active, and the Pencil's "switch to previous tool"
@@ -389,10 +389,10 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         stopPlacingText()
         cancelSpaceDrag()
         saveScroll()
-        // Stray erasing whose drawing callback hasn't come yet is put back before saving on the way out.
-        if let verdict = strayErasing(canvas.drawing) { canvas.drawing = verdict.repaired }
+        // A finished eraser stroke's stray erasing is put back before saving on the way out.
+        judgeEraserStroke()
+        eraserStroke = nil
         model.drawingChanged(canvas.drawing)
-        eraserTraces = []
         model.saveNow()
         pendingToolEnd?.cancel()
         model.finishUsingCanvasTool()
@@ -524,6 +524,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         let reloaded = appliedGeneration >= 0
         appliedGeneration = generation
         if reloaded { dropStaleSnapshots() }
+        eraserStroke = nil
         canvas.drawing = model.drawing
         images = model.images
         selectImage(nil)
@@ -1471,45 +1472,89 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     // MARK: Stray erasing
 
-    /// Where the Pencil went in the last few eraser strokes (newest last), to check the object eraser's
-    /// erasing against (see `EraserGuard`). PencilKit can report erasing after the Pencil lifts, even after
-    /// the next stroke started, so a few are kept.
-    private var eraserTraces: [EraserTrace] = []
+    /// One object-eraser stroke: the drawing on the canvas when the Pencil touched down, and where the Pencil
+    /// went (see `EraserGuard`). It is judged once the Pencil lifts, and again for a short while after, since
+    /// PencilKit can report erasing late.
+    private struct EraserStroke {
+        let id: Int
+        let touch: ObjectIdentifier
+        let before: PKDrawing
+        var trace = EraserTrace()
+        var ended = false
+        /// The touch was cancelled: the path may be missing its end, so it judges nothing.
+        var cancelled = false
+    }
+    private var eraserStroke: EraserStroke?
+    private var eraserStrokeCount = 0
 
-    /// Records the Pencil's samples while an object eraser is selected.
-    private func tracePencil(_ touches: Set<UITouch>, _ event: UIEvent?, began: Bool) {
-        guard let eraser = canvas.tool as? PKEraserTool, eraser.eraserType == .vector,
-              canvas.drawingGestureRecognizer.isEnabled, let touch = touches.first(where: { $0.type == .pencil })
-        else { return }
-        if began {
-            eraserTraces.append(EraserTrace())
-            if eraserTraces.count > 4 { eraserTraces.removeFirst(eraserTraces.count - 4) }
+    /// Follows the Pencil while an object eraser is selected on a page that takes ink.
+    private func tracePencil(_ touches: Set<UITouch>, _ event: UIEvent?, _ phase: UITouch.Phase) {
+        guard let touch = touches.first(where: { $0.type == .pencil }) else { return }
+        if phase == .began {
+            // A new stroke: the last one is judged one final time and let go.
+            judgeEraserStroke()
+            eraserStroke = nil
+            guard (canvas.tool as? PKEraserTool)?.eraserType == .vector, mode == .draw,
+                  canvas.drawingGestureRecognizer.isEnabled else { return }
+            eraserStrokeCount += 1
+            eraserStroke = EraserStroke(id: eraserStrokeCount, touch: ObjectIdentifier(touch), before: canvas.drawing)
         }
-        guard !eraserTraces.isEmpty else { return }
+        // Only the touch that began this stroke, and only until it ends.
+        guard var stroke = eraserStroke, stroke.touch == ObjectIdentifier(touch), !stroke.ended else { return }
         for sample in event?.coalescedTouches(for: touch) ?? [touch] {
-            eraserTraces[eraserTraces.count - 1].add(pagePoint(sample.location(in: canvas)), at: sample.timestamp)
+            stroke.trace.add(page: pagePoint(sample.location(in: canvas)), screen: sample.location(in: view),
+                             at: sample.timestamp)
+        }
+        if phase == .ended || phase == .cancelled {
+            stroke.ended = true
+            stroke.cancelled = phase == .cancelled
+        }
+        eraserStroke = stroke
+        guard stroke.ended else { return }
+        // Judged once PencilKit has handled this lift too, and let go after a short wait for late reports.
+        let id = stroke.id
+        DispatchQueue.main.async { [weak self] in self?.judgeEraserStroke() }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard let self, self.eraserStroke?.id == id else { return }
+            self.judgeEraserStroke()
+            self.eraserStroke = nil
         }
     }
 
-    /// Erasing in `drawing` that took strokes the Pencil never came near, or nil if there is none.
-    /// Undo and Redo change the page on purpose.
-    private func strayErasing(_ drawing: PKDrawing) -> EraserGuard.Verdict? {
+    /// Puts back what a finished eraser stroke took that the Pencil never came near, and notes it in the log.
+    /// Only while the object eraser is still the tool (so a lasso delete or other edit is never judged), never
+    /// during Undo or Redo, and never for a cancelled touch.
+    private func judgeEraserStroke() {
+        guard let stroke = eraserStroke, stroke.ended else { return }
         let undoing = canvas.undoManager.map { $0.isUndoing || $0.isRedoing } ?? false
-        guard !undoing, !eraserTraces.isEmpty,
-              let verdict = EraserGuard.check(old: model.drawing, new: drawing, traces: eraserTraces) else { return nil }
-        let trace = eraserTraces[eraserTraces.count - 1]
+        guard !undoing, mode == .draw, (canvas.tool as? PKEraserTool)?.eraserType == .vector else {
+            eraserStroke = nil
+            return
+        }
+        let drawing = canvas.drawing
+        guard drawing.strokes.count < stroke.before.strokes.count else { return }
+        let trace = stroke.trace
         let jumps = trace.jumps.map {
             EraserGuard.describe($0.from) + "->" + EraserGuard.describe($0.to) + " in \(Int($0.seconds * 1000))ms"
         }
+        let context = "pencil " + EraserGuard.describe(trace.bounds) + " in \(trace.runCount) run(s), "
+            + "jumps [" + jumps.joined(separator: ", ") + "]; zoom " + String(format: "%.3f", canvas.zoomScale)
+            + ", offset " + EraserGuard.describe(canvas.contentOffset) + ", page moving \(pageIsMoving)"
+        if stroke.cancelled || !trace.isClear {
+            // Not sure enough to change anything; noted so the cause can be found.
+            if !trace.jumps.isEmpty || stroke.cancelled {
+                EraserGuard.log("left alone (\(stroke.cancelled ? "touch cancelled" : "unclear path")): "
+                    + "\(stroke.before.strokes.count - drawing.strokes.count) erased; " + context)
+            }
+            return
+        }
+        guard let verdict = EraserGuard.check(old: stroke.before, new: drawing, trace: trace) else { return }
         let stray = verdict.stray.reduce(CGRect.null) { $0.union($1.renderBounds) }
-        EraserGuard.log("put back \(verdict.stray.count) of \(verdict.removed.count) erased strokes; "
-            + "stray " + EraserGuard.describe(stray) + "; pencil " + EraserGuard.describe(trace.bounds)
-            + " in \(trace.runs.count) run(s), jumps [" + jumps.joined(separator: ", ") + "]; "
-            + "traces \(eraserTraces.count); zoom " + String(format: "%.3f", canvas.zoomScale)
-            + ", offset " + EraserGuard.describe(canvas.contentOffset)
-            + ", moving \(pageIsMoving), dragging \(canvas.isDragging), decelerating \(canvas.isDecelerating), "
-            + "pencil down \(pencilWatcher.isWriting(at: ProcessInfo.processInfo.systemUptime))")
-        return verdict
+        EraserGuard.log("put back \(verdict.stray.count) of \(verdict.removed.count) erased strokes; stray "
+            + EraserGuard.describe(stray) + "; " + context)
+        canvas.drawing = verdict.repaired
+        model.drawingChanged(verdict.repaired)
     }
 
     private func resetFingerTaps() {
@@ -1624,9 +1669,9 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             return
         }
         // The object eraser sometimes takes a thin stripe of strokes the Pencil never came near, with the page
-        // still: those strokes go back, and the erasing the Pencil really did stays.
-        if let verdict = strayErasing(canvasView.drawing) {
-            canvasView.drawing = verdict.repaired
+        // still: a late report of a finished eraser stroke is judged before it is kept (see `judgeEraserStroke`).
+        if eraserStroke?.ended == true {
+            judgeEraserStroke()
             if canvasView.drawing == model.drawing { return }
         }
         // Deleting or cutting the lassoed handwriting from its menu ends the lasso too.
@@ -1865,13 +1910,13 @@ final class PencilWatcher: UIGestureRecognizer {
     /// How long after the Pencil lifts finger taps still count as a palm (between letters and words).
     static let settleTime: TimeInterval = 0.6
     private let onPencilDown: () -> Void
-    /// Told each Pencil touch with its event, and whether it just began.
-    private let onPencilTouches: (Set<UITouch>, UIEvent?, Bool) -> Void
+    /// Told each Pencil touch with its event and phase.
+    private let onPencilTouches: (Set<UITouch>, UIEvent?, UITouch.Phase) -> Void
     private var touching = 0
     private var liftedAt: TimeInterval = -.infinity
 
     init(onPencilDown: @escaping () -> Void,
-         onPencilTouches: @escaping (Set<UITouch>, UIEvent?, Bool) -> Void = { _, _, _ in }) {
+         onPencilTouches: @escaping (Set<UITouch>, UIEvent?, UITouch.Phase) -> Void = { _, _, _ in }) {
         self.onPencilDown = onPencilDown
         self.onPencilTouches = onPencilTouches
         super.init(target: nil, action: nil)
@@ -1889,16 +1934,19 @@ final class PencilWatcher: UIGestureRecognizer {
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         touching += touches.count
         onPencilDown()
-        onPencilTouches(touches, event, true)
+        onPencilTouches(touches, event, .began)
     }
 
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) { onPencilTouches(touches, event, false) }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) { onPencilTouches(touches, event, .moved) }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        onPencilTouches(touches, event, false)
+        onPencilTouches(touches, event, .ended)
         lifted(touches)
     }
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { lifted(touches) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        onPencilTouches(touches, event, .cancelled)
+        lifted(touches)
+    }
 
     private func lifted(_ touches: Set<UITouch>) {
         touching = max(0, touching - touches.count)
