@@ -75,3 +75,68 @@ func checkPageScrollBar() {
     scrollView.reflectScrolledClipView(clip)
     expect(host.hitTest(thumb) === bar, "scrolling back to the top brings the thumb back up")
 }
+
+private final class FlippedDocument: NSView {
+    override var isFlipped: Bool { true }
+}
+
+/// The bar follows its anchor to another scroll view, stays out of a horizontal scroller's track, and a drag
+/// cut short by the bar going away still tells the scroll view the live scroll ended.
+@MainActor
+func checkPageScrollBarEdges() {
+    print("12j. The Mac scroll bar moves with its page, leaves the horizontal scroller alone, and ends cut-short drags")
+    _ = NSApplication.shared
+    let size = NSSize(width: 400, height: 300)
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless],
+                          backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    let container = NSView(frame: NSRect(origin: .zero, size: size))
+    window.contentView = container
+    window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+    window.orderFrontRegardless()
+
+    func makeScrollView(x: CGFloat) -> NSScrollView {
+        let scroll = NSScrollView(frame: NSRect(x: x, y: 0, width: 200, height: 300))
+        scroll.scrollerStyle = .legacy
+        scroll.hasHorizontalScroller = true
+        scroll.documentView = FlippedDocument(frame: NSRect(x: 0, y: 0, width: 600, height: 2000))
+        container.addSubview(scroll)
+        scroll.tile()
+        return scroll
+    }
+    let first = makeScrollView(x: 0), second = makeScrollView(x: 200)
+    func bars(in scroll: NSScrollView) -> [PageScrollBarView] { scroll.subviews.compactMap { $0 as? PageScrollBarView } }
+
+    let anchor = PageScrollBar.Anchor(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+    first.documentView?.addSubview(anchor)
+    anchor.attach()
+    expect(bars(in: first).count == 1, "the bar goes on the anchor's scroll view")
+    if let bar = bars(in: first).first {
+        let clip = first.contentView.frame
+        expect(bar.frame.minY >= clip.minY - 0.5 && bar.frame.maxY <= clip.maxY + 0.5,
+               "it stays beside the clip view, out of the horizontal scroller's track")
+    }
+
+    second.documentView?.addSubview(anchor)
+    anchor.attach()
+    expect(bars(in: first).isEmpty && bars(in: second).count == 1, "moving the anchor moves the bar")
+
+    // A drag that is still going when the bar is taken away.
+    var ended = false
+    let token = NotificationCenter.default.addObserver(forName: NSScrollView.didEndLiveScrollNotification,
+                                                       object: second, queue: nil) { _ in ended = true }
+    defer { NotificationCenter.default.removeObserver(token) }
+    if let bar = bars(in: second).first {
+        let thumb = container.convert(NSPoint(x: bar.bounds.maxX - 6, y: 20), from: bar)
+        let down = NSEvent.mouseEvent(with: .leftMouseDown, location: thumb, modifierFlags: [], timestamp: 1,
+                                      windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                      clickCount: 1, pressure: 1)
+        if let down { bar.mouseDown(with: down) }
+    }
+    anchor.detach()
+    expect(ended, "taking the bar away mid-drag ends the live scroll")
+    expect(bars(in: second).isEmpty, "and the bar is gone")
+    anchor.attach()
+    expect(bars(in: second).isEmpty, "a dismantled anchor never puts a bar back")
+}

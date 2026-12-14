@@ -27,13 +27,21 @@ struct PageScrollBar: NSViewRepresentable {
         var pages: PDFPages?
         var scale: CGFloat = 1 { didSet { bar?.update() } }
         private var bar: PageScrollBarView?
+        /// Set once SwiftUI has dismantled this view, so a late layout can't put a bar back.
+        private var stopped = false
 
+        override func viewDidMoveToSuperview() { super.viewDidMoveToSuperview(); attach() }
         override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); attach() }
         override func layout() { super.layout(); attach() }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+        /// Puts the bar on the scroll view this view is in, moving it if that is a different one now.
         func attach() {
-            guard bar == nil, window != nil, let scrollView = enclosingScrollView else { return }
+            let scrollView = stopped || window == nil ? nil : enclosingScrollView
+            guard bar == nil ? scrollView != nil : bar?.scrollView !== scrollView else { return }
+            bar?.stop()
+            bar = nil
+            guard let scrollView else { return }
             let bar = PageScrollBarView(scrollView: scrollView)
             bar.pageLabel = { [weak self] progress in self?.pageLabel(progress: progress) }
             scrollView.addSubview(bar, positioned: .above, relativeTo: nil)
@@ -41,6 +49,7 @@ struct PageScrollBar: NSViewRepresentable {
         }
 
         func detach() {
+            stopped = true
             bar?.stop()
             bar = nil
         }
@@ -76,9 +85,7 @@ final class PageScrollBarView: NSView {
 
     init(scrollView: NSScrollView) {
         self.scrollView = scrollView
-        super.init(frame: NSRect(x: scrollView.bounds.width - Self.width, y: 0,
-                                 width: Self.width, height: scrollView.bounds.height))
-        autoresizingMask = [.minXMargin, .height]
+        super.init(frame: .zero)
         wantsLayer = true
         bubble.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
         bubble.textColor = .white
@@ -110,6 +117,7 @@ final class PageScrollBarView: NSView {
     override var isFlipped: Bool { true }
 
     func stop() {
+        finishDrag()
         NotificationCenter.default.removeObserver(self)
         bubble.removeFromSuperview()
         removeFromSuperview()
@@ -125,7 +133,11 @@ final class PageScrollBarView: NSView {
 
     /// Reads where the scroll view is and redraws the thumb there.
     func update() {
-        guard let clip = scrollView?.contentView, let document = clip.documentView else { return }
+        guard let scrollView, let document = scrollView.contentView.documentView else { return }
+        let clip = scrollView.contentView
+        // Beside the clip view only, so a horizontal scroller below it keeps its own track.
+        let edge = NSRect(x: clip.frame.maxX - Self.width, y: clip.frame.minY, width: Self.width, height: clip.frame.height)
+        if frame != edge { frame = edge }
         let range = document.bounds.height - clip.bounds.height
         scrollable = range > 1
         proportion = scrollable ? clip.bounds.height / document.bounds.height : 1
@@ -216,7 +228,10 @@ final class PageScrollBarView: NSView {
         needsDisplay = true
     }
 
-    override func mouseUp(with event: NSEvent) {
+    override func mouseUp(with event: NSEvent) { finishDrag() }
+
+    /// Ends a drag: on mouse up, or when the bar goes away in the middle of one.
+    private func finishDrag() {
         guard dragOffset != nil else { return }
         dragOffset = nil
         bubble.isHidden = true
