@@ -38,7 +38,7 @@ struct PageScrollBar: NSViewRepresentable {
         /// Puts the bar on the scroll view this view is in, moving it if that is a different one now.
         func attach() {
             let scrollView = stopped || window == nil ? nil : enclosingScrollView
-            guard bar == nil ? scrollView != nil : bar?.scrollView !== scrollView else { return }
+            guard bar == nil ? scrollView != nil : bar?.scrollView !== scrollView else { bar?.update(); return }
             bar?.stop()
             bar = nil
             guard let scrollView else { return }
@@ -135,8 +135,20 @@ final class PageScrollBarView: NSView {
     func update() {
         guard let scrollView, let document = scrollView.contentView.documentView else { return }
         let clip = scrollView.contentView
-        // Beside the clip view only, so a horizontal scroller below it keeps its own track.
-        let edge = NSRect(x: clip.frame.maxX - Self.width, y: clip.frame.minY, width: Self.width, height: clip.frame.height)
+        // Beside the clip view only, and clear of a horizontal scroller (below it, or laid over its bottom),
+        // so that scroller keeps its own track.
+        var edge = NSRect(x: clip.frame.maxX - Self.width, y: clip.frame.minY, width: Self.width, height: clip.frame.height)
+        if let scroller = scrollView.horizontalScroller, scrollView.hasHorizontalScroller, !scroller.isHidden {
+            let overlap = edge.intersection(scroller.frame)
+            if !overlap.isNull, overlap.height > 0 {
+                if scroller.frame.midY > edge.midY {
+                    edge.size.height -= overlap.height
+                } else {
+                    edge.origin.y += overlap.height
+                    edge.size.height -= overlap.height
+                }
+            }
+        }
         if frame != edge { frame = edge }
         let range = document.bounds.height - clip.bounds.height
         scrollable = range > 1

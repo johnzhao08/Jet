@@ -118,6 +118,22 @@ func checkPageScrollBarEdges() {
                "it stays beside the clip view, out of the horizontal scroller's track")
     }
 
+    // Overlay scrollers lie over the clip view's bottom; the bar still stops above the horizontal one.
+    let overlay = makeScrollView(x: 0)
+    overlay.scrollerStyle = .overlay
+    overlay.tile()
+    let overlayAnchor = PageScrollBar.Anchor(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+    overlay.documentView?.addSubview(overlayAnchor)
+    overlayAnchor.attach()
+    if let bar = bars(in: overlay).first, let scroller = overlay.horizontalScroller {
+        expect(bar.frame.intersection(scroller.frame).height <= 0.5 && bar.frame.height > 200,
+               "with overlay scrollers it stays clear of the horizontal scroller")
+    } else {
+        expect(false, "the overlay scroll view has a bar and a horizontal scroller")
+    }
+    overlayAnchor.detach()
+    overlay.removeFromSuperview()
+
     second.documentView?.addSubview(anchor)
     anchor.attach()
     expect(bars(in: first).isEmpty && bars(in: second).count == 1, "moving the anchor moves the bar")
