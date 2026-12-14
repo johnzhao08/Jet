@@ -18,6 +18,10 @@ struct EraserTrace {
     /// Jumps that started a new run, in screen points: from, to, and the time between them (seconds).
     private(set) var jumps: [(from: CGPoint, to: CGPoint, seconds: TimeInterval)] = []
     private var lastTime: TimeInterval?
+    private var firstTime: TimeInterval?
+    /// How many samples were added, and the time from the first to the last (seconds).
+    private(set) var sampleCount = 0
+    var duration: TimeInterval { (lastTime ?? 0) - (firstTime ?? lastTime ?? 0) }
 
     /// A jump this far on the screen, this fast, is not the hand (a quick flick is a few thousand points a second).
     static let jumpDistance: CGFloat = 60
@@ -30,6 +34,8 @@ struct EraserTrace {
     mutating func add(page: CGPoint, screen: CGPoint, at time: TimeInterval) {
         guard page.x.isFinite, page.y.isFinite, screen.x.isFinite, screen.y.isFinite else { return }
         defer { lastTime = time }
+        sampleCount += 1
+        if firstTime == nil { firstTime = time }
         if let last = runs.last, let lastTime {
             let distance = hypot(screen.x - last.screenLast.x, screen.y - last.screenLast.y)
             let seconds = max(time - lastTime, 0.0001)
@@ -221,40 +227,4 @@ enum EraserGuard {
             hasMask = stroke.mask != nil
         }
     }
-
-    // MARK: Log
-
-    /// Notes of stray erasing, kept on this device (outside the vault, so never synced), to find out what makes
-    /// PencilKit do it. Newest last; trimmed to the last ~150 KB.
-    static var logURL: URL {
-        let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return folder.appendingPathComponent("eraser-log.txt")
-    }
-
-    private static let logQueue = DispatchQueue(label: "Jet.EraserGuard.log", qos: .utility)
-
-    /// Appends a line to the log off the main thread.
-    static func log(_ line: String) {
-        let stamped = ISO8601DateFormatter().string(from: Date()) + " " + line + "\n"
-        let url = logURL
-        logQueue.async {
-            let fm = FileManager.default
-            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: nil) }
-            guard let handle = try? FileHandle(forWritingTo: url) else { return }
-            _ = try? handle.seekToEnd()
-            try? handle.write(contentsOf: Data(stamped.utf8))
-            let size = (try? handle.offset()) ?? 0
-            try? handle.close()
-            if size > 200_000, let text = try? String(contentsOf: url, encoding: .utf8) {
-                try? String(text.suffix(150_000)).write(to: url, atomically: true, encoding: .utf8)
-            }
-        }
-    }
-
-    static func describe(_ rect: CGRect) -> String {
-        rect.isNull ? "none" : String(format: "(%.0f,%.0f %.0fx%.0f)", rect.minX, rect.minY, rect.width, rect.height)
-    }
-
-    static func describe(_ point: CGPoint) -> String { String(format: "(%.0f,%.0f)", point.x, point.y) }
 }

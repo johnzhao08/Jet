@@ -12,6 +12,9 @@ public struct JetApp: App {
     @State private var model = AppModel()
 
     public init() {
+        #if os(iOS)
+        DiagnosticLog.moveOldEraserLog()
+        #endif
         #if os(macOS)
         let info = Bundle.main.infoDictionary ?? [:]
         if info["JetUpdaterEnabled"] as? String == "YES",
