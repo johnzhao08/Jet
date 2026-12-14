@@ -605,6 +605,7 @@ do {
 
 checkInkText(work: work, gitHTTP: gitHTTP)
 checkInkHand(work: work)
+checkEraserGuard()
 MainActor.assumeIsolated { checkPageScrollBar(); checkPageScrollBarEdges() }
 
 print("13. PDFs and other files")
