@@ -1554,6 +1554,9 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         guard let stroke = eraserStroke, stroke.ended else { return }
         let undoing = canvas.undoManager.map { $0.isUndoing || $0.isRedoing } ?? false
         guard !undoing, mode == .draw, !fingersDraw, (canvas.tool as? PKEraserTool)?.eraserType == .vector else {
+            // Not judged, but noted: stray erasing seems to follow a quick switch between pen and eraser, and a
+            // late report after the switch would otherwise pass unseen.
+            if !undoing { logUnjudgedErasing(stroke, at: trigger) }
             eraserStroke = nil
             return
         }
@@ -1595,6 +1598,25 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         model.drawingChanged(verdict.repaired)
         updateContentSize()
         updateAccessibilityValue()
+    }
+
+    /// Notes strokes that went missing after an eraser stroke was last judged, once the tool is no longer the
+    /// object eraser: how many, where, and how many the Pencil's path never came near. Changes nothing.
+    private func logUnjudgedErasing(_ stroke: EraserStroke, at trigger: String) {
+        let last = stroke.judged ?? stroke.before
+        let drawing = canvas.drawing
+        let kept = Set(drawing.strokes.map(EraserGuard.StrokeKey.init))
+        let gone = last.strokes.filter { !kept.contains(EraserGuard.StrokeKey($0)) }
+        guard !gone.isEmpty else { return }
+        let index = EraserPathIndex(stroke.trace.path)
+        let far = gone.filter { !EraserGuard.touched($0, by: index) }
+        let area = gone.reduce(CGRect.null) { $0.union($1.renderBounds) }
+        let tool = canvas.tool is PKInkingTool ? "pen" : canvas.tool is PKLassoTool ? "lasso"
+            : canvas.tool is PKEraserTool ? "pixel eraser" : String(describing: type(of: canvas.tool))
+        DiagnosticLog.eraser.write("not judged (tool now \(tool), mode \(mode), fingers draw \(fingersDraw)) at "
+            + "\(trigger): \(gone.count) stroke(s) gone since last judged, \(far.count) never near the Pencil, at "
+            + DiagnosticLog.describe(area) + "; pencil " + DiagnosticLog.describe(stroke.trace.bounds)
+            + " in \(stroke.trace.runCount) run(s); \(last.strokes.count) -> \(drawing.strokes.count) strokes")
     }
 
     // MARK: Scroll log
