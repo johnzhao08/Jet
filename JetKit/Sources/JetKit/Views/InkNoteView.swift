@@ -512,8 +512,12 @@ struct InkPagesView: View {
                 #if os(macOS)
                 .modifier(PictureDropTarget(session: session, place: place, origin: .zero, scale: scale,
                                             bounds: { _ in CGRect(x: 0, y: 0, width: pageWidth, height: .infinity) }))
+                .background { PageScrollBar() }
                 #endif
             }
+            #if os(macOS)
+            .scrollIndicators(.never, axes: .vertical)
+            #endif
             .onAppear { if geometry.size.width > 0 { zoomModel?.viewFits(fit) } }
             .onChange(of: fit) { _, fit in zoomModel?.viewFits(fit) }
         }
@@ -701,11 +705,15 @@ struct PDFPagesView: View {
                 #endif
                 #if os(macOS)
                 .background { if let scrollMemory { PDFScrollRestorer(memory: scrollMemory, scale: scale, contentHeight: pages.height * scale) } }
+                .background { PageScrollBar(pages: pages, scale: scale) }
                 #endif
                 .padding(.vertical, PDFPages.gap * scale)
                 .padding(.horizontal, 16)
                 .frame(minWidth: geometry.size.width)
             }
+            #if os(macOS)
+            .scrollIndicators(.never, axes: .vertical)
+            #endif
             .accessibilityIdentifier("pdf-scroll-area")
             .background(Color.gray.opacity(0.18))
             .onAppear { if geometry.size.width > 0 { zoomModel?.viewFits(fit) } }
