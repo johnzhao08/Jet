@@ -1,0 +1,77 @@
+import Foundation
+import AppKit
+import SwiftUI
+@testable import JetKit
+
+// The Mac's page scroll bar: it finds the SwiftUI scroll view it sits in, shows without scrolling first,
+// takes the pointer only on its thumb, and dragging the thumb scrolls the page. Real NSEvents go through a
+// real off-screen window, as in InkHandChecks. Uses `expect` from main.swift.
+
+@MainActor
+private func allViews(in view: NSView) -> [NSView] { [view] + view.subviews.flatMap { allViews(in: $0) } }
+
+@MainActor
+func checkPageScrollBar() {
+    print("12i. Mac pages and PDFs have a scroll bar that always shows and can be dragged")
+    _ = NSApplication.shared
+    let size = NSSize(width: 400, height: 300)
+    let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless],
+                          backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    let content = ScrollView(.vertical) {
+        Color.white.frame(width: 400, height: 3000)
+            .background { PageScrollBar() }
+    }
+    .scrollIndicators(.never, axes: .vertical)
+    let host = NSHostingView(rootView: content)
+    host.frame = NSRect(origin: .zero, size: size)
+    window.contentView = host
+    window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+    window.orderFrontRegardless()
+    for _ in 0..<5 {
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+
+    let bar = allViews(in: host).compactMap { $0 as? PageScrollBarView }.first
+    expect(bar != nil, "the bar is put on the scroll view")
+    guard let bar, let scrollView = bar.scrollView else { return }
+    expect(!bar.isHidden && bar.window != nil, "it shows before any scrolling")
+    let barFrame = scrollView.convert(bar.bounds, from: bar)
+    expect(abs(barFrame.maxX - scrollView.bounds.maxX) < 1 && barFrame.height > size.height - 2,
+           "it runs down the right edge")
+
+    func top() -> CGFloat { PageScrollBarView.top(of: scrollView.contentView) }
+    func windowPoint(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: x, y: size.height - y) }
+    var clock: TimeInterval = 1000
+    func send(_ type: NSEvent.EventType, _ point: NSPoint) {
+        clock += 0.01
+        guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: clock,
+                                             windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                             clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)
+        else { return }
+        window.sendEvent(event)
+    }
+
+    expect(top() < 1, "the page starts at the top")
+    let thumb = windowPoint(size.width - 6, 20)
+    expect(host.hitTest(windowPoint(size.width - 6, 200)) !== bar, "the edge below the thumb stays the page's")
+    expect(host.hitTest(thumb) === bar, "the thumb takes the pointer")
+
+    send(.leftMouseDown, thumb)
+    for step in 1...10 { send(.leftMouseDragged, windowPoint(size.width - 6, 20 + CGFloat(step) * 10)) }
+    let midway = top()
+    expect(midway > 100, "dragging the thumb down scrolls the page down (now \(Int(midway)))")
+    for step in 1...10 { send(.leftMouseDragged, windowPoint(size.width - 6, 120 + CGFloat(step) * 30)) }
+    send(.leftMouseUp, windowPoint(size.width - 6, 420))
+    let range = (scrollView.documentView?.bounds.height ?? 0) - scrollView.contentView.bounds.height
+    expect(abs(top() - range) < 1, "dragging it to the bottom reaches the end of the page")
+
+    // Scrolling the page some other way moves the thumb.
+    let clip = scrollView.contentView
+    let document = clip.documentView!
+    clip.scroll(to: NSPoint(x: 0, y: document.isFlipped ? 0 : document.bounds.height - clip.bounds.height))
+    scrollView.reflectScrolledClipView(clip)
+    expect(host.hitTest(thumb) === bar, "scrolling back to the top brings the thumb back up")
+}
