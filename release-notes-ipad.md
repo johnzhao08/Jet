@@ -1,5 +1,4 @@
-Jet 1.0 (22) for iPad
+Jet 1.0 (23) for iPad
 
-- Fixes older writing disappearing, like a bracket or a few letters at the start of lines. With the eraser on the glass, a scrolling page slid under it and erased a line straight down the note. Erasing now does nothing while the page is scrolling, and touching the Pencil down stops a gliding page.
-- Fixes the three-finger double tap only sometimes redoing. iPadOS's own Undo bar no longer appears over the page or undoes at the same time.
-- Two- and three-finger taps now also undo and redo typing on a page, without closing the text box.
+- Fixes the eraser sometimes wiping a narrow vertical stripe of writing it never touched. When you lift the Pencil, any stroke the eraser removed that the Pencil never came near is put back. Strokes you really erased stay erased.
+- Each time this happens, Jet writes a short note to a log on the iPad (not in your notes, never synced) so the cause can be found.
