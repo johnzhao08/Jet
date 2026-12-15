@@ -12,15 +12,16 @@ enum DiagnosticLog: String {
     case scroll = "scroll-log.txt"
 
     /// iPad vaults are folders in Documents too, so logs only go in a folder Jet made: it holds a hidden marker
-    /// file, checked before every write. A vault or other folder named "Jet Logs" is left alone and the next
-    /// name is used; one Jet made also keeps a vault from being created with its name.
+    /// file, checked before every write, and no vault Jet knows has its name (a vault whose folder went missing
+    /// keeps its name too). Otherwise the next name is used; a folder Jet made also keeps a vault from being
+    /// created with its name.
     private static let markerName = ".jet-diagnostic-logs"
     /// The folder last written to. Only touched on `queue`.
     private static var chosen: URL?
 
     /// The folder to write in now (on `queue`): the last one while it is still Jet's, else a fresh choice.
     private static func currentFolder() -> URL {
-        if let chosen, isOurs(chosen) { return chosen }
+        if let chosen, isOurs(chosen), !vaultNames().contains(chosen.lastPathComponent.lowercased()) { return chosen }
         let folder = chooseFolder()
         chosen = folder
         return folder
@@ -37,14 +38,14 @@ enum DiagnosticLog: String {
         let names = ["Jet Logs"]
         #endif
         try? fm.createDirectory(at: base, withIntermediateDirectories: true)
-        for name in names {
+        let vaults = vaultNames()
+        for name in names where !vaults.contains(name.lowercased()) {
             let candidate = base.appendingPathComponent(name, isDirectory: true)
             if isOurs(candidate) { return candidate }
             // Only a folder this call makes: creating it fails if a folder of that name appeared meanwhile.
-            if (try? fm.createDirectory(at: candidate, withIntermediateDirectories: false)) != nil {
-                markOurs(candidate)
-                return candidate
-            }
+            guard (try? fm.createDirectory(at: candidate, withIntermediateDirectories: false)) != nil else { continue }
+            if markOurs(candidate) { return candidate }
+            try? fm.removeItem(at: candidate)
         }
         // Out of sight, but never in anyone's way.
         let fallback = support.appendingPathComponent("Jet Diagnostic Logs", isDirectory: true)
@@ -53,11 +54,19 @@ enum DiagnosticLog: String {
         return fallback
     }
 
+    /// The folder names of the vaults Jet knows, lowercased.
+    private static func vaultNames() -> Set<String> {
+        guard let data = UserDefaults.standard.data(forKey: AppModel.vaultsKey),
+              let vaults = try? JSONDecoder().decode([VaultRef].self, from: data) else { return [] }
+        return Set(vaults.map { URL(fileURLWithPath: $0.location).lastPathComponent.lowercased() })
+    }
+
     private static func isOurs(_ folder: URL) -> Bool {
         FileManager.default.fileExists(atPath: folder.appendingPathComponent(markerName).path)
     }
 
-    private static func markOurs(_ folder: URL) {
+    @discardableResult
+    private static func markOurs(_ folder: URL) -> Bool {
         FileManager.default.createFile(atPath: folder.appendingPathComponent(markerName).path,
                                        contents: Data("Jet's diagnostic logs. Safe to delete.\n".utf8))
     }
