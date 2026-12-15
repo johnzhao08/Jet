@@ -11,16 +11,41 @@ enum DiagnosticLog: String {
     /// Finger drags on a page that didn't scroll it, and when scrolling worked again.
     case scroll = "scroll-log.txt"
 
-    static var folder: URL {
+    /// The folder the logs go in, chosen once per launch (on first use, which `prepare` makes early).
+    /// iPad vaults are folders in Documents too, so a folder is only used if Jet made it: it holds a hidden
+    /// marker file. A vault or other folder already named "Jet Logs" is left alone and the next name is used.
+    /// Once made, the folder also keeps a vault from being created with its name.
+    static let folder: URL = chooseFolder()
+
+    private static let markerName = ".jet-diagnostic-logs"
+
+    private static func chooseFolder() -> URL {
+        let fm = FileManager.default
+        let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         #if os(iOS)
-        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let base = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let names = ["Jet Logs", "Jet Diagnostic Logs"]
         #else
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let base = support
+        let names = ["Jet Logs"]
         #endif
-        return base.appendingPathComponent("Jet Logs", isDirectory: true)
+        for name in names {
+            let candidate = base.appendingPathComponent(name, isDirectory: true)
+            if fm.fileExists(atPath: candidate.appendingPathComponent(markerName).path) { return candidate }
+            if !fm.fileExists(atPath: candidate.path), makeFolder(candidate) { return candidate }
+        }
+        // Out of sight, but never in anyone's way.
+        return support.appendingPathComponent("Jet Diagnostic Logs", isDirectory: true)
     }
 
-    var url: URL { Self.folder.appendingPathComponent(rawValue) }
+    /// Makes a log folder with its marker. False if either couldn't be made.
+    @discardableResult
+    private static func makeFolder(_ url: URL) -> Bool {
+        let fm = FileManager.default
+        guard (try? fm.createDirectory(at: url, withIntermediateDirectories: true)) != nil else { return false }
+        return fm.createFile(atPath: url.appendingPathComponent(markerName).path,
+                             contents: Data("Jet's diagnostic logs. Safe to delete.\n".utf8))
+    }
 
     private static let queue = DispatchQueue(label: "Jet.DiagnosticLog", qos: .utility)
     /// The logs written to in this launch. Only touched on `queue`.
@@ -29,20 +54,21 @@ enum DiagnosticLog: String {
     /// Appends a line, stamped with the time, off the main thread.
     func write(_ line: String) {
         let stamped = ISO8601DateFormatter().string(from: Date()) + " " + line + "\n"
-        let url = url, name = rawValue
+        let name = rawValue
         Self.queue.async {
             var text = stamped
             if !Self.started.contains(name) {
                 Self.started.insert(name)
                 text = "— " + Self.systemDescription + "\n" + text
             }
-            Self.append(text, to: url)
+            Self.append(text, to: Self.folder.appendingPathComponent(name))
         }
     }
 
     private static func append(_ text: String, to url: URL) {
         let fm = FileManager.default
-        try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Deleted in Files while Jet was open: made again, marker and all.
+        if !fm.fileExists(atPath: folder.path) { makeFolder(folder) }
         if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: nil) }
         guard let handle = try? FileHandle(forWritingTo: url) else { return }
         _ = try? handle.seekToEnd()
@@ -67,17 +93,19 @@ enum DiagnosticLog: String {
         return "Jet \(version) (\(build)) on \(machine), \(ProcessInfo.processInfo.operatingSystemVersionString)"
     }
 
-    /// Build 23 kept the eraser log in Application Support, which nothing outside the app can reach. Moves it
-    /// here so its notes can be read; kept beside a newer log rather than over it.
-    static func moveOldEraserLog() {
+    /// Sets up the log folder at launch, so it's there to find in Files and its name is taken. Build 23 kept
+    /// the eraser log in Application Support, which nothing outside the app can reach: it is moved into the
+    /// folder so its notes can be read, beside a newer log rather than over it.
+    static func prepare() {
         queue.async {
             let fm = FileManager.default
+            let folder = folder
             let old = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("eraser-log.txt")
             guard fm.fileExists(atPath: old.path) else { return }
-            try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
-            let target = fm.fileExists(atPath: DiagnosticLog.eraser.url.path)
-                ? folder.appendingPathComponent("eraser-log-build-23.txt") : DiagnosticLog.eraser.url
+            let current = folder.appendingPathComponent(DiagnosticLog.eraser.rawValue)
+            let target = fm.fileExists(atPath: current.path)
+                ? folder.appendingPathComponent("eraser-log-build-23.txt") : current
             if fm.fileExists(atPath: target.path) { return }
             try? fm.moveItem(at: old, to: target)
         }

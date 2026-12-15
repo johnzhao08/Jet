@@ -13,7 +13,7 @@ public struct JetApp: App {
 
     public init() {
         #if os(iOS)
-        DiagnosticLog.moveOldEraserLog()
+        DiagnosticLog.prepare()
         #endif
         #if os(macOS)
         let info = Bundle.main.infoDictionary ?? [:]
