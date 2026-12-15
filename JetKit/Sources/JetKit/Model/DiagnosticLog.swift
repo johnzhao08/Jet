@@ -11,13 +11,20 @@ enum DiagnosticLog: String {
     /// Finger drags on a page that didn't scroll it, and when scrolling worked again.
     case scroll = "scroll-log.txt"
 
-    /// The folder the logs go in, chosen once per launch (on first use, which `prepare` makes early).
-    /// iPad vaults are folders in Documents too, so a folder is only used if Jet made it: it holds a hidden
-    /// marker file. A vault or other folder already named "Jet Logs" is left alone and the next name is used.
-    /// Once made, the folder also keeps a vault from being created with its name.
-    static let folder: URL = chooseFolder()
-
+    /// iPad vaults are folders in Documents too, so logs only go in a folder Jet made: it holds a hidden marker
+    /// file, checked before every write. A vault or other folder named "Jet Logs" is left alone and the next
+    /// name is used; one Jet made also keeps a vault from being created with its name.
     private static let markerName = ".jet-diagnostic-logs"
+    /// The folder last written to. Only touched on `queue`.
+    private static var chosen: URL?
+
+    /// The folder to write in now (on `queue`): the last one while it is still Jet's, else a fresh choice.
+    private static func currentFolder() -> URL {
+        if let chosen, isOurs(chosen) { return chosen }
+        let folder = chooseFolder()
+        chosen = folder
+        return folder
+    }
 
     private static func chooseFolder() -> URL {
         let fm = FileManager.default
@@ -29,22 +36,30 @@ enum DiagnosticLog: String {
         let base = support
         let names = ["Jet Logs"]
         #endif
+        try? fm.createDirectory(at: base, withIntermediateDirectories: true)
         for name in names {
             let candidate = base.appendingPathComponent(name, isDirectory: true)
-            if fm.fileExists(atPath: candidate.appendingPathComponent(markerName).path) { return candidate }
-            if !fm.fileExists(atPath: candidate.path), makeFolder(candidate) { return candidate }
+            if isOurs(candidate) { return candidate }
+            // Only a folder this call makes: creating it fails if a folder of that name appeared meanwhile.
+            if (try? fm.createDirectory(at: candidate, withIntermediateDirectories: false)) != nil {
+                markOurs(candidate)
+                return candidate
+            }
         }
         // Out of sight, but never in anyone's way.
-        return support.appendingPathComponent("Jet Diagnostic Logs", isDirectory: true)
+        let fallback = support.appendingPathComponent("Jet Diagnostic Logs", isDirectory: true)
+        try? fm.createDirectory(at: fallback, withIntermediateDirectories: true)
+        if !isOurs(fallback) { markOurs(fallback) }
+        return fallback
     }
 
-    /// Makes a log folder with its marker. False if either couldn't be made.
-    @discardableResult
-    private static func makeFolder(_ url: URL) -> Bool {
-        let fm = FileManager.default
-        guard (try? fm.createDirectory(at: url, withIntermediateDirectories: true)) != nil else { return false }
-        return fm.createFile(atPath: url.appendingPathComponent(markerName).path,
-                             contents: Data("Jet's diagnostic logs. Safe to delete.\n".utf8))
+    private static func isOurs(_ folder: URL) -> Bool {
+        FileManager.default.fileExists(atPath: folder.appendingPathComponent(markerName).path)
+    }
+
+    private static func markOurs(_ folder: URL) {
+        FileManager.default.createFile(atPath: folder.appendingPathComponent(markerName).path,
+                                       contents: Data("Jet's diagnostic logs. Safe to delete.\n".utf8))
     }
 
     private static let queue = DispatchQueue(label: "Jet.DiagnosticLog", qos: .utility)
@@ -61,14 +76,12 @@ enum DiagnosticLog: String {
                 Self.started.insert(name)
                 text = "— " + Self.systemDescription + "\n" + text
             }
-            Self.append(text, to: Self.folder.appendingPathComponent(name))
+            Self.append(text, to: Self.currentFolder().appendingPathComponent(name))
         }
     }
 
     private static func append(_ text: String, to url: URL) {
         let fm = FileManager.default
-        // Deleted in Files while Jet was open: made again, marker and all.
-        if !fm.fileExists(atPath: folder.path) { makeFolder(folder) }
         if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: nil) }
         guard let handle = try? FileHandle(forWritingTo: url) else { return }
         _ = try? handle.seekToEnd()
@@ -99,7 +112,7 @@ enum DiagnosticLog: String {
     static func prepare() {
         queue.async {
             let fm = FileManager.default
-            let folder = folder
+            let folder = currentFolder()
             let old = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent("eraser-log.txt")
             guard fm.fileExists(atPath: old.path) else { return }

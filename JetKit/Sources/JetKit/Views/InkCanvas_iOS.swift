@@ -1503,8 +1503,11 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         var others: [ObjectIdentifier: (page: CGPoint, radius: CGFloat)] = [:]
     }
     private var eraserStroke: EraserStroke?
-    /// The last eraser stroke once the Pencil lifted, kept only for the log (see `logErasingWithPen`).
-    private var lastEraserStroke: (stroke: EraserStroke, liftedAt: CFTimeInterval)?
+    /// The Pencil's path in the last eraser stroke, and when it lifted, kept only for the log (see
+    /// `logErasingWithPen`).
+    private var lastEraserStroke: (trace: EraserTrace, liftedAt: CFTimeInterval)?
+    /// How long after an eraser stroke a pen's change is checked stroke by stroke, not only by count.
+    private static let lateEraseWindow: CFTimeInterval = 3
     private var eraserStrokeCount = 0
     /// When erasing was last thrown away because the page moved, so the log notes it at most once a second.
     private var thrownAwayLoggedAt: CFTimeInterval = -.infinity
@@ -1539,7 +1542,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         }
         eraserStroke = stroke
         guard stroke.ended else { return }
-        lastEraserStroke = (stroke, CACurrentMediaTime())
+        lastEraserStroke = (stroke.trace, CACurrentMediaTime())
         // Judged once PencilKit has handled this lift too, and let go after a short wait for late reports.
         let id = stroke.id
         DispatchQueue.main.async { [weak self] in self?.judgeEraserStroke(at: "lift") }
@@ -1608,7 +1611,12 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     /// writing costs nothing. Changes nothing.
     private func logErasingWithPen(old: PKDrawing, new: PKDrawing) {
         let kept = Set(new.strokes.map(EraserGuard.StrokeKey.init))
-        let gone = old.strokes.filter { !kept.contains(EraserGuard.StrokeKey($0)) }
+        var gone = old.strokes.filter { !kept.contains(EraserGuard.StrokeKey($0)) }
+        // With as many strokes as before, the newest one may just have snapped to a shape: not counted.
+        if new.strokes.count == old.strokes.count, let newest = old.strokes.last,
+           !kept.contains(EraserGuard.StrokeKey(newest)) {
+            gone.removeLast()
+        }
         guard !gone.isEmpty else { return }
         let area = gone.reduce(CGRect.null) { $0.union($1.renderBounds) }
         let ink = (canvas.tool as? PKInkingTool)?.inkType.rawValue.split(separator: ".").last.map(String.init) ?? "pen"
@@ -1616,7 +1624,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             + "\(new.strokes.count) strokes) at " + DiagnosticLog.describe(area) + "; Pencil down now "
             + "\(pencilWatcher.isTouching), ink gesture " + Self.stateName(canvas.drawingGestureRecognizer.state)
         if let last = lastEraserStroke {
-            let trace = last.stroke.trace
+            let trace = last.trace
             let index = EraserPathIndex(trace.path)
             let far = gone.filter { !EraserGuard.touched($0, by: index) }.count
             line += "; last eraser stroke lifted " + Self.seconds(CACurrentMediaTime() - last.liftedAt)
@@ -1643,8 +1651,9 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         var drag: CGPoint?
         /// What things looked like then, if the page should have scrolled.
         var report: String?
-        /// Whether the page's scroll gesture was seen at work, and whether the page moved while it was.
-        var panning = false
+        /// The page's scroll and zoom when its scroll gesture was first seen at work with this finger, and
+        /// whether the page has moved from there since.
+        var panStart: (offset: CGPoint, zoom: CGFloat)?
         var scrolled = false
         /// Pinching, or the PDF scroll bar: such a touch says nothing about finger scrolling either way.
         var ignored = false
@@ -1673,7 +1682,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             guard var finger = fingerTouches[id] else { continue }
             finger.radius = max(finger.radius, touch.majorRadius)
             // What UIKit made of the moves so far: the watcher sees each move before the scroll view handles it.
-            notePanning(&finger)
+            notePanning(&finger, touch: touch)
             guard phase == .moved else {
                 fingerTouches[id] = nil
                 let cancelled = phase == .cancelled
@@ -1692,25 +1701,32 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         }
     }
 
-    /// Notes whether the page's own scroll gesture is moving the page, and whether a pinch or the PDF scroll
-    /// bar is at work (the page moving by itself, still gliding say, doesn't count as scrolling).
-    private func notePanning(_ finger: inout FingerTouch) {
+    /// Notes whether the page's own scroll gesture, holding this finger, moved the page, and whether a pinch or
+    /// the PDF scroll bar is at work. The page moving by itself (still gliding, say) doesn't count. `touch` is
+    /// nil once the finger has lifted: then a glide the gesture left behind counts.
+    private func notePanning(_ finger: inout FingerTouch, touch: UITouch?) {
         let working: [UIGestureRecognizer.State] = [.began, .changed]
         if let pinch = canvas.pinchGestureRecognizer, working.contains(pinch.state) { finger.ignored = true }
         if pdf != nil, working.contains(scrubber.pan.state) { finger.ignored = true }
-        // Ended too: a quick flick can start and finish the scroll gesture between two looks.
-        if (working + [.ended]).contains(canvas.panGestureRecognizer.state) { finger.panning = true }
+        let pan = canvas.panGestureRecognizer
+        // Ended too, while it still holds this finger: a quick flick can start and finish it between two looks.
+        if finger.panStart == nil, let touch, touch.gestureRecognizers?.contains(where: { $0 === pan }) == true,
+           (working + [.ended]).contains(pan.state) {
+            finger.panStart = (canvas.contentOffset, canvas.zoomScale)
+        }
+        guard let start = finger.panStart else { return }
         let offset = canvas.contentOffset
-        let moved = abs(offset.x - finger.offset.x) > 0.5 || abs(offset.y - finger.offset.y) > 0.5
-            || abs(canvas.zoomScale - finger.zoom) > 0.0001
-        if finger.panning, moved { finger.scrolled = true }
+        let moved = abs(offset.x - start.offset.x) > 0.5 || abs(offset.y - start.offset.y) > 0.5
+            || abs(canvas.zoomScale - start.zoom) > 0.0001
+        if moved || (touch == nil && canvas.isDecelerating) { finger.scrolled = true }
     }
 
     /// Once the finger has lifted: a long drag the page never scrolled with is noted (if it should have), and
-    /// one that scrolled ends a spell of not scrolling.
+    /// one that scrolled ends a spell of not scrolling. Not once the page has closed.
     private func judgeDrag(_ finger: FingerTouch, cancelled: Bool) {
+        guard view.window != nil else { return }
         var finger = finger
-        notePanning(&finger)
+        notePanning(&finger, touch: nil)
         guard finger.drag != nil, !finger.ignored else { return }
         if finger.scrolled {
             scrollWorked()
@@ -1990,9 +2006,14 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             canvasView.drawing = model.drawing
             return
         }
-        if !undoing, mode == .draw, canvasView.tool is PKInkingTool,
-           canvasView.drawing.strokes.count < model.drawing.strokes.count {
-            logErasingWithPen(old: model.drawing, new: canvasView.drawing)
+        // A pen never erases: strokes that vanish while one is selected are noted. Checked by count, and
+        // stroke by stroke shortly after an eraser stroke, when a late erase may come with a new stroke.
+        if !undoing, mode == .draw, canvasView.tool is PKInkingTool {
+            let old = model.drawing.strokes.count, new = canvasView.drawing.strokes.count
+            let afterEraser = lastEraserStroke.map { CACurrentMediaTime() - $0.liftedAt < Self.lateEraseWindow } ?? false
+            if new < old || (afterEraser && new == old) {
+                logErasingWithPen(old: model.drawing, new: canvasView.drawing)
+            }
         }
         // The object eraser sometimes takes a thin stripe of strokes the Pencil never came near, with the page
         // still: a late report of a finished eraser stroke is judged before it is kept (see `judgeEraserStroke`).
