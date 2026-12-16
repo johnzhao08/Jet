@@ -1296,7 +1296,10 @@ public final class VaultSession {
     func autoSyncDue(now: Date = Date()) -> Bool {
         guard autoSync, hasRemote, syncSetupError == nil, syncState != .syncing else { return false }
         let editsSettled = now.timeIntervalSince(lastLocalWrite) > 45
-        let stale = lastSync.map { now.timeIntervalSince($0) > 300 } ?? true
+        // The periodic pull waits for a pause in writing (up to 15 minutes): a sync scans and commits the
+        // vault and can reload the open note, which is no time to compete with the Pencil.
+        let writing = now.timeIntervalSince(lastLocalWrite) < 10
+        let stale = lastSync.map { now.timeIntervalSince($0) > (writing ? 900 : 300) } ?? true
         // While a recovery or a transient retry is waiting, its deadline decides everything: settled edits or
         // an old last sync must not start network and sign-in attempts before it.
         if !syncPaused, needsRetry || hasUnfinishedUpdate { return now >= retryAfter }
