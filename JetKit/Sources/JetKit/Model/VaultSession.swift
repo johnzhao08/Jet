@@ -364,7 +364,8 @@ public final class VaultSession {
         let generation = indexGeneration
         let root = root
         let paths = Self.flatten(tree).map(\.path)
-        indexTask = Task {
+        // Reading handwriting takes the CPU and the Neural Engine: below the Pencil's ink, never alongside it.
+        indexTask = Task(priority: .utility) {
             if delay > .zero { try? await Task.sleep(for: delay) }
             guard !Task.isCancelled else { return }
             let built = await indexStore.update(root: root, paths: paths)

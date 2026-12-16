@@ -417,6 +417,24 @@ do {
     try "other content".write(to: vault.appendingPathComponent("Projects/Tasks.md"), atomically: true, encoding: .utf8)
     expect(snapshot(store).0.search("#team", notes: files).isEmpty, "incremental indexing removes obsolete tags")
     expect(snapshot(VaultIndexFiles(root: vault)).0.search("other content", notes: files).count == 1, "a fresh index uses persisted text")
+    // Recognition is slow, so a save only reads again the page bands whose strokes changed.
+    let bandsBefore = VaultIndexFiles.bandsRecognized
+    try inkFile(strokes + [stroke(y: 1500, at: Date(timeIntervalSince1970: 7))])
+        .write(to: vault.appendingPathComponent("Handwriting.ink"))
+    let (grown, _) = snapshot(store)
+    expect(VaultIndexFiles.bandsRecognized - bandsBefore == 1, "writing on a second page reads only that page")
+    expect(grown.search("hello", notes: files).map(\.path) == ["Handwriting.ink"], "the first page's words are kept")
+    let bandsReopened = VaultIndexFiles.bandsRecognized
+    try inkFile(strokes + [stroke(y: 1500, at: Date(timeIntervalSince1970: 7)), stroke(y: 1520, at: Date(timeIntervalSince1970: 8))])
+        .write(to: vault.appendingPathComponent("Handwriting.ink"))
+    _ = snapshot(VaultIndexFiles(root: vault))
+    expect(VaultIndexFiles.bandsRecognized - bandsReopened == 1, "a fresh index reuses the saved pages too")
+    let band = [stroke(y: 1500, at: Date(timeIntervalSince1970: 7))]
+    expect(VaultIndexFiles.fingerprint(of: band, width: 1024) == VaultIndexFiles.fingerprint(of: band, width: 1024)
+           && VaultIndexFiles.fingerprint(of: band, width: 1024) != VaultIndexFiles.fingerprint(of: band, width: 1100)
+           && VaultIndexFiles.fingerprint(of: band, width: 1024)
+           != VaultIndexFiles.fingerprint(of: band + [stroke(y: 1510, at: Date(timeIntervalSince1970: 9))], width: 1024),
+           "a page's fingerprint follows its strokes and width")
     let ref = "[[Graph View#Intro|graph]] ![[Graph View.md]] [relative](Graph%20View.md#Intro) `[[Graph View]]`"
     try ref.write(to: vault.appendingPathComponent("Incoming.md"), atomically: true, encoding: .utf8)
     try VaultRelocation.move(root: vault, from: "Graph View.md", to: "Projects/Network.md")
