@@ -770,7 +770,9 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         } else if let defaults = scrollDefaults {
             scrollDefaults = nil
             scroll.allowedTouchTypes = defaults.touchTypes
-            scroll.minimumNumberOfTouches = defaults.minimumTouches
+            // Not the count saved on the way in: PencilKit may have changed it since (the picker showing or
+            // hiding, Draw with Finger). Its rule: two fingers scroll when one finger draws, otherwise one.
+            scroll.minimumNumberOfTouches = fingersDraw ? 2 : 1
         }
         #if targetEnvironment(simulator)
         canvas.panGestureRecognizer.minimumNumberOfTouches = inserting ? 2 : 1
@@ -2192,6 +2194,9 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     func toolPickerVisibilityDidChange(_ toolPicker: PKToolPicker) {
         updatePencilInteraction()
+        // PencilKit sets the scroll gesture's finger count again when the picker shows or hides; the Hand (or
+        // a read-only page) keeps its own once PencilKit is done.
+        if scrollDefaults != nil { DispatchQueue.main.async { self.applyModeState() } }
     }
 
     /// One handler at a time: Apple's picker while it's visible (tool switches and the squeeze palette),
