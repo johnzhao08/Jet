@@ -1022,12 +1022,6 @@ public final class VaultSession {
         claimRevision &+= 1
     }
 
-    /// Removes and returns the unprotected edit kept for a note.
-    public func takeUnprotected(_ relativePath: String) -> PendingEdit? {
-        guard let index = unprotectedEdits.firstIndex(where: { $0.relativePath == relativePath }) else { return nil }
-        return unprotectedEdits.remove(at: index)
-    }
-
     /// Recovery records an open editor or a kept edit already holds, which no other editor should offer.
     public var claimedRecordIDs: Set<UUID> {
         _ = claimRevision

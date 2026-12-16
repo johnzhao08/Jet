@@ -560,45 +560,6 @@ private struct InkTile: View {
     }
 }
 
-/// A handwritten note shown inline inside a Markdown note (`![[Sketch.ink]]`).
-struct InkEmbedView: View {
-    let url: URL
-    let root: URL
-    let version: Int
-    @Environment(\.colorScheme) private var colorScheme
-    @State private var image: PlatformImage?
-    @State private var aspect: CGFloat = 2
-
-    var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 10).fill(.quaternary.opacity(0.4))
-            if let image {
-                Image(platformImage: image).resizable().scaledToFit().padding(8)
-            } else {
-                Label("Empty handwritten note", systemImage: "pencil.tip").foregroundStyle(.secondary)
-            }
-        }
-        .aspectRatio(aspect, contentMode: .fit)
-        .frame(maxWidth: 640)
-        .task(id: "\(version)-\(colorScheme == .dark)") {
-            let data = (try? Data(contentsOf: url)) ?? Data()
-            let document = InkDocument.decode(data) ?? InkDocument()
-            let bounds = document.contentBounds
-            guard !bounds.isNull, bounds.width > 1, bounds.height > 1 else {
-                image = nil
-                return
-            }
-            let rect = bounds.insetBy(dx: -16, dy: -16)
-            aspect = rect.width / rect.height
-            // About 2x the 640pt display, never more than the bitmap budget.
-            let scale = InkRenderer.budgetedScale(for: rect.size, scale: min(2, 4096 / rect.width))
-            image = InkRenderer.compose(document.pkDrawing, images: document.images ?? [], texts: document.texts ?? [],
-                                        root: root, rect: rect, scale: scale, dark: colorScheme == .dark)
-                .map { InkRenderer.platformImage($0, scale: scale) }
-        }
-    }
-}
-
 /// A PDF with its annotations (the Mac): each page rendered with its ink, lazily, with the writing surface over it.
 struct PDFPagesView: View {
     let pages: PDFPages

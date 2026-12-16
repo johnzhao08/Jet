@@ -107,8 +107,7 @@ public enum InkTextLayout {
         }
     }
 
-    private static func attributed(_ text: String, color: CGColor, font: CTFont = InkTextLayout.font,
-                                   paragraph: CTParagraphStyle = InkTextLayout.paragraph) -> NSAttributedString {
+    private static func attributed(_ text: String, color: CGColor) -> NSAttributedString {
         NSAttributedString(string: text, attributes: [
             NSAttributedString.Key(kCTFontAttributeName as String): font,
             NSAttributedString.Key(kCTParagraphStyleAttributeName as String): paragraph,
@@ -135,21 +134,6 @@ public enum InkTextLayout {
         let lines = lineCount(attributed(text, color: CGColor(gray: 0, alpha: 1)), text: text, width: width,
                               lineHeight: InkText.lineHeight)
         return CGSize(width: width, height: lines * InkText.lineHeight)
-    }
-
-    /// The size, in page points, an editor showing `text` at `zoom` view points per page point needs.
-    /// Type doesn't scale exactly with zoom, so at some zooms the editor's font wraps a line sooner
-    /// than the page's does; this is never smaller than either, so the editor never cuts off a line.
-    public static func editorSize(_ text: String, width: CGFloat, zoom: CGFloat) -> CGSize {
-        let pageSize = size(text, width: width)
-        let zoom = max(zoom, 0.01)
-        guard !text.isEmpty, abs(zoom - 1) > 0.001 else { return pageSize }
-        let lineHeight = InkText.lineHeight * zoom
-        let zoomedFont = CTFontCreateCopyWithAttributes(font, InkText.fontSize * zoom, nil, nil)
-        let zoomed = attributed(text, color: CGColor(gray: 0, alpha: 1), font: zoomedFont,
-                                paragraph: paragraphStyle(lineHeight: lineHeight))
-        let lines = lineCount(zoomed, text: text, width: max(width, 1) * zoom, lineHeight: lineHeight)
-        return CGSize(width: pageSize.width, height: max(pageSize.height, lines * InkText.lineHeight))
     }
 
     /// Where each written line of `text` is, in page points: as wide as its letters (trailing spaces
