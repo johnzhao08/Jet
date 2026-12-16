@@ -1517,6 +1517,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     /// Follows the Pencil while an object eraser is selected on a page that takes ink.
     private func tracePencil(_ touches: Set<UITouch>, _ event: UIEvent?, _ phase: UITouch.Phase) {
         guard let touch = touches.first(where: { $0.type == .pencil }) else { return }
+        pencilSeenAt = max(pencilSeenAt, touch.timestamp)
         if phase == .began {
             // A new stroke: the last one is judged one final time and let go.
             judgeEraserStroke(at: "next Pencil touch")
@@ -1698,6 +1699,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private static let palmRadius: CGFloat = 25
     /// Drags written out in full per spell of not scrolling; later ones are only counted.
     private static let stuckLines = 20
+    /// When a Pencil touch on the page last began, moved or lifted (touch timestamps, system uptime).
+    private var pencilSeenAt: TimeInterval = -.infinity
 
     /// Notes finger drags that should have scrolled the page but didn't, and when scrolling works again.
     private func watchFingers(_ touches: Set<UITouch>, _ event: UIEvent?, _ phase: UITouch.Phase) {
@@ -1763,6 +1766,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             scrollWorked()
         } else if finger.panStart == nil, let report = finger.report {
             scrollFailed(report, cancelled: cancelled)
+            restartGestures()
         }
         // Otherwise the scroll gesture had the finger but no move was seen (it may have come before the first
         // look): unclear, so nothing is noted either way.
@@ -1800,6 +1804,35 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         let spell = stuck.drags > 1 ? " (not scrolling for " + Self.seconds(now - stuck.since) + ")" : ""
         DiagnosticLog.scroll.write("finger drag \(stuck.drags) didn't scroll" + (cancelled ? " (touch cancelled)" : "")
             + spell + ": " + report)
+    }
+
+    /// Starts the page's scroll, zoom and (with the Pencil away) ink gestures afresh, after a finger drag that
+    /// should have scrolled never reached the scroll gesture. Scrolling sometimes stayed dead until another note
+    /// was opened, which builds every gesture anew: one left finished or holding a touch iPadOS never ended
+    /// keeps the scroll gesture from starting. What each one was doing is logged, to find which.
+    private func restartGestures() {
+        // Not while the page moves or another finger holds it: scrolling works then, and would be cut short.
+        guard !pageIsMoving, !canvas.isDecelerating, !fingerTouches.values.contains(where: { $0.panStart != nil })
+        else { return }
+        let pencilAway = ProcessInfo.processInfo.systemUptime - pencilSeenAt > 2
+        var gestures: [(UIGestureRecognizer, String)] = [(canvas.panGestureRecognizer, "scroll")]
+        if let pinch = canvas.pinchGestureRecognizer { gestures.append((pinch, "zoom")) }
+        // Ink held by a Pencil that is writing (or resting) is left alone: cutting it short would lose the stroke.
+        if pencilAway { gestures.append((canvas.drawingGestureRecognizer, "ink")) }
+        var restarted: [String] = []
+        for (gesture, name) in gestures where gesture.isEnabled {
+            restarted.append(name + " " + Self.stateName(gesture.state) + " holding \(gesture.numberOfTouches)")
+            gesture.isEnabled = false
+            gesture.isEnabled = true
+        }
+        if !canvas.isScrollEnabled {
+            restarted.append("scroll view was off")
+            canvas.isScrollEnabled = true
+        }
+        applyModeState()
+        guard (scrollStuck?.drags ?? 0) <= Self.stuckLines else { return }
+        DiagnosticLog.scroll.write("restarted the page's gestures: " + restarted.joined(separator: ", ")
+            + (pencilAway ? "" : "; ink left alone, the Pencil was down within 2s"))
     }
 
     private func scrollWorked() {
