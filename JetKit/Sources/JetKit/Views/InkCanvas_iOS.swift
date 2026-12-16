@@ -546,6 +546,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         pageHeight = 0
         updateContentSize()
         applyModeState()
+        updateAccessibilityValue()
     }
 
     /// The note was replaced from disk (a sync). Undo steps and gestures under way hold the page as it
@@ -1041,6 +1042,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         model.textsChanged(state.texts)
         refreshTexts()
         setImages(state.images)
+        updateAccessibilityValue()
     }
 
     private func setImages(_ newImages: [InkImage]) {
