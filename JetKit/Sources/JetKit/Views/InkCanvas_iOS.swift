@@ -2076,7 +2076,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         updateSpaceGuide()
         updatePaper()
         updateImageOverlay()
-        updateAccessibilityValue()
+        updateAccessibilityValue(drawingChanged: false)
         updateScrubber()
     }
 
@@ -2138,9 +2138,17 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         scrollMemory.save(max(0, canvas.contentOffset.y + canvas.adjustedContentInset.top) / max(canvas.zoomScale, 0.01))
     }
 
+    /// The stroke count in the accessibility value, and when it was counted: reading `canvas.drawing` copies the
+    /// whole drawing, so scrolling recounts at most twice a second (a drawing change always does).
+    private var countedStrokes = (count: 0, at: -CFTimeInterval.infinity)
+
     /// How much is written and where the page is scrolled to, e.g. "3 strokes, scroll y 120".
-    private func updateAccessibilityValue() {
-        let count = canvas.drawing.strokes.count
+    private func updateAccessibilityValue(drawingChanged: Bool = true) {
+        let now = CACurrentMediaTime()
+        if drawingChanged || now - countedStrokes.at > 0.5 {
+            countedStrokes = (canvas.drawing.strokes.count, now)
+        }
+        let count = countedStrokes.count
         canvas.accessibilityValue = (count == 1 ? "1 stroke" : "\(count) strokes")
             + ", scroll y \(Int(canvas.contentOffset.y.rounded()))"
             + ", zoom \(String(format: "%.3f", canvas.zoomScale))"
@@ -2150,7 +2158,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         notePageMoved()
         pendingLinkPoint = nil
         prefetchLinks()
-        updateAccessibilityValue()
+        updateAccessibilityValue(drawingChanged: false)
         pageContent.layout(pageSize: CGSize(width: pageWidth, height: pageHeight), zoom: canvas.zoomScale)
         syncMovingInk()
         updateSpaceGuide()
