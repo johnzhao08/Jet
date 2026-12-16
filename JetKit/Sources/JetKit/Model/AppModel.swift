@@ -39,7 +39,8 @@ public final class AppModel {
     public var uiTestCleanupStatus: String?
     #endif
 
-    private static let vaultsKey = "jet.vaults"
+    /// Also read by `DiagnosticLog`, so a vault's folder name is never taken for logs.
+    nonisolated static let vaultsKey = "jet.vaults"
     private static let lastVaultKey = "jet.lastVault"
 
     public init() {
