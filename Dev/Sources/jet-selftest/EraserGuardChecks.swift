@@ -50,6 +50,27 @@ func checkEraserGuard() {
            "a change that adds ink is left alone")
     expect(EraserGuard.check(old: old, new: swept, trace: EraserTrace()) == nil, "with no Pencil path nothing is put back")
 
+    // A quick switch from pen to eraser: PencilKit finishes the pen stroke only after the eraser touched down,
+    // so it is in the page but not in the snapshot. The stripe still goes back, and the pen stroke stays.
+    let late = line(y: 700, created: 60)
+    let racing = EraserGuard.check(old: old, new: PKDrawing(strokes: [lines[0], late]), trace: scrub)
+    expect(racing?.stray.count == 8 && racing?.removed.count == 9, "a stripe is caught when a pen stroke lands late")
+    if let racing {
+        expect(same(racing.repaired.strokes, [lines[0]] + lines[2...] + [late]),
+               "the stripe goes back in order, and the late pen stroke stays at the end")
+    }
+    let inserted = PKDrawing(strokes: [lines[0], late] + lines[2...])
+    expect(EraserGuard.change(old: old.strokes, new: inserted.strokes) == nil,
+           "a stroke added among the old ones is not a late pen stroke")
+    expect(EraserGuard.check(old: old, new: inserted, trace: scrub) == nil, "and such a page is left alone")
+    let moved = PKDrawing(strokes: [lines[0]] + lines[2...] + [lines[1]])
+    expect(EraserGuard.change(old: old.strokes, new: moved.strokes) == nil, "an old stroke moved to the end is no addition")
+    if let added = EraserGuard.change(old: old.strokes, new: (lines + [late]).map { $0 }) {
+        expect(added.removedCount == 0 && added.added == 10..<11, "a pen stroke added at the end is only an addition")
+    } else {
+        expect(false, "a pen stroke added at the end is understood")
+    }
+
     // A lone stray sample in the Pencil's own touches: off to the bottom and straight back.
     let jumpy = trace(stride(from: CGFloat(120), through: 150, by: 4).map { CGPoint(x: $0, y: 100) }
         + [CGPoint(x: 150, y: 500)] + stride(from: CGFloat(152), through: 180, by: 4).map { CGPoint(x: $0, y: 100) })

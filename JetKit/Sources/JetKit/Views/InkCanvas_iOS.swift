@@ -1568,7 +1568,16 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         let drawing = canvas.drawing
         guard drawing != stroke.judged else { return }
         eraserStroke?.judged = drawing
-        guard drawing.strokes.count < stroke.before.strokes.count else { return }
+        // The pen stroke just before may arrive after the snapshot; it counts as added, not as erasing.
+        let oldStrokes = stroke.before.strokes, newStrokes = drawing.strokes
+        guard let change = EraserGuard.change(old: oldStrokes, new: newStrokes) else {
+            if newStrokes.count < oldStrokes.count {
+                DiagnosticLog.eraser.write("left alone (page changed in other ways): "
+                    + "\(oldStrokes.count) -> \(newStrokes.count) strokes, judged at \(trigger)")
+            }
+            return
+        }
+        guard change.removedCount > 0 else { return }
         let trace = stroke.trace
         let jumps = trace.jumps.map {
             DiagnosticLog.describe($0.from) + "->" + DiagnosticLog.describe($0.to) + " in \(Int($0.seconds * 1000))ms"
@@ -1586,15 +1595,17 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             + others.joined(separator: ", ") + "]; eraser width " + width
             + "; zoom " + String(format: "%.3f", canvas.zoomScale)
             + ", offset " + DiagnosticLog.describe(canvas.contentOffset) + ", page moving \(pageIsMoving)"
+            + (change.added.isEmpty ? "" : "; \(change.added.count) stroke(s) added since it began")
         if stroke.cancelled || !trace.isClear {
             // Not sure enough to change anything; noted so the cause can be found.
             if !trace.jumps.isEmpty || stroke.cancelled {
                 DiagnosticLog.eraser.write("left alone (\(stroke.cancelled ? "touch cancelled" : "unclear path")): "
-                    + "\(stroke.before.strokes.count - drawing.strokes.count) erased; " + context)
+                    + "\(change.removedCount) erased; " + context)
             }
             return
         }
-        guard let verdict = EraserGuard.check(old: stroke.before, new: drawing, trace: trace) else { return }
+        guard let verdict = EraserGuard.check(old: oldStrokes, new: newStrokes, change: change, trace: trace)
+        else { return }
         let stray = verdict.stray.reduce(CGRect.null) { $0.union($1.renderBounds) }
         DiagnosticLog.eraser.write("put back \(verdict.stray.count) of \(verdict.removed.count) erased strokes; stray "
             + DiagnosticLog.describe(stray) + "; " + context)
@@ -2012,9 +2023,11 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         // An eraser resting on the glass while the page scrolls sweeps a line through everything that
         // passes under it, far from where it was meant to erase: such erasing (whole strokes or pixels)
         // is put back. An eraser adds nothing, so any change it makes then is that sweep.
-        // Undo and Redo change the page on purpose, whatever tool is selected.
+        // Undo and Redo change the page on purpose, whatever tool is selected. So does a pen stroke PencilKit
+        // finishes only after a quick switch to the eraser: a change that only adds strokes is kept.
         let undoing = canvasView.undoManager.map { $0.isUndoing || $0.isRedoing } ?? false
-        if pageIsMoving, !undoing, canvasView.tool is PKEraserTool, canvasView.drawing != model.drawing {
+        if pageIsMoving, !undoing, canvasView.tool is PKEraserTool, canvasView.drawing != model.drawing,
+           !Self.onlyAddsStrokes(from: model.drawing, to: canvasView.drawing) {
             let now = CACurrentMediaTime()
             if now - thrownAwayLoggedAt > 1 {
                 thrownAwayLoggedAt = now
@@ -2043,6 +2056,14 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         model.drawingChanged(canvasView.drawing)
         updateContentSize()
         updateAccessibilityValue()
+    }
+
+    /// Whether `new` is `old` with strokes added at the end and nothing removed or changed.
+    private static func onlyAddsStrokes(from old: PKDrawing, to new: PKDrawing) -> Bool {
+        let oldStrokes = old.strokes, newStrokes = new.strokes
+        guard newStrokes.count > oldStrokes.count,
+              let change = EraserGuard.change(old: oldStrokes, new: newStrokes) else { return false }
+        return change.removedCount == 0
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
