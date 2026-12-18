@@ -157,6 +157,23 @@ final class NoteStorage {
         baseData = data
     }
 
+    /// Whether a sync holds the vault right now (committing or merging): a save would wait for it to finish.
+    var vaultIsBusy: Bool {
+        let lock = VaultIO.forVault(path: location.root.path).lock
+        guard lock.try() else { return true }
+        lock.unlock()
+        return false
+    }
+
+    /// Waits, without holding up the main thread, until no sync holds the vault. False when cancelled.
+    func waitForVault() async -> Bool {
+        while vaultIsBusy {
+            try? await Task.sleep(for: .milliseconds(300))
+            if Task.isCancelled { return false }
+        }
+        return true
+    }
+
     struct Result {
         let outcome: SaveOutcome
         let problem: SaveProblem?
@@ -658,7 +675,8 @@ public final class InkNoteModel: NoteEditor {
         saveTask?.cancel()
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1.5))
-            guard !Task.isCancelled else { return }
+            // A sync committing or merging holds the vault: wait for it here rather than freeze the page in saveNow.
+            guard !Task.isCancelled, await self?.storage.waitForVault() == true else { return }
             self?.saveNow()
         }
     }
@@ -851,7 +869,8 @@ public final class MarkdownNoteModel: NoteEditor {
         saveTask?.cancel()
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1))
-            guard !Task.isCancelled else { return }
+            // A sync committing or merging holds the vault: wait for it here rather than freeze typing in saveNow.
+            guard !Task.isCancelled, await self?.storage.waitForVault() == true else { return }
             self?.saveNow()
         }
     }

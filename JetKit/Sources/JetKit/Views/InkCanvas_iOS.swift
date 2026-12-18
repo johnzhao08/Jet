@@ -546,6 +546,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         pageHeight = 0
         updateContentSize()
         applyModeState()
+        updateAccessibilityValue()
     }
 
     /// The note was replaced from disk (a sync). Undo steps and gestures under way hold the page as it
@@ -770,7 +771,9 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         } else if let defaults = scrollDefaults {
             scrollDefaults = nil
             scroll.allowedTouchTypes = defaults.touchTypes
-            scroll.minimumNumberOfTouches = defaults.minimumTouches
+            // Not the count saved on the way in: PencilKit may have changed it since (the picker showing or
+            // hiding, Draw with Finger). Its rule: two fingers scroll when one finger draws, otherwise one.
+            scroll.minimumNumberOfTouches = fingersDraw ? 2 : 1
         }
         #if targetEnvironment(simulator)
         canvas.panGestureRecognizer.minimumNumberOfTouches = inserting ? 2 : 1
@@ -1039,6 +1042,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         model.textsChanged(state.texts)
         refreshTexts()
         setImages(state.images)
+        updateAccessibilityValue()
     }
 
     private func setImages(_ newImages: [InkImage]) {
@@ -1515,6 +1519,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     /// Follows the Pencil while an object eraser is selected on a page that takes ink.
     private func tracePencil(_ touches: Set<UITouch>, _ event: UIEvent?, _ phase: UITouch.Phase) {
         guard let touch = touches.first(where: { $0.type == .pencil }) else { return }
+        pencilSeenAt = max(pencilSeenAt, touch.timestamp)
         if phase == .began {
             // A new stroke: the last one is judged one final time and let go.
             judgeEraserStroke(at: "next Pencil touch")
@@ -1568,7 +1573,16 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         let drawing = canvas.drawing
         guard drawing != stroke.judged else { return }
         eraserStroke?.judged = drawing
-        guard drawing.strokes.count < stroke.before.strokes.count else { return }
+        // The pen stroke just before may arrive after the snapshot; it counts as added, not as erasing.
+        let oldStrokes = stroke.before.strokes, newStrokes = drawing.strokes
+        guard let change = EraserGuard.change(old: oldStrokes, new: newStrokes) else {
+            if newStrokes.count < oldStrokes.count {
+                DiagnosticLog.eraser.write("left alone (page changed in other ways): "
+                    + "\(oldStrokes.count) -> \(newStrokes.count) strokes, judged at \(trigger)")
+            }
+            return
+        }
+        guard change.removedCount > 0 else { return }
         let trace = stroke.trace
         let jumps = trace.jumps.map {
             DiagnosticLog.describe($0.from) + "->" + DiagnosticLog.describe($0.to) + " in \(Int($0.seconds * 1000))ms"
@@ -1586,15 +1600,17 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             + others.joined(separator: ", ") + "]; eraser width " + width
             + "; zoom " + String(format: "%.3f", canvas.zoomScale)
             + ", offset " + DiagnosticLog.describe(canvas.contentOffset) + ", page moving \(pageIsMoving)"
+            + (change.added.isEmpty ? "" : "; \(change.added.count) stroke(s) added since it began")
         if stroke.cancelled || !trace.isClear {
             // Not sure enough to change anything; noted so the cause can be found.
             if !trace.jumps.isEmpty || stroke.cancelled {
                 DiagnosticLog.eraser.write("left alone (\(stroke.cancelled ? "touch cancelled" : "unclear path")): "
-                    + "\(stroke.before.strokes.count - drawing.strokes.count) erased; " + context)
+                    + "\(change.removedCount) erased; " + context)
             }
             return
         }
-        guard let verdict = EraserGuard.check(old: stroke.before, new: drawing, trace: trace) else { return }
+        guard let verdict = EraserGuard.check(old: oldStrokes, new: newStrokes, change: change, trace: trace)
+        else { return }
         let stray = verdict.stray.reduce(CGRect.null) { $0.union($1.renderBounds) }
         DiagnosticLog.eraser.write("put back \(verdict.stray.count) of \(verdict.removed.count) erased strokes; stray "
             + DiagnosticLog.describe(stray) + "; " + context)
@@ -1685,6 +1701,8 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private static let palmRadius: CGFloat = 25
     /// Drags written out in full per spell of not scrolling; later ones are only counted.
     private static let stuckLines = 20
+    /// When a Pencil touch on the page last began, moved or lifted (touch timestamps, system uptime).
+    private var pencilSeenAt: TimeInterval = -.infinity
 
     /// Notes finger drags that should have scrolled the page but didn't, and when scrolling works again.
     private func watchFingers(_ touches: Set<UITouch>, _ event: UIEvent?, _ phase: UITouch.Phase) {
@@ -1750,6 +1768,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             scrollWorked()
         } else if finger.panStart == nil, let report = finger.report {
             scrollFailed(report, cancelled: cancelled)
+            restartGestures()
         }
         // Otherwise the scroll gesture had the finger but no move was seen (it may have come before the first
         // look): unclear, so nothing is noted either way.
@@ -1787,6 +1806,35 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         let spell = stuck.drags > 1 ? " (not scrolling for " + Self.seconds(now - stuck.since) + ")" : ""
         DiagnosticLog.scroll.write("finger drag \(stuck.drags) didn't scroll" + (cancelled ? " (touch cancelled)" : "")
             + spell + ": " + report)
+    }
+
+    /// Starts the page's scroll, zoom and (with the Pencil away) ink gestures afresh, after a finger drag that
+    /// should have scrolled never reached the scroll gesture. Scrolling sometimes stayed dead until another note
+    /// was opened, which builds every gesture anew: one left finished or holding a touch iPadOS never ended
+    /// keeps the scroll gesture from starting. What each one was doing is logged, to find which.
+    private func restartGestures() {
+        // Not while the page moves or another finger holds it: scrolling works then, and would be cut short.
+        guard !pageIsMoving, !canvas.isDecelerating, !fingerTouches.values.contains(where: { $0.panStart != nil })
+        else { return }
+        let pencilAway = ProcessInfo.processInfo.systemUptime - pencilSeenAt > 2
+        var gestures: [(UIGestureRecognizer, String)] = [(canvas.panGestureRecognizer, "scroll")]
+        if let pinch = canvas.pinchGestureRecognizer { gestures.append((pinch, "zoom")) }
+        // Ink held by a Pencil that is writing (or resting) is left alone: cutting it short would lose the stroke.
+        if pencilAway { gestures.append((canvas.drawingGestureRecognizer, "ink")) }
+        var restarted: [String] = []
+        for (gesture, name) in gestures where gesture.isEnabled {
+            restarted.append(name + " " + Self.stateName(gesture.state) + " holding \(gesture.numberOfTouches)")
+            gesture.isEnabled = false
+            gesture.isEnabled = true
+        }
+        if !canvas.isScrollEnabled {
+            restarted.append("scroll view was off")
+            canvas.isScrollEnabled = true
+        }
+        applyModeState()
+        guard (scrollStuck?.drags ?? 0) <= Self.stuckLines else { return }
+        DiagnosticLog.scroll.write("restarted the page's gestures: " + restarted.joined(separator: ", ")
+            + (pencilAway ? "" : "; ink left alone, the Pencil was down within 2s"))
     }
 
     private func scrollWorked() {
@@ -2012,9 +2060,11 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         // An eraser resting on the glass while the page scrolls sweeps a line through everything that
         // passes under it, far from where it was meant to erase: such erasing (whole strokes or pixels)
         // is put back. An eraser adds nothing, so any change it makes then is that sweep.
-        // Undo and Redo change the page on purpose, whatever tool is selected.
+        // Undo and Redo change the page on purpose, whatever tool is selected. So does a pen stroke PencilKit
+        // finishes only after a quick switch to the eraser: a change that only adds strokes is kept.
         let undoing = canvasView.undoManager.map { $0.isUndoing || $0.isRedoing } ?? false
-        if pageIsMoving, !undoing, canvasView.tool is PKEraserTool, canvasView.drawing != model.drawing {
+        if pageIsMoving, !undoing, canvasView.tool is PKEraserTool, canvasView.drawing != model.drawing,
+           !Self.onlyAddsStrokes(from: model.drawing, to: canvasView.drawing) {
             let now = CACurrentMediaTime()
             if now - thrownAwayLoggedAt > 1 {
                 thrownAwayLoggedAt = now
@@ -2045,6 +2095,14 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         updateAccessibilityValue()
     }
 
+    /// Whether `new` is `old` with strokes added at the end and nothing removed or changed.
+    private static func onlyAddsStrokes(from old: PKDrawing, to new: PKDrawing) -> Bool {
+        let oldStrokes = old.strokes, newStrokes = new.strokes
+        guard newStrokes.count > oldStrokes.count,
+              let change = EraserGuard.change(old: oldStrokes, new: newStrokes) else { return false }
+        return change.removedCount == 0
+    }
+
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         notePageMoved()
         pendingLinkPoint = nil
@@ -2053,7 +2111,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         updateSpaceGuide()
         updatePaper()
         updateImageOverlay()
-        updateAccessibilityValue()
+        updateAccessibilityValue(drawingChanged: false)
         updateScrubber()
     }
 
@@ -2115,9 +2173,17 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         scrollMemory.save(max(0, canvas.contentOffset.y + canvas.adjustedContentInset.top) / max(canvas.zoomScale, 0.01))
     }
 
+    /// The stroke count in the accessibility value, and when it was counted: reading `canvas.drawing` copies the
+    /// whole drawing, so scrolling recounts at most twice a second (a drawing change always does).
+    private var countedStrokes = (count: 0, at: -CFTimeInterval.infinity)
+
     /// How much is written and where the page is scrolled to, e.g. "3 strokes, scroll y 120".
-    private func updateAccessibilityValue() {
-        let count = canvas.drawing.strokes.count
+    private func updateAccessibilityValue(drawingChanged: Bool = true) {
+        let now = CACurrentMediaTime()
+        if drawingChanged || now - countedStrokes.at > 0.5 {
+            countedStrokes = (canvas.drawing.strokes.count, now)
+        }
+        let count = countedStrokes.count
         canvas.accessibilityValue = (count == 1 ? "1 stroke" : "\(count) strokes")
             + ", scroll y \(Int(canvas.contentOffset.y.rounded()))"
             + ", zoom \(String(format: "%.3f", canvas.zoomScale))"
@@ -2127,7 +2193,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         notePageMoved()
         pendingLinkPoint = nil
         prefetchLinks()
-        updateAccessibilityValue()
+        updateAccessibilityValue(drawingChanged: false)
         pageContent.layout(pageSize: CGSize(width: pageWidth, height: pageHeight), zoom: canvas.zoomScale)
         syncMovingInk()
         updateSpaceGuide()
@@ -2171,6 +2237,9 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
 
     func toolPickerVisibilityDidChange(_ toolPicker: PKToolPicker) {
         updatePencilInteraction()
+        // PencilKit sets the scroll gesture's finger count again when the picker shows or hides; the Hand (or
+        // a read-only page) keeps its own once PencilKit is done.
+        if scrollDefaults != nil { DispatchQueue.main.async { self.applyModeState() } }
     }
 
     /// One handler at a time: Apple's picker while it's visible (tool switches and the squeeze palette),

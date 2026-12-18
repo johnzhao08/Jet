@@ -596,6 +596,7 @@ func checkGitUpdates(work: URL, author: GitAuthor) {
         expect(VaultSession.retryDelay(afterFailures: 1) == 20 && VaultSession.retryDelay(afterFailures: 3) == 80 && VaultSession.retryDelay(afterFailures: 9) == 120,
                "the wait grows and is capped")
 
+
         var attempts = 1
         while !session.syncPaused && attempts < 8 {
             awaitMain { await session.sync(author: author, userInitiated: false) }
@@ -1058,6 +1059,25 @@ func checkGitUpdates(work: URL, author: GitAuthor) {
         GitRepository.beforeRefMove = nil
         expect(rig.listing.contains { $0.contains("(conflict") }, "the replaced copy stays on disk")
         expect(report.keptBoth.isEmpty, "the symlink is not counted as a kept copy")
+    }
+
+    scenario("55. The periodic pull waits for a pause in writing, but never longer than 15 minutes") {
+        let rig = try makeRig("ff55")
+        let ref = VaultRef(name: "ff55", location: rig.b.path)
+        defer { UserDefaults.standard.removeObject(forKey: "vault.\(ref.id.uuidString).approvedRemotes") }
+        let session = VaultSession(ref: ref)
+        try session.setRemote(rig.remote.fetch.value, approvedRemote: rig.remote)
+        awaitMain { await session.sync(author: author, userInitiated: true) }
+        expect(session.lastSync != nil && !session.needsRetry, "the vault syncs")
+        session.pendingChanges = 0
+        session.lastSync = Date().addingTimeInterval(-400)
+        expect(session.autoSyncDue(now: Date()), "a stale vault pulls when nothing is being written")
+        session.didWriteFile()
+        session.pendingChanges = 0
+        expect(!session.autoSyncDue(now: Date()), "but not while a note is being written")
+        expect(session.autoSyncDue(now: Date().addingTimeInterval(11)), "and does once the writing pauses")
+        session.lastSync = Date().addingTimeInterval(-1000)
+        expect(session.autoSyncDue(now: Date()), "a quarter of an hour without a pull doesn't wait for a pause")
     }
 }
 

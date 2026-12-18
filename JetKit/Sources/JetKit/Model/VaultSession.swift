@@ -364,7 +364,8 @@ public final class VaultSession {
         let generation = indexGeneration
         let root = root
         let paths = Self.flatten(tree).map(\.path)
-        indexTask = Task {
+        // Reading handwriting takes the CPU and the Neural Engine: below the Pencil's ink, never alongside it.
+        indexTask = Task(priority: .utility) {
             if delay > .zero { try? await Task.sleep(for: delay) }
             guard !Task.isCancelled else { return }
             let built = await indexStore.update(root: root, paths: paths)
@@ -1021,12 +1022,6 @@ public final class VaultSession {
         claimRevision &+= 1
     }
 
-    /// Removes and returns the unprotected edit kept for a note.
-    public func takeUnprotected(_ relativePath: String) -> PendingEdit? {
-        guard let index = unprotectedEdits.firstIndex(where: { $0.relativePath == relativePath }) else { return nil }
-        return unprotectedEdits.remove(at: index)
-    }
-
     /// Recovery records an open editor or a kept edit already holds, which no other editor should offer.
     public var claimedRecordIDs: Set<UUID> {
         _ = claimRevision
@@ -1295,7 +1290,10 @@ public final class VaultSession {
     func autoSyncDue(now: Date = Date()) -> Bool {
         guard autoSync, hasRemote, syncSetupError == nil, syncState != .syncing else { return false }
         let editsSettled = now.timeIntervalSince(lastLocalWrite) > 45
-        let stale = lastSync.map { now.timeIntervalSince($0) > 300 } ?? true
+        // The periodic pull waits for a pause in writing (up to 15 minutes): a sync scans and commits the
+        // vault and can reload the open note, which is no time to compete with the Pencil.
+        let writing = now.timeIntervalSince(lastLocalWrite) < 10
+        let stale = lastSync.map { now.timeIntervalSince($0) > (writing ? 900 : 300) } ?? true
         // While a recovery or a transient retry is waiting, its deadline decides everything: settled edits or
         // an old last sync must not start network and sign-in attempts before it.
         if !syncPaused, needsRetry || hasUnfinishedUpdate { return now >= retryAfter }

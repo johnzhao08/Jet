@@ -176,12 +176,14 @@ public enum FileDrop {
 
     /// Copies a provider's file out of the system's temporary drop location, which only lasts for the callback.
     static func copyOut(_ provider: NSItemProvider, type: String) async -> URL? {
-        await withCheckedContinuation { continuation in
+        // Read here, so the callback (on another thread) doesn't touch the provider.
+        let suggestedName = provider.suggestedName
+        return await withCheckedContinuation { continuation in
             _ = provider.loadFileRepresentation(forTypeIdentifier: type) { file, _ in
                 guard let file else { return continuation.resume(returning: nil) }
                 let folder = FileManager.default.temporaryDirectory
                     .appendingPathComponent("JetDrops").appendingPathComponent(UUID().uuidString)
-                var name = provider.suggestedName.map { ($0 as NSString).lastPathComponent } ?? file.lastPathComponent
+                var name = suggestedName.map { ($0 as NSString).lastPathComponent } ?? file.lastPathComponent
                 if (name as NSString).pathExtension.isEmpty, let ext = UTType(type)?.preferredFilenameExtension {
                     name += "." + ext
                 }

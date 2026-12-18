@@ -162,12 +162,6 @@ public final class AppModel {
         session.requestImport(urls)
     }
 
-    /// iPadOS sometimes hands over a copy in Documents/Inbox; once imported it's just clutter.
-    private static func removeInboxCopy(_ url: URL) {
-        let inbox = vaultsDirectory.appendingPathComponent("Inbox").standardizedFileURL.path
-        if url.standardizedFileURL.path.hasPrefix(inbox + "/") { try? FileManager.default.removeItem(at: url) }
-    }
-
     /// Where new vaults are created.
     public nonisolated static var vaultsDirectory: URL {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]

@@ -4,9 +4,13 @@ import PencilKit
 
 /// Where the Pencil really went during one eraser stroke, in page points.
 ///
-/// The object eraser sometimes removes a thin straight stripe of strokes the Pencil never came near (seen on
-/// iPad with the page still and a hand resting on the glass), as if PencilKit joined the real path to a stray
-/// point. The trace is the path from the Pencil's own touches, so the erasing can be checked against it.
+/// The object eraser sometimes removes a thin straight stripe of strokes the Pencil never came near. PencilKit
+/// measures each eraser sample in the coordinates of the drawing it hit when the stroke began, and a pen stroke
+/// it finishes during the eraser stroke clears that (`-[PKTiledView _copyFromCanvas:intoAttachment:hideCanvas:
+/// strokes:]`); the next samples are then in the live canvas's own coordinates, and it erases the straight line
+/// from the real point to the wrong one, then along the wrong path. It happens when the eraser touches down
+/// before PencilKit has finished the last pen stroke: a quick switch from pen to eraser, or a busy main thread.
+/// The trace is the path from the Pencil's own touches, so the erasing can be checked against it.
 struct EraserTrace {
     private struct Run {
         var page: [CGPoint]
@@ -157,31 +161,57 @@ enum EraserGuard {
         let removed: [PKStroke]
     }
 
-    /// Checks one eraser stroke's change, from the drawing when the Pencil touched down (`old`) to now (`new`).
-    /// Returns nil when nothing needs putting back, and whenever the answer isn't certain: the change added or
-    /// altered strokes, strokes can't be told apart, the path isn't clear, or every removed stroke was within
-    /// reach of the path.
-    static func check(old: PKDrawing, new: PKDrawing, trace: EraserTrace) -> Verdict? {
-        let oldStrokes = old.strokes, newStrokes = new.strokes
-        guard newStrokes.count < oldStrokes.count, trace.isClear, !trace.isEmpty else { return nil }
+    /// How a page changed: some old strokes left out, the rest in their order, and maybe strokes added after
+    /// them. PencilKit adds a pen stroke only once it has finished it, a moment after the Pencil lifts, so an
+    /// eraser stroke started straight after writing can see that stroke arrive after its own snapshot.
+    struct Change {
+        /// For each old stroke, where it is in the new page, or nil when it was removed.
+        let survivor: [Int?]
+        /// How many old strokes were removed.
+        let removedCount: Int
+        /// The new page's strokes that the old page didn't have, all after the surviving ones.
+        let added: Range<Int>
+    }
+
+    /// Nil when the page changed any other way (strokes altered, reordered or added among the old ones), or
+    /// when two old strokes look the same and could be matched the wrong way round.
+    static func change(old oldStrokes: [PKStroke], new newStrokes: [PKStroke]) -> Change? {
         let oldKeys = oldStrokes.map(StrokeKey.init)
-        // Two strokes that look the same could be matched the wrong way round: leave such a page alone.
-        guard Set(oldKeys).count == oldKeys.count else { return nil }
+        let oldSet = Set(oldKeys)
+        guard oldSet.count == oldKeys.count else { return nil }
         let newKeys = newStrokes.map(StrokeKey.init)
-        // The new strokes must be the old ones with some left out, in order.
         var survivor = [Int?](repeating: nil, count: oldStrokes.count)
         var next = 0
         for index in oldKeys.indices where next < newKeys.count && oldKeys[index] == newKeys[next] {
             survivor[index] = next
             next += 1
         }
-        guard next == newKeys.count else { return nil }
+        // Whatever follows the survivors must be new: an old stroke there was moved, not kept in place.
+        guard !newKeys[next...].contains(where: oldSet.contains) else { return nil }
+        return Change(survivor: survivor, removedCount: oldStrokes.count - next, added: next..<newKeys.count)
+    }
+
+    /// Checks one eraser stroke's change, from the drawing when the Pencil touched down (`old`) to now (`new`).
+    /// Strokes added at the end since then (a pen stroke PencilKit finished late) are kept as they are.
+    /// Returns nil when nothing needs putting back, and whenever the answer isn't certain: the change altered
+    /// strokes or added them among the old ones, strokes can't be told apart, the path isn't clear, or every
+    /// removed stroke was within reach of the path.
+    static func check(old: PKDrawing, new: PKDrawing, trace: EraserTrace) -> Verdict? {
+        let oldStrokes = old.strokes, newStrokes = new.strokes
+        guard let change = change(old: oldStrokes, new: newStrokes) else { return nil }
+        return check(old: oldStrokes, new: newStrokes, change: change, trace: trace)
+    }
+
+    /// The same, for a `change` already worked out from these strokes.
+    static func check(old oldStrokes: [PKStroke], new newStrokes: [PKStroke], change: Change,
+                      trace: EraserTrace) -> Verdict? {
+        guard trace.isClear, !trace.isEmpty, change.removedCount > 0 else { return nil }
         let pathIndex = EraserPathIndex(trace.path)
         var removed: [PKStroke] = []
         var stray: [PKStroke] = []
         var strokes: [PKStroke] = []
         for index in oldStrokes.indices {
-            if let kept = survivor[index] {
+            if let kept = change.survivor[index] {
                 strokes.append(newStrokes[kept])
                 continue
             }
@@ -193,6 +223,7 @@ enum EraserGuard {
             }
         }
         guard !stray.isEmpty else { return nil }
+        strokes += newStrokes[change.added]
         return Verdict(repaired: PKDrawing(strokes: strokes), stray: stray, removed: removed)
     }
 

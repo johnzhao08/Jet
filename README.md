@@ -103,9 +103,10 @@ Syncs two simulated devices through a local bare repository (fast-forward, merge
 ink merge, deletion), and clones a public repository over HTTPS. Omit `--https` for the local checks,
 including link updates, handwriting recognition, properties, Git history and Mac ink.
 Run `./selftest.sh --markdown-reader-test` for the WebKit reader and PDF export,
-`./graphcheck.sh` for graph filters and layout, and `swift test --package-path JetKit` for capture recovery.
+`./graphcheck.sh` for graph filters and layout, and `swift test --package-path JetKit` for quick capture,
+note saving and recovery, typing merges, zoom limits and sync notices.
 
-Run the drag-and-drop UI regressions with Xcode and XcodeGen installed:
+Run the UI regressions with Xcode and XcodeGen installed:
 
 ```sh
 ./ui-test.sh mac
@@ -114,8 +115,9 @@ Run the drag-and-drop UI regressions with Xcode and XcodeGen installed:
 
 The iPad command defaults to the iPad Pro 11-inch (M5) simulator. Pass another
 `xcodebuild` destination as the second argument to select a different simulator.
-The tests use isolated Debug vaults and exercise file moves, the command palette, Mac handwriting
-and PDF annotation, and quick capture on iPad. Results, including failure screenshots and UI
+The tests use isolated Debug vaults and exercise file moves, the command palette, handwriting and
+PDF annotation, the Hand tool, typed text on ink pages, find in notes and PDFs, PDF zoom, recovery
+records, and quick capture on iPad. Results, including failure screenshots and UI
 hierarchies, are saved under `build.noindex/UIResults-*.xcresult`.
 
 ## Layout
