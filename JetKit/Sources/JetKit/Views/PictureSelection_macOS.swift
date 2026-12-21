@@ -47,7 +47,7 @@ enum PictureMove {
     static func resized(_ frame: CGRect, corner: PictureCorner, dx: CGFloat, dy: CGFloat, on page: CGRect) -> CGRect {
         let aspect = frame.height / max(frame.width, 1)
         let way = corner.direction
-        let width = min(max(frame.width + max(dx * way.dx, dy * way.dy / max(aspect, 0.01)), 40), InkDocument.pageWidth * 1.5)
+        let width = min(max(frame.width + max(dx * way.dx, dy * way.dy / max(aspect, 0.01)), min(40, frame.width)), InkDocument.pageWidth * 1.5)
         let size = CGSize(width: width, height: width * aspect)
         let resized = CGRect(x: way.dx < 0 ? frame.maxX - size.width : frame.minX,
                              y: way.dy < 0 ? frame.maxY - size.height : frame.minY,

@@ -23,6 +23,9 @@ func checkPictureDrag(work: URL) throws {
     }, "each corner resizes in proportion, away from the opposite one")
     expect(PictureMove.resized(start, corner: .bottomRight, dx: -900, dy: -900, on: page).size == CGSize(width: 40, height: 20),
            "a picture can't be shrunk to nothing")
+    let narrow = CGRect(x: 100, y: 100, width: 27, height: 540)
+    expect(PictureMove.resized(narrow, corner: .bottomRight, dx: -5, dy: -5, on: page).size == narrow.size,
+           "…and one that starts narrower doesn't jump wider")
 
     let url = work.appendingPathComponent("Picture drag.ink")
     let image = InkImage(path: "Attachments/None.png", frame: start)
