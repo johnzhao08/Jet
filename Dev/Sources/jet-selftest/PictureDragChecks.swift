@@ -87,8 +87,11 @@ func checkPictureDrag(work: URL) throws {
         rig.window.sendEvent(rig.event(.leftMouseDragged, at: rig.windowPoint(end.x, end.y)))
     }
     func release(_ x: CGFloat, _ y: CGFloat) { rig.window.sendEvent(rig.event(.leftMouseUp, at: rig.windowPoint(x, y))) }
-    let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: rig.window.windowNumber,
-                                  context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
+    func key(_ character: String, _ code: UInt16, _ modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: rig.window.windowNumber,
+                         context: nil, characters: character, charactersIgnoringModifiers: character, isARepeat: false, keyCode: code)!
+    }
+    let escape = key("\u{1b}", 53), delete = key("\u{7f}", 51)
     rig.select(.hand)
     click(300, 200)
     press(300, 200, to: CGPoint(x: 400, y: 300))
@@ -96,6 +99,17 @@ func checkPictureDrag(work: URL) throws {
     surface.keyDown(with: escape)
     release(400, 300)
     expect(model.movingImageID == nil && frame?.minX == 170 && model.drawing.strokes.isEmpty, "Escape puts it back")
+    surface.keyDown(with: key("\u{7f}", 51, .command))
+    expect(model.images.count == 1, "Command-Delete leaves it alone")
+    press(300, 200, to: CGPoint(x: 400, y: 300))
+    surface.keyDown(with: delete)
+    release(400, 300)
+    expect(model.images.isEmpty && model.movingImageID == nil, "Delete takes the selected picture off, even mid-drag")
+    surface.undoLast()
+    expect(frame?.minX == 170, "…and undo puts it back where it was")
+    surface.keyDown(with: delete)
+    expect(model.images.count == 1, "Delete does nothing with no picture selected")
+    click(300, 200)
     model.saveNow()
     press(300, 200, to: CGPoint(x: 400, y: 300))
     let reloaded = InkImage(id: image.id, path: image.path, frame: CGRect(x: 10, y: 20, width: 200, height: 100))

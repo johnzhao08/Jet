@@ -19,7 +19,7 @@ import PencilKit
 ///   Paste Picture in the right-click menu puts it where the page was clicked (see `pastePictures`).
 /// - A picture just pasted or dropped is selected, and so is one clicked with the Hand, or chosen with
 ///   Move or Resize Picture in its right-click menu whatever the tool. A drag then moves it, or resizes it
-///   by a corner, until a click elsewhere or Escape lets go. Otherwise tools write over pictures as usual.
+///   by a corner, and Delete takes it off, until a click elsewhere or Escape lets go. Otherwise tools write over pictures as usual.
 /// - With the Add Text tool, a click opens a text editor (an `NSTextView`) on the page at that spot,
 ///   or on the typed text clicked; dragging typed text moves it. Right-clicking typed text with any
 ///   tool offers Edit Text and Delete Text. The page draws committed text; the editor shows the text
@@ -507,6 +507,16 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         refreshCursor()
     }
 
+    /// Takes the selected picture off the page. Its file stays in `Attachments/`, so undo can bring it back.
+    private func deleteSelectedPicture() {
+        reconcileGeneration(model.generation)
+        guard let id = selectedImage?.id else { return }
+        selectImage(nil)
+        let before = model.images
+        model.imagesChanged(before.filter { $0.id != id })
+        if model.images != before { recordImages(from: before, to: model.images, name: "Delete Picture") }
+    }
+
     /// Drops a drag under way, leaving the picture where it was.
     private func cancelPictureDrag() {
         guard pictureDrag != nil else { return }
@@ -738,6 +748,9 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         } else if selectedImage != nil, event.charactersIgnoringModifiers == "\u{1b}" {
             // Gives up a drag under way first.
             if pictureDrag != nil { cancelPictureDrag() } else { selectImage(nil) }
+        } else if selectedImage != nil, model.isEditable, let key = event.specialKey, [.delete, .deleteForward].contains(key),
+                  event.modifierFlags.isDisjoint(with: [.command, .option, .control]) {
+            deleteSelectedPicture()
         } else {
             super.keyDown(with: event)
         }
