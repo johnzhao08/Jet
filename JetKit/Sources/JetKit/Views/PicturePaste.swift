@@ -27,6 +27,23 @@ enum PicturePaste {
     static func carriesInk(_ types: [String]) -> Bool {
         types.contains { $0 == PKAppleDrawingTypeIdentifier as String || $0.hasPrefix("com.apple.pencilkit") }
     }
+
+    /// A copied picture ready to be saved in the vault.
+    struct Ready: Sendable {
+        let data: Data
+        let type: UTType?
+        /// Its suggested file name, without extension.
+        let name: String?
+    }
+
+    /// Readies a copied picture away from the main thread: a big photo takes a quarter of a second or more
+    /// to scale down, which would hold up writing. `VaultSession.addImage` then keeps the bytes as they are.
+    static func prepare(type: UTType?, name: String?, reading: @escaping @Sendable () -> Data?) async -> Ready? {
+        await Task.detached(priority: .userInitiated) {
+            guard let data = reading(), let ready = ImageFiles.prepareForVault(data, type: type) else { return nil }
+            return Ready(data: ready.data, type: UTType(filenameExtension: ready.ext), name: name)
+        }.value
+    }
 }
 
 #if os(macOS)
@@ -40,24 +57,28 @@ extension PicturePaste {
         return pictureType(in: pasteboard.types?.map(\.rawValue) ?? []) != nil
     }
 
-    /// Saves the copied pictures in the vault: each one's path and pixel size.
+    /// A copied picture that hasn't been readied yet. Reading a file waits until then.
+    struct Copied: Sendable {
+        let type: UTType?
+        let name: String?
+        let reading: @Sendable () -> Data?
+    }
+
     @MainActor
-    static func save(from pasteboard: NSPasteboard, in session: VaultSession) -> [(path: String, pixels: CGSize)] {
-        var paths: [String] = []
+    static func copied(on pasteboard: NSPasteboard) -> [Copied] {
         let files = fileURLs(on: pasteboard)
         if !files.isEmpty {
-            for url in files.filter(isPicture) {
-                guard let data = try? Data(contentsOf: url),
-                      let path = session.addImage(data, type: UTType(filenameExtension: url.pathExtension),
-                                                  named: url.deletingPathExtension().lastPathComponent) else { continue }
-                paths.append(path)
+            return files.filter(isPicture).map { url in
+                Copied(type: UTType(filenameExtension: url.pathExtension), name: url.deletingPathExtension().lastPathComponent) {
+                    try? Data(contentsOf: url)
+                }
             }
-        } else if let type = pictureType(in: pasteboard.types?.map(\.rawValue) ?? []),
-                  let data = pasteboard.data(forType: NSPasteboard.PasteboardType(type)),
-                  let path = session.addImage(data, type: UTType(type)) {
-            paths.append(path)
         }
-        return paths.map { ($0, ImageFiles.pixelSize(of: session.url(for: $0)) ?? CGSize(width: 800, height: 600)) }
+        return (pasteboard.pasteboardItems ?? []).compactMap { item in
+            guard let type = pictureType(in: item.types.map(\.rawValue)),
+                  let data = item.data(forType: NSPasteboard.PasteboardType(type)) else { return nil }
+            return Copied(type: UTType(type), name: nil) { data }
+        }
     }
 
     @MainActor
@@ -78,9 +99,9 @@ extension PicturePaste {
         return !carriesInk(types) && pictureType(in: types) != nil
     }
 
-    /// The copied picture's data, type and suggested name (without extension).
+    /// The copied picture, ready to save.
     @MainActor
-    static func load(_ provider: NSItemProvider) async -> (data: Data, type: UTType?, name: String?)? {
+    static func load(_ provider: NSItemProvider) async -> Ready? {
         guard let type = pictureType(in: provider.registeredTypeIdentifiers) else { return nil }
         let name = provider.suggestedName.map { suggested in
             // Only a real extension goes: "Fig. 2" keeps its number.
@@ -90,7 +111,8 @@ extension PicturePaste {
         let data: Data? = await withCheckedContinuation { continuation in
             _ = provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in continuation.resume(returning: data) }
         }
-        return data.map { ($0, UTType(type), name) }
+        guard let data else { return nil }
+        return await prepare(type: UTType(type), name: name) { data }
     }
 }
 #endif

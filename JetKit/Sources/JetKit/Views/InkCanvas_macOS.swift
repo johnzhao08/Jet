@@ -69,10 +69,7 @@ struct InkSurface: NSViewRepresentable {
             guard let view, let model else { return }
             view.recordTexts(from: before, to: model.texts, name: name)
         }
-        model.pictureAdded = { [weak view, weak model] before in
-            guard let view, let model else { return }
-            view.recordImages(from: before, to: model.images, name: "Insert Picture")
-        }
+        model.pictureAdded = { [weak view] before in view?.picturesAdded(before: before, name: "Insert Picture") }
         model.beginAddingText = { [weak model] in model?.surfaceTool = .text }
         return view
     }
@@ -89,6 +86,10 @@ struct InkSurface: NSViewRepresentable {
 final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidations {
     /// Where pasted pictures go (nil: nothing can be pasted).
     var pasteTarget: PicturePasteTarget?
+    /// True while pasted pictures are being placed: together they are one undoable change.
+    private var isPlacingPaste = false
+    /// True once the page was closed, so a paste still being readied is dropped.
+    private var isClosed = false
     private let model: InkNoteModel
     private let history = UndoManager()
     private var observers: [NSObjectProtocol] = []
@@ -298,7 +299,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     }
 
     /// Registers a change to the page's pictures so it can be undone.
-    func recordImages(from old: [InkImage], to new: [InkImage], name: String) {
+    private func recordImages(from old: [InkImage], to new: [InkImage], name: String) {
         history.beginUndoGrouping()
         history.registerUndo(withTarget: self) { target in
             MainActor.assumeIsolated { target.restoreImages(old, then: new, name: name) }
@@ -321,29 +322,53 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         model.isEditable && pasteTarget != nil && PicturePaste.carriesPicture(pasteboard)
     }
 
-    /// Puts the copied pictures on the page around `point` (page points), as one undoable change.
-    /// Without a point they go under the pointer, or in the middle of what's on screen if it's elsewhere.
+    /// Puts the copied pictures on the page around `point` (page points), as one undoable change, once they
+    /// are readied (nil: there is nothing to paste). Without a point they go under the pointer, or in the
+    /// middle of what's on screen if it's elsewhere.
     @discardableResult
-    func pastePictures(from pasteboard: NSPasteboard = .general, at point: CGPoint? = nil) -> Bool {
-        guard canPaste(from: pasteboard), let pasteTarget else { return false }
-        reconcileGeneration(model.generation)
-        var point = point ?? pastePoint
-        let pictures = PicturePaste.save(from: pasteboard, in: pasteTarget.session)
-        guard !pictures.isEmpty else {
-            NSSound.beep()
-            return false
+    func pastePictures(from pasteboard: NSPasteboard = .general, at point: CGPoint? = nil) -> Task<Void, Never>? {
+        guard canPaste(from: pasteboard), let pasteTarget else { return nil }
+        let point = point ?? pastePoint
+        let copied = PicturePaste.copied(on: pasteboard)
+        return Task { [weak self] in
+            var pictures: [PicturePaste.Ready] = []
+            for picture in copied {
+                if let ready = await PicturePaste.prepare(type: picture.type, name: picture.name, reading: picture.reading) {
+                    pictures.append(ready)
+                }
+            }
+            self?.place(pictures, around: point, in: pasteTarget)
         }
-        history.beginUndoGrouping()
+    }
+
+    private func place(_ pictures: [PicturePaste.Ready], around point: CGPoint, in target: PicturePasteTarget) {
+        guard !isClosed, model.isEditable else { return }
+        var point = point
+        let before = model.images
+        isPlacingPaste = true
         for picture in pictures {
-            pasteTarget.place(picture.path, picture.pixels, point, pasteTarget.bounds(point))
+            guard let path = target.session.addImage(picture.data, type: picture.type, named: picture.name) else { continue }
+            let pixels = ImageFiles.pixelSize(of: target.session.url(for: path)) ?? CGSize(width: 800, height: 600)
+            target.place(path, pixels, point, target.bounds(point))
             point.x += 24
             point.y += 24
         }
-        history.setActionName("Paste Picture")
-        history.endUndoGrouping()
-        // Undo goes to whatever has focus, which may still be the sidebar. Text being typed keeps it.
+        isPlacingPaste = false
+        guard model.images != before else {
+            NSSound.beep()
+            return
+        }
+        picturesAdded(before: before, name: "Paste Picture")
+    }
+
+    /// Pictures were pasted or dropped (`before`: the page's pictures without them), so that can be undone.
+    /// Undo goes to whatever has focus, which may still be the sidebar, so the page takes it, unless text is
+    /// being typed.
+    func picturesAdded(before: [InkImage], name: String) {
+        guard !isPlacingPaste else { return }
+        reconcileGeneration(model.generation)
+        recordImages(from: before, to: model.images, name: name)
         if textEditor == nil { window?.makeFirstResponder(self) }
-        return true
     }
 
     private var pastePoint: CGPoint {
@@ -398,6 +423,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
+        isClosed = newWindow == nil
         // Leaving the page (closing the note) keeps what was being typed.
         if newWindow == nil {
             endTextEditing()

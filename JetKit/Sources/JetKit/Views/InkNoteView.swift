@@ -17,6 +17,8 @@ struct InkNoteView: View {
     @State private var imageSource: ImageSource?
     @State private var annotationsNotice: String?
     @State private var pasteNotice: String?
+    /// False once the note was closed, so a paste still loading is dropped.
+    @State private var isOpen = false
     @AppStorage(InkPickerTool.storageKey) private var storedTools = InkPickerTool.encode(InkPickerTool.defaults)
 
     init(session: VaultSession, path: String, pdf: PDFPages? = nil) {
@@ -134,13 +136,18 @@ struct InkNoteView: View {
                 }
             }
             .onAppear {
-                model.onWrite = { session.didWriteFile() }
+                model.onWrite = { [session] in session.didWriteFile() }
                 #if os(iOS)
+                isOpen = true
                 model.pastePictures = { pastePictures(UIPasteboard.general.itemProviders) }
                 #endif
                 editorID = session.editorAppeared(model)
             }
             .onDisappear {
+                #if os(iOS)
+                isOpen = false
+                model.pastePictures = {}  // it holds this view, and so the model
+                #endif
                 session.editorClosed(editorID)
             }
             .onChange(of: session.contentVersion) { model.reloadIfChangedOnDisk() }
@@ -172,7 +179,9 @@ struct InkNoteView: View {
         }
         Task { @MainActor in
             for provider in providers {
-                guard let picture = await PicturePaste.load(provider), model.isEditable,
+                let picture = await PicturePaste.load(provider)
+                guard isOpen else { return }
+                guard let picture, model.isEditable,
                       let path = session.addImage(picture.data, type: picture.type, named: picture.name) else {
                     pasteNotice = "Jet couldn’t read what was copied as a picture."
                     continue
@@ -736,8 +745,7 @@ struct PDFPagesView: View {
     #if os(macOS)
     /// The PDF page at, or nearest to, a page point.
     private func pageFrame(at point: CGPoint) -> CGRect {
-        pages.frames.min { verticalDistance(from: point.y, to: $0) < verticalDistance(from: point.y, to: $1) }
-            ?? CGRect(x: 0, y: 0, width: InkDocument.pageWidth, height: pages.height)
+        pages.frame(nearest: point.y) ?? CGRect(x: 0, y: 0, width: InkDocument.pageWidth, height: pages.height)
     }
 
     private func updateSearch() {
@@ -930,11 +938,6 @@ private struct PDFPageTile: View {
 }
 
 #if os(macOS)
-/// Distance from page height `y` to the vertical span of `frame` (0 inside it).
-private func verticalDistance(from y: CGFloat, to frame: CGRect) -> CGFloat {
-    y < frame.minY ? frame.minY - y : (y > frame.maxY ? y - frame.maxY : 0)
-}
-
 /// Makes the page take dropped pictures, turning the drop point into page points.
 private struct PictureDropTarget: ViewModifier {
     let session: VaultSession?

@@ -40,6 +40,13 @@ final class PicturePasteTests: XCTestCase {
         XCTAssertTrue(app.scrollViews["ink-page-canvas"].firstMatch.waitForExistence(timeout: 10), app.debugDescription)
     }
 
+    /// Presses Command-V. The simulator loses the first key press after most launches, whatever the key, so
+    /// one that does nothing on the page goes first.
+    private func pressPaste() {
+        app.typeKey(.escape, modifierFlags: [])
+        app.typeKey("v", modifierFlags: .command)
+    }
+
     /// The pasted picture arrives selected, with its Delete button showing.
     private var deletePicture: XCUIElement { app.buttons["Delete"].firstMatch }
 
@@ -56,10 +63,28 @@ final class PicturePasteTests: XCTestCase {
     func testPastesWithCommandV() {
         openNewHandwrittenNote()
         copyPicture()
-        app.typeKey("v", modifierFlags: .command)
+        pressPaste()
         XCTAssertTrue(deletePicture.waitForExistence(timeout: 10), app.debugDescription)
         app.buttons["Undo"].firstMatch.tap()
         XCTAssertTrue(deletePicture.waitForNonExistence(timeout: 5), "Undo takes the picture off")
+    }
+
+    /// Zoomed in and scrolled to the page's far edge, a picture still lands on screen.
+    func testPastesInViewWhenZoomedIn() {
+        openNewHandwrittenNote()
+        let canvas = app.scrollViews["ink-page-canvas"].firstMatch
+        canvas.pinch(withScale: 3, velocity: 3)
+        let hand = app.buttons["Hand"].firstMatch
+        hand.tap()
+        for _ in 0..<3 {
+            canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
+                .press(forDuration: 0.05, thenDragTo: canvas.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5)))
+        }
+        hand.tap()
+        copyPicture()
+        pressPaste()
+        XCTAssertTrue(deletePicture.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(deletePicture.isHittable, "The selected picture is on screen")
     }
 }
 #endif
