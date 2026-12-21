@@ -79,8 +79,8 @@ extension PicturePaste {
             }
         }
         return (pasteboard.pasteboardItems ?? []).compactMap { item in
-            guard let type = pictureType(in: item.types.map(\.rawValue)),
-                  let data = item.data(forType: NSPasteboard.PasteboardType(type)) else { return nil }
+            guard let type = pictureType(in: item.types.map(\.rawValue)) else { return nil }
+            let data = item.data(forType: NSPasteboard.PasteboardType(type))
             return Copied(type: UTType(type), name: nil) { data }
         }
     }

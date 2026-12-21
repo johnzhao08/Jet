@@ -1188,7 +1188,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             // Keeps the picture's proportions; the top-left corner stays put.
             let t = pan.translation(in: view)
             let aspect = start.frame.height / max(start.frame.width, 1)
-            let width = min(max(start.frame.width + max(t.x, t.y / max(aspect, 0.01)) / zoom, 40), InkDocument.pageWidth * 1.5)
+            let width = min(max(start.frame.width + max(t.x, t.y / max(aspect, 0.01)) / zoom, min(40, start.frame.width)), InkDocument.pageWidth * 1.5)
             let frame = CGRect(x: start.frame.minX, y: start.frame.minY, width: width, height: width * aspect)
             pageContent.setFrame(frame, ofImage: id)
             updateImageOverlay()
