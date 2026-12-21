@@ -129,6 +129,30 @@ func checkPictureDrag(work: URL) throws {
     release(340, 200)
     expect(model.movingImageID == nil && frame?.origin == CGPoint(x: 210, y: 130), "a press that never ended doesn't block the next one")
     surface.undoLast()
+    rig.select(.pen)
+    rig.drag(.left, from: rig.windowPoint(600, 400), dx: 60, dy: 0)
+    rig.select(.eraser)
+    press(630, 380, to: CGPoint(x: 630, y: 420))
+    let erased = model.drawing.strokes.isEmpty
+    click(700, 550)
+    surface.undoLast()
+    expect(erased && model.drawing.strokes.count == 1, "…and what it erased can be undone")
+    surface.undoLast()
+    model.textsEdited = { [weak surface, weak model] before, name in
+        guard let surface, let model else { return }
+        surface.recordTexts(from: before, to: model.texts, name: name)
+    }
+    model.addText("Move me", at: CGPoint(x: 500, y: 400))
+    let text = model.texts[0]
+    rig.select(.text)
+    press(CGFloat(text.x) + 10, CGFloat(text.y) + 10, to: CGPoint(x: 600, y: 500))
+    let moved = model.texts[0].origin != text.origin
+    rig.select(.hand)
+    click(700, 550)
+    surface.undoLast()
+    expect(moved && model.texts == [text], "…and so can the text it moved")
+    surface.undoLast()
+    click(300, 200)
     surface.keyDown(with: key("\u{7f}", 51, .command))
     expect(model.images.count == 1, "Command-Delete leaves it alone")
     press(300, 200, to: CGPoint(x: 400, y: 300))
@@ -222,9 +246,9 @@ private func checkPictureDragOnPages(work: URL) throws {
                 .write(to: URL(fileURLWithPath: folder).appendingPathComponent("\(url.lastPathComponent)-\(label).png"))
         }
         var clock: TimeInterval = 1000
-        func send(_ type: NSEvent.EventType, _ point: NSPoint) {
+        func send(_ type: NSEvent.EventType, _ point: NSPoint, _ modifiers: NSEvent.ModifierFlags = []) {
             clock += 0.01
-            window.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: clock,
+            window.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: modifiers, timestamp: clock,
                                                 windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
                                                 pressure: type == .leftMouseUp ? 0 : 1)!)
         }
@@ -240,6 +264,14 @@ private func checkPictureDragOnPages(work: URL) throws {
         settle(0.1)
         expect(scrolled() == 0 && (surface.accessibilityValue() as? String)?.contains("picture selected") == true, "…and a click on it selects it")
         snapshot("selected")
+        if pdf != nil {
+            send(.leftMouseDown, at(200, 150), .command); send(.leftMouseUp, at(200, 150), .command)
+            expect(scrolled() > 100 && (surface.accessibilityValue() as? String)?.contains("picture selected") == false,
+                   "…while Command-click there follows the link, and lets go of the picture")
+            surface.enclosingScrollView?.contentView.scroll(to: .zero)
+            settle(0.1)
+            send(.leftMouseDown, at(200, 150)); send(.leftMouseUp, at(200, 150))
+        }
         send(.leftMouseDown, at(200, 150)); send(.leftMouseDragged, at(300, 200)); send(.leftMouseDragged, at(500, 300))
         settle()
         snapshot("dragging")

@@ -445,9 +445,10 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     }
 
     /// What a press at `point` (in this view) takes hold of on the selected picture: a corner, its inside
-    /// (a nil corner), or nothing.
-    private func grip(at point: CGPoint) -> (image: InkImage, corner: PictureCorner?)? {
-        guard model.isEditable, let image = selectedImage else { return nil }
+    /// (a nil corner), or nothing. A Command-click there still follows a link under it.
+    private func grip(at point: CGPoint, _ modifiers: NSEvent.ModifierFlags) -> (image: InkImage, corner: PictureCorner?)? {
+        guard model.isEditable, let image = selectedImage,
+              !modifiers.contains(.command) || pdfLinks?.link(at: pagePoint(at: point)) == nil else { return nil }
         let rect = viewRect(image.frame)
         // Smaller on a small picture, so there is still an inside to move it by.
         let reach = min(10, max(4, min(rect.width, rect.height) / 4))
@@ -710,7 +711,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         guard visibleRect.contains(mouse) else { return }
         if let drag = pictureDrag {
             (drag.corner?.cursor ?? .closedHand).set()
-        } else if pan == nil, let grip = grip(at: mouse) {
+        } else if pan == nil, let grip = grip(at: mouse, modifiers) {
             (grip.corner?.cursor ?? .openHand).set()
         } else if (pan == nil || pressedLink != nil), canFollowLink(modifiers, at: pagePoint(at: mouse)),
                   pdfLinks?.link(at: pagePoint(at: mouse)) != nil {
@@ -1004,19 +1005,12 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     // MARK: Writing
 
     override func mouseDown(with event: NSEvent) {
-        if case .primary = gestureOwner {
-            // The last press never ended (its release went elsewhere, to an alert say): drop what it was doing.
-            gestureOwner = nil
-            cancelPictureDrag()
-            endPan()
-            pressedLink = nil
-            textDrag = nil
-        }
+        if case .primary = gestureOwner { endInterruptedPress() }
         guard gestureOwner == nil else { return }
         gestureOwner = .primary
         reconcileGeneration(model.generation)
         let local = convert(event.locationInWindow, from: nil)
-        if let grip = grip(at: local) {
+        if let grip = grip(at: local, event.modifierFlags) {
             window?.makeFirstResponder(self)
             pictureDrag = (grip.corner, pagePoint(at: local), event.locationInWindow, grip.image.frame, grip.image.frame, false)
             refreshCursor()
@@ -1081,6 +1075,29 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         }
     }
 
+    /// The last press never ended (its release went elsewhere, to an alert say). What it already changed on the
+    /// page stays, and can be undone; anything else it was doing is dropped.
+    private func endInterruptedPress() {
+        gestureOwner = nil
+        reconcileGeneration(model.generation)
+        cancelPictureDrag()
+        endPan()
+        pressedLink = nil
+        if let drag = textDrag, model.texts != drag.before { recordTexts(from: drag.before, to: model.texts, name: "Move Text") }
+        textDrag = nil
+        if activeTool == .eraser { recordErasing() }
+        activeTool = nil
+        drawingBefore = nil
+        strokeGeneration = nil
+        clearPreview()
+    }
+
+    /// Makes what this press erased one undoable change, unless the note was reloaded meanwhile.
+    private func recordErasing() {
+        guard strokeGeneration == model.generation, let before = drawingBefore, model.drawing != before else { return }
+        record(from: before, to: model.drawing, name: "Erase")
+    }
+
     override func mouseDragged(with event: NSEvent) {
         guard case .primary = gestureOwner else { return }
         reconcileGeneration(model.generation)
@@ -1137,6 +1154,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
                 if movedSincePress(event, from: pan.start) {
                     continuePan(event)
                 } else {
+                    selectImage(nil)
                     follow(link.target)
                 }
             } else if effectiveTool == .hand, model.isEditable, !movedSincePress(event, from: pan.start) {
@@ -1165,18 +1183,12 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
             return
         }
         guard let finished = activeTool else { return }
-        let beforeGesture = drawingBefore
-        let sameGeneration = strokeGeneration == model.generation
+        if finished == .eraser, model.isEditable { recordErasing() }
         activeTool = nil
         drawingBefore = nil
         strokeGeneration = nil
         guard model.isEditable else { clearPreview(); return }
-        if finished == .eraser {
-            if sameGeneration, let beforeGesture, model.drawing != beforeGesture {
-                record(from: beforeGesture, to: model.drawing, name: "Erase")
-            }
-            return
-        }
+        guard finished != .eraser else { return }
         if let releasingPress, !movedSincePress(event, from: releasingPress) {
             clearPreview()
             return
