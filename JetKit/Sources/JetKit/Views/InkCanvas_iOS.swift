@@ -1076,7 +1076,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         let clear = canvas.bounds.inset(by: canvas.adjustedContentInset)
         let middle = CGPoint(x: canvas.bounds.midX / zoom, y: clear.midY / zoom)
         let page = pdf?.frame(nearest: middle.y)
-            ?? CGRect(x: 0, y: 0, width: max(InkDocument.pageWidth, canvas.bounds.maxX / zoom), height: .infinity)
+            ?? CGRect(x: 0, y: 0, width: pageWidth, height: .infinity)
         let frame = InkNoteModel.pictureFrame(pixelSize: pixelSize, at: middle, within: page, maxHeight: clear.height / zoom * 0.6)
         let image = InkImage(path: path, frame: frame)
         let before = pageState
@@ -1162,7 +1162,7 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
             guard let start = imageDragStart else { return }
             let t = pan.translation(in: view)
             var frame = start.frame.offsetBy(dx: t.x / zoom, dy: t.y / zoom)
-            frame.origin.x = min(max(frame.minX, -frame.width + 40), InkDocument.pageWidth - 40)
+            frame.origin.x = min(max(frame.minX, -frame.width + 40), pageWidth - 40)
             frame.origin.y = max(frame.minY, 0)
             pageContent.setFrame(frame, ofImage: id)
             updateImageOverlay()

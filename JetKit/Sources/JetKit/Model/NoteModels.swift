@@ -666,9 +666,11 @@ public final class InkNoteModel: NoteEditor {
     public nonisolated static func pictureFrame(pixelSize: CGSize, at point: CGPoint, within bounds: CGRect,
                                                 maxHeight: CGFloat = 600) -> CGRect {
         let natural = CGSize(width: max(pixelSize.width, 1) / 2, height: max(pixelSize.height, 1) / 2)
-        let fit = min(1, 560 / natural.width, maxHeight / natural.height, (bounds.width - 80) / natural.width,
-                      max(bounds.height - 32, 40) / natural.height)
-        let size = CGSize(width: max(natural.width * fit, 40), height: max(natural.height * fit, 40 * natural.height / natural.width))
+        let fit = min(1, 560 / natural.width, maxHeight / natural.height, (bounds.width - 80) / natural.width)
+        var size = CGSize(width: max(natural.width * fit, 40), height: max(natural.height * fit, 40 * natural.height / natural.width))
+        // Staying whole on a short page matters more than not being narrow.
+        let shrink = min(1, max(bounds.height - 32, 1) / size.height)
+        size = CGSize(width: size.width * shrink, height: size.height * shrink)
         var origin = CGPoint(x: point.x - size.width / 2, y: point.y - size.height / 2)
         origin.x = min(max(origin.x, bounds.minX + 16), max(bounds.minX + 16, bounds.maxX - 16 - size.width))
         origin.y = max(origin.y, bounds.minY + 16)
