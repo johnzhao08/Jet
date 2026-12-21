@@ -655,7 +655,7 @@ public final class InkNoteModel: NoteEditor {
     }
 
     /// Adds a picture (a vault-relative path) centred on `point`, kept inside `bounds` (the page, or
-    /// one PDF page), at about half its pixel size and never wider than most of the page.
+    /// one PDF page), at about half its pixel size and never bigger than most of the page.
     public func addPicture(_ path: String, pixelSize: CGSize, at point: CGPoint, within bounds: CGRect) {
         let frame = Self.pictureFrame(pixelSize: pixelSize, at: point, within: bounds)
         let before = images
@@ -663,9 +663,11 @@ public final class InkNoteModel: NoteEditor {
         if images != before { pictureAdded(before) }
     }
 
-    public nonisolated static func pictureFrame(pixelSize: CGSize, at point: CGPoint, within bounds: CGRect) -> CGRect {
+    public nonisolated static func pictureFrame(pixelSize: CGSize, at point: CGPoint, within bounds: CGRect,
+                                                maxHeight: CGFloat = 600) -> CGRect {
         let natural = CGSize(width: max(pixelSize.width, 1) / 2, height: max(pixelSize.height, 1) / 2)
-        let fit = min(1, 560 / natural.width, 600 / natural.height, (bounds.width - 80) / natural.width)
+        let fit = min(1, 560 / natural.width, maxHeight / natural.height, (bounds.width - 80) / natural.width,
+                      max(bounds.height - 32, 40) / natural.height)
         let size = CGSize(width: max(natural.width * fit, 40), height: max(natural.height * fit, 40 * natural.height / natural.width))
         var origin = CGPoint(x: point.x - size.width / 2, y: point.y - size.height / 2)
         origin.x = min(max(origin.x, bounds.minX + 16), max(bounds.minX + 16, bounds.maxX - 16 - size.width))

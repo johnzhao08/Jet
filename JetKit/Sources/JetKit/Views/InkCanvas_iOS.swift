@@ -1073,13 +1073,12 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
     private func insertImage(_ path: String, pixelSize: CGSize) {
         guard model.isEditable else { return }
         let zoom = max(canvas.zoomScale, 0.01)
-        let visible = CGRect(x: canvas.contentOffset.x / zoom, y: max(0, canvas.contentOffset.y) / zoom,
-                             width: canvas.bounds.width / zoom, height: canvas.bounds.height / zoom)
-        let natural = CGSize(width: max(pixelSize.width, 1) / 2, height: max(pixelSize.height, 1) / 2)
-        let fit = min(1, 560 / natural.width, (visible.height * 0.6) / natural.height, (InkDocument.pageWidth - 80) / natural.width)
-        let size = CGSize(width: max(natural.width * fit, 60), height: max(natural.height * fit, 60 * natural.height / natural.width))
-        let origin = CGPoint(x: (InkDocument.pageWidth - size.width) / 2, y: max(16, visible.midY - size.height / 2))
-        let image = InkImage(path: path, frame: CGRect(origin: origin, size: size))
+        let clear = canvas.bounds.inset(by: canvas.adjustedContentInset)
+        let middle = CGPoint(x: canvas.bounds.midX / zoom, y: clear.midY / zoom)
+        let page = pdf?.frame(nearest: middle.y)
+            ?? CGRect(x: 0, y: 0, width: max(InkDocument.pageWidth, canvas.bounds.maxX / zoom), height: .infinity)
+        let frame = InkNoteModel.pictureFrame(pixelSize: pixelSize, at: middle, within: page, maxHeight: clear.height / zoom * 0.6)
+        let image = InkImage(path: path, frame: frame)
         let before = pageState
         setImages(images + [image])
         registerUndo(from: before, to: pageState, name: "Insert Picture")
