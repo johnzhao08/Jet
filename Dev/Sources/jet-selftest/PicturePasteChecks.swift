@@ -28,6 +28,10 @@ func checkPicturePaste(work: URL) throws {
     let model = InkNoteModel(url: url)
     let view = InkSurfaceView(model: model)
     view.configure(scale: 1, origin: .zero, tool: .pen, swatch: .black, thickness: .medium, dark: false, generation: model.generation)
+    model.pictureAdded = { [weak view, weak model] before in
+        guard let view, let model else { return }
+        view.recordImages(from: before, to: model.images, name: "Insert Picture")
+    }
     let page = CGRect(x: 0, y: 0, width: InkDocument.pageWidth, height: .infinity)
     view.pasteTarget = PicturePasteTarget(session: session, place: { path, pixels, point, bounds in
         model.addPicture(path, pixelSize: pixels, at: point, within: bounds)
@@ -64,6 +68,14 @@ func checkPicturePaste(work: URL) throws {
     expect(view.pastePictures(from: pasteboard, at: spot) && model.images.count == 3, "copied image files paste, others are left out")
     view.undoLast()
     expect(model.images.count == 1, "…as one undoable change")
+
+    // A drop places its picture without the surface, so its undo comes through the model.
+    model.addPicture("Attachments/Dropped.png", pixelSize: CGSize(width: 200, height: 100), at: spot, within: page)
+    view.undoLast()
+    expect(model.images == [pasted].compactMap { $0 }, "undo takes a dropped picture off, not the one pasted before it")
+    view.redoLast()
+    expect(model.images.count == 2, "…and redo puts it back")
+    view.undoLast()
 
     pasteboard.clearContents()
     pasteboard.writeObjects([other as NSURL])

@@ -69,6 +69,10 @@ struct InkSurface: NSViewRepresentable {
             guard let view, let model else { return }
             view.recordTexts(from: before, to: model.texts, name: name)
         }
+        model.pictureAdded = { [weak view, weak model] before in
+            guard let view, let model else { return }
+            view.recordImages(from: before, to: model.images, name: "Insert Picture")
+        }
         model.beginAddingText = { [weak model] in model?.surfaceTool = .text }
         return view
     }
@@ -294,7 +298,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     }
 
     /// Registers a change to the page's pictures so it can be undone.
-    private func recordImages(from old: [InkImage], to new: [InkImage], name: String) {
+    func recordImages(from old: [InkImage], to new: [InkImage], name: String) {
         history.beginUndoGrouping()
         history.registerUndo(withTarget: self) { target in
             MainActor.assumeIsolated { target.restoreImages(old, then: new, name: name) }
@@ -324,17 +328,21 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         guard canPaste(from: pasteboard), let pasteTarget else { return false }
         reconcileGeneration(model.generation)
         var point = point ?? pastePoint
-        let before = model.images
-        for picture in PicturePaste.save(from: pasteboard, in: pasteTarget.session) {
+        let pictures = PicturePaste.save(from: pasteboard, in: pasteTarget.session)
+        guard !pictures.isEmpty else {
+            NSSound.beep()
+            return false
+        }
+        history.beginUndoGrouping()
+        for picture in pictures {
             pasteTarget.place(picture.path, picture.pixels, point, pasteTarget.bounds(point))
             point.x += 24
             point.y += 24
         }
-        guard model.images != before else {
-            NSSound.beep()
-            return false
-        }
-        recordImages(from: before, to: model.images, name: "Paste Picture")
+        history.setActionName("Paste Picture")
+        history.endUndoGrouping()
+        // Undo goes to whatever has focus, which may still be the sidebar. Text being typed keeps it.
+        if textEditor == nil { window?.makeFirstResponder(self) }
         return true
     }
 

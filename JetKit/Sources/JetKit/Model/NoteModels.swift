@@ -352,6 +352,9 @@ public final class InkNoteModel: NoteEditor {
     /// Told after each text change made through `addText`, `updateText`, `moveText` or `removeText`,
     /// with the texts as they were before, so the canvas can make it undoable and redraw.
     @ObservationIgnored public var textsEdited: (_ before: [InkText], _ actionName: String) -> Void = { _, _ in }
+    /// Called after `addPicture` put a picture on the page, with the pictures before, so it can be undone.
+    /// Set by the canvas.
+    @ObservationIgnored var pictureAdded: (_ before: [InkImage]) -> Void = { _ in }
     /// Told, synchronously, when a reload from disk replaced the open editor's draft (see
     /// `reconcileTextDraft()`): with the new draft, or nil when the text was deleted on another device,
     /// so the editor shows it (or closes without putting it back) before anything else can save or close it.
@@ -655,7 +658,9 @@ public final class InkNoteModel: NoteEditor {
     /// one PDF page), at about half its pixel size and never wider than most of the page.
     public func addPicture(_ path: String, pixelSize: CGSize, at point: CGPoint, within bounds: CGRect) {
         let frame = Self.pictureFrame(pixelSize: pixelSize, at: point, within: bounds)
+        let before = images
         imagesChanged(images + [InkImage(path: path, frame: frame)])
+        if images != before { pictureAdded(before) }
     }
 
     public nonisolated static func pictureFrame(pixelSize: CGSize, at point: CGPoint, within bounds: CGRect) -> CGRect {
