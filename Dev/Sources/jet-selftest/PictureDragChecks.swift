@@ -137,7 +137,18 @@ func checkPictureDrag(work: URL) throws {
     click(700, 550)
     surface.undoLast()
     expect(erased && model.drawing.strokes.count == 1, "…and what it erased can be undone")
-    surface.undoLast()
+    rig.select(.pen)
+    rig.drag(.left, from: rig.windowPoint(600, 480), dx: 60, dy: 0)
+    let both = model.drawing
+    rig.select(.eraser)
+    press(630, 380, to: CGPoint(x: 630, y: 420))
+    surface.undoManager?.undo()  // as the Edit menu does
+    click(700, 550)
+    expect(model.drawing.strokes.count == 1 && model.canRedo, "…also with an undo before the next press")
+    surface.redoLast()
+    expect(model.drawing == both, "…which redo then takes back")
+    surface.undoLast(); surface.undoLast()
+    expect(model.drawing.strokes.isEmpty, "…and undo goes on from there")
     model.textsEdited = { [weak surface, weak model] before, name in
         guard let surface, let model else { return }
         surface.recordTexts(from: before, to: model.texts, name: name)
@@ -151,7 +162,12 @@ func checkPictureDrag(work: URL) throws {
     click(700, 550)
     surface.undoLast()
     expect(moved && model.texts == [text], "…and so can the text it moved")
-    surface.undoLast()
+    rig.select(.text)
+    press(CGFloat(text.x) + 10, CGFloat(text.y) + 10, to: CGPoint(x: 600, y: 500))
+    surface.undoManager?.undo()
+    rig.select(.hand)
+    click(700, 550)
+    expect(model.texts.isEmpty && model.canRedo, "…and an undo before the next press isn't undone by it")
     click(300, 200)
     surface.keyDown(with: key("\u{7f}", 51, .command))
     expect(model.images.count == 1, "Command-Delete leaves it alone")

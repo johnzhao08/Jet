@@ -299,6 +299,8 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     /// Puts `drawing` on the page, registering the way back to `other` (this is both undo and redo).
     private func restore(_ drawing: PKDrawing, then other: PKDrawing, name: String) {
         model.drawingChanged(drawing)
+        // An erase still under way counts from here on, or it would record this undo as its own change.
+        if drawingBefore != nil { drawingBefore = model.drawing }
         history.registerUndo(withTarget: self) { target in
             MainActor.assumeIsolated { target.restore(other, then: drawing, name: name) }
         }
@@ -317,6 +319,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
 
     private func restoreTexts(_ texts: [InkText], then other: [InkText], name: String) {
         model.textsChanged(texts)
+        textDrag = nil  // or a drag still under way would put back the texts from before this
         history.registerUndo(withTarget: self) { target in
             MainActor.assumeIsolated { target.restoreTexts(other, then: texts, name: name) }
         }
