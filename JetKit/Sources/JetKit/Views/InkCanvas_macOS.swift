@@ -17,6 +17,9 @@ import PencilKit
 ///   changes. A right-click that doesn't move still opens the context menu.
 /// - Paste puts a copied picture in the middle of what's on screen, as on iPad;
 ///   Paste Picture in the right-click menu puts it where the page was clicked (see `pastePictures`).
+/// - A picture just pasted or dropped is selected, and so is one clicked with the Hand, or chosen with
+///   Move or Resize Picture in its right-click menu whatever the tool. A drag then moves it, or resizes it
+///   by a corner, until a click elsewhere or Escape lets go. Otherwise tools write over pictures as usual.
 /// - With the Add Text tool, a click opens a text editor (an `NSTextView`) on the page at that spot,
 ///   or on the typed text clicked; dragging typed text moves it. Right-clicking typed text with any
 ///   tool offers Edit Text and Delete Text. The page draws committed text; the editor shows the text
@@ -138,6 +141,18 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     /// position then (its clip view's bounds origin).
     private var pan: (start: NSPoint, origin: NSPoint)?
     private var pressedLink: PDFLink?
+
+    /// The picture that a drag moves or resizes (it may since have left the page, see `selectedImage`).
+    private var selectedImageID: String?
+    private let selectionView = PictureSelectionView(frame: .zero)
+    /// A press on the selected picture: its corner (nil: inside it), where it began on the page and in the
+    /// window, the picture's frame then and now, and whether it has been dragged.
+    private var pictureDrag: (corner: PictureCorner?, start: CGPoint, press: NSPoint, before: CGRect, frame: CGRect, moved: Bool)?
+    /// Bumped to cancel a pending clean-up of the dragged picture.
+    private var pictureToken = 0
+    /// Where a press let go of the selected picture with a pen in hand: only a drag from there writes.
+    private var releasingPress: NSPoint?
+
     private enum GestureOwner {
         case primary
         case secondary(NSEvent)
@@ -171,6 +186,8 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         setAccessibilityRole(.group)
         setAccessibilityIdentifier("ink-surface")
         setAccessibilityLabel("Handwriting")
+        selectionView.isHidden = true
+        addSubview(selectionView)
         setAccessibilityHelp("Press and drag with a mouse, trackpad or pen to write on the page.")
     }
 
@@ -179,6 +196,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         var value = count == 1 ? "1 stroke" : "\(count) strokes"
         let texts = model.texts.count
         if texts > 0 { value += texts == 1 ? ", 1 text box" : ", \(texts) text boxes" }
+        if selectedImage != nil { value += ", picture selected" }
         #if DEBUG
         if let pdfLinks {
             if pdfLinks.pages.url != nil, window?.firstResponder === self { value += ", keyboard focused" }
@@ -226,9 +244,11 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         if toolChanged {
             if tool != .text { endTextEditing() }
         }
+        if toolChanged || !editable { selectImage(nil) }
         updatePDFPrefetch()
         if toolChanged { refreshCursor() }
         layoutTextEditor()
+        layoutSelection()
     }
 
     private func reconcileGeneration(_ generation: Int) {
@@ -238,6 +258,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
             refreshUndoState()
             // A text drag under way would put back the texts from before the sync when dropped.
             textDrag = nil
+            cancelPictureDrag()
         }
         self.generation = generation
     }
@@ -249,12 +270,14 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     func undoLast() {
         reconcileGeneration(model.generation)
         endTextEditing()
+        cancelPictureDrag()
         if history.canUndo { history.undo() }
     }
 
     func redoLast() {
         reconcileGeneration(model.generation)
         endTextEditing()
+        cancelPictureDrag()
         if history.canRedo { history.redo() }
     }
 
@@ -312,6 +335,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
 
     private func restoreImages(_ images: [InkImage], then other: [InkImage], name: String) {
         model.imagesChanged(images)
+        layoutSelection()
         history.registerUndo(withTarget: self) { target in
             MainActor.assumeIsolated { target.restoreImages(other, then: images, name: name) }
         }
@@ -360,14 +384,140 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     }
 
     /// Pictures were pasted or dropped (`before`: the page's pictures without them), so that can be undone.
-    /// Undo goes to whatever has focus, which may still be the sidebar, so the page takes it, unless text is
-    /// being typed, on the page or elsewhere (Find).
+    /// Unless text is being typed on the page, the last one is selected to be put in place. The page takes
+    /// focus, which may still be in the sidebar, so that Undo and Escape reach it, but not from other typing (Find).
     func picturesAdded(before: [InkImage], name: String) {
         guard !isPlacingPaste else { return }
         reconcileGeneration(model.generation)
         recordImages(from: before, to: model.images, name: name)
+        guard textEditor == nil else { return }
         if !(window?.firstResponder is NSText) { window?.makeFirstResponder(self) }
+        selectImage(model.images.last?.id)
     }
+
+    // MARK: Moving and resizing pictures
+
+    private var selectedImage: InkImage? {
+        guard let selectedImageID else { return nil }
+        return model.images.first { $0.id == selectedImageID }
+    }
+
+    /// The picture at a page point, the topmost when they overlap.
+    private func image(at point: CGPoint) -> InkImage? {
+        model.images.last { $0.frame.contains(point) }
+    }
+
+    private func selectImage(_ id: String?) {
+        guard id != selectedImageID else { return }
+        cancelPictureDrag()
+        selectionView.picture = nil
+        selectedImageID = id
+        layoutSelection()
+        refreshCursor()
+    }
+
+    @objc private func selectPictureFromMenu(_ item: NSMenuItem) {
+        guard model.isEditable, let id = item.representedObject as? String else { return }
+        window?.makeFirstResponder(self)
+        endTextEditing()
+        selectImage(id)
+    }
+
+    /// The page area this view covers.
+    private var pageArea: CGRect {
+        CGRect(x: origin.x, y: origin.y, width: bounds.width / scale, height: bounds.height / scale)
+    }
+
+    private func viewRect(_ frame: CGRect) -> CGRect {
+        CGRect(x: (frame.minX - origin.x) * scale, y: (frame.minY - origin.y) * scale,
+               width: frame.width * scale, height: frame.height * scale)
+    }
+
+    private func layoutSelection() {
+        guard let image = selectedImage else {
+            selectionView.isHidden = true
+            return
+        }
+        selectionView.surround(viewRect(pictureDrag?.frame ?? image.frame))
+        selectionView.isHidden = false
+    }
+
+    /// What a press at `point` (in this view) takes hold of on the selected picture: a corner, its inside
+    /// (a nil corner), or nothing.
+    private func grip(at point: CGPoint) -> (image: InkImage, corner: PictureCorner?)? {
+        guard model.isEditable, let image = selectedImage else { return nil }
+        let rect = viewRect(image.frame)
+        // Smaller on a small picture, so there is still an inside to move it by.
+        let reach = min(10, max(4, min(rect.width, rect.height) / 4))
+        let corner = PictureCorner.allCases.first {
+            let handle = $0.point(of: rect)
+            return abs(handle.x - point.x) <= reach && abs(handle.y - point.y) <= reach
+        }
+        return corner != nil || rect.contains(point) ? (image, corner) : nil
+    }
+
+    private func continuePictureDrag(_ event: NSEvent) {
+        guard var drag = pictureDrag, let image = selectedImage else { return }
+        if !drag.moved {
+            guard movedSincePress(event, from: drag.press) else { return }
+            drag.moved = true
+            // The page leaves the picture out from here on; it is drawn here instead.
+            pictureToken += 1
+            if let url = pasteTarget.flatMap({ try? $0.session.root.vaultFile(image.path, allowInternalSymlinks: true) }) {
+                selectionView.picture = ImageFiles.cgImage(at: url)
+            }
+            model.movingImageID = image.id
+        }
+        autoscroll(with: event)
+        let point = pagePoint(at: convert(event.locationInWindow, from: nil))
+        let dx = point.x - drag.start.x, dy = point.y - drag.start.y
+        drag.frame = if let corner = drag.corner {
+            PictureMove.resized(drag.before, corner: corner, dx: dx, dy: dy, on: pageArea)
+        } else {
+            PictureMove.moved(drag.before, dx: dx, dy: dy, on: pageArea)
+        }
+        pictureDrag = drag
+        layoutSelection()
+    }
+
+    private func finishPictureDrag() {
+        guard let drag = pictureDrag else { return }
+        pictureDrag = nil
+        if drag.moved {
+            let before = model.images
+            model.imagesChanged(before.map { image in
+                guard image.id == selectedImageID else { return image }
+                var image = image
+                image.frame = drag.frame
+                return image
+            })
+            if model.images != before {
+                recordImages(from: before, to: model.images, name: drag.corner == nil ? "Move Picture" : "Resize Picture")
+            }
+            model.movingImageID = nil
+            // Keep showing it here until the page has drawn it, so it does not blink off.
+            pictureToken += 1
+            let token = pictureToken
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                guard let self, self.pictureToken == token else { return }
+                self.selectionView.picture = nil
+            }
+        }
+        layoutSelection()
+        refreshCursor()
+    }
+
+    /// Drops a drag under way, leaving the picture where it was.
+    private func cancelPictureDrag() {
+        guard pictureDrag != nil else { return }
+        pictureDrag = nil
+        pictureToken += 1
+        selectionView.picture = nil
+        if model.movingImageID != nil { model.movingImageID = nil }
+        layoutSelection()
+    }
+
+    // MARK: Paste commands
 
     /// Edit > Paste while the page has focus.
     @objc func paste(_ sender: Any?) { pastePictures() }
@@ -416,6 +566,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         // Leaving the page (closing the note) keeps what was being typed.
         if newWindow == nil {
             endTextEditing()
+            cancelPictureDrag()
             observeScrolling(of: nil)
         }
         super.viewWillMove(toWindow: newWindow)
@@ -543,7 +694,11 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         guard let window, window.isKeyWindow else { return }
         let mouse = convert(window.mouseLocationOutsideOfEventStream, from: nil)
         guard visibleRect.contains(mouse) else { return }
-        if (pan == nil || pressedLink != nil), canFollowLink(modifiers), pdfLinks?.link(at: pagePoint(at: mouse)) != nil {
+        if let drag = pictureDrag {
+            (drag.corner?.cursor ?? .closedHand).set()
+        } else if pan == nil, let grip = grip(at: mouse) {
+            (grip.corner?.cursor ?? .openHand).set()
+        } else if (pan == nil || pressedLink != nil), canFollowLink(modifiers), pdfLinks?.link(at: pagePoint(at: mouse)) != nil {
             NSCursor.pointingHand.set()
         } else {
             cursor.set()
@@ -580,6 +735,9 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     override func keyDown(with event: NSEvent) {
         if let closeFind, event.charactersIgnoringModifiers == "\u{1b}" {
             closeFind()
+        } else if selectedImage != nil, event.charactersIgnoringModifiers == "\u{1b}" {
+            // Gives up a drag under way first.
+            if pictureDrag != nil { cancelPictureDrag() } else { selectImage(nil) }
         } else {
             super.keyDown(with: event)
         }
@@ -830,6 +988,12 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         gestureOwner = .primary
         reconcileGeneration(model.generation)
         let local = convert(event.locationInWindow, from: nil)
+        if let grip = grip(at: local) {
+            window?.makeFirstResponder(self)
+            pictureDrag = (grip.corner, pagePoint(at: local), event.locationInWindow, grip.image.frame, grip.image.frame, false)
+            refreshCursor()
+            return
+        }
         if canFollowLink(event.modifierFlags), let pdfLinks {
             let point = pagePoint(at: local)
             let link = pdfLinks.link(at: point)
@@ -851,6 +1015,13 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         let wasEditing = textEditor != nil
         window?.makeFirstResponder(self)
         endTextEditing()
+        releasingPress = nil
+        if selectedImage != nil {
+            // A click off the selected picture just lets go of it; with a pen, a drag still writes.
+            selectImage(nil)
+            guard effectiveTool.inks else { return }
+            releasingPress = event.locationInWindow
+        }
         if effectiveTool == .text {
             // A click while typing just finishes the text; the next one places or picks text.
             guard !wasEditing else { return }
@@ -885,6 +1056,10 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     override func mouseDragged(with event: NSEvent) {
         guard case .primary = gestureOwner else { return }
         reconcileGeneration(model.generation)
+        if pictureDrag != nil {
+            continuePictureDrag(event)
+            return
+        }
         if let pan {
             if pressedLink != nil {
                 guard movedSincePress(event, from: pan.start) else { return }
@@ -935,11 +1110,17 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
                 } else {
                     follow(link.target)
                 }
+            } else if effectiveTool == .hand, model.isEditable, !movedSincePress(event, from: pan.start) {
+                selectImage(image(at: pagePoint(at: convert(event.locationInWindow, from: nil)))?.id)
             }
             endPan()
             return
         }
         reconcileGeneration(model.generation)
+        if pictureDrag != nil {
+            finishPictureDrag()
+            return
+        }
         if let drag = textDrag {
             textDrag = nil
             if drag.moved {
@@ -964,6 +1145,10 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
             if sameGeneration, let beforeGesture, model.drawing != beforeGesture {
                 record(from: beforeGesture, to: model.drawing, name: "Erase")
             }
+            return
+        }
+        if let releasingPress, !movedSincePress(event, from: releasingPress) {
+            clearPreview()
             return
         }
         samples.append(sample(from: event))
@@ -999,12 +1184,21 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = sample(from: event).location
         guard model.isEditable, textEditor == nil, let text = model.text(at: point) else {
-            guard canPaste() else { return super.menu(for: event) }
-            let paste = NSMenuItem(title: "Paste Picture", action: #selector(pasteFromMenu(_:)), keyEquivalent: "")
-            paste.representedObject = NSValue(point: point)
-            paste.target = self
+            var items: [NSMenuItem] = []
+            if model.isEditable, let image = image(at: point), image.id != selectedImageID {
+                let select = NSMenuItem(title: "Move or Resize Picture", action: #selector(selectPictureFromMenu(_:)), keyEquivalent: "")
+                select.representedObject = image.id
+                items.append(select)
+            }
+            if canPaste() {
+                let paste = NSMenuItem(title: "Paste Picture", action: #selector(pasteFromMenu(_:)), keyEquivalent: "")
+                paste.representedObject = NSValue(point: point)
+                items.append(paste)
+            }
+            guard !items.isEmpty else { return super.menu(for: event) }
+            items.forEach { $0.target = self }
             let menu = NSMenu()
-            menu.items = [paste]
+            menu.items = items
             return menu
         }
         let menu = NSMenu()
@@ -1031,6 +1225,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     /// Opens an editor on `text`, or on new text at page point `point`.
     func beginTextEditing(_ text: InkText?, at point: CGPoint) {
         endTextEditing()
+        selectImage(nil)
         let editing: InkText
         if let text {
             editing = text

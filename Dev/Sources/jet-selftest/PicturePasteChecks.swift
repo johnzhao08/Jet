@@ -56,6 +56,7 @@ func checkPicturePaste(work: URL) throws {
     expect(paste(), "copied image data pastes")
     let pasted = model.images.first
     expect(model.images.count == 1 && pasted?.frame == CGRect(x: 250, y: 375, width: 100, height: 50), "…centred where it was asked for")
+    expect((view.accessibilityValue() as? String)?.contains("picture selected") == true, "…and selected, to be put in place")
     expect(pasted.flatMap { try? Data(contentsOf: vault.appendingPathComponent($0.path)) } == png, "…its bytes are kept in the vault")
     let saved = try Data(contentsOf: url)
     expect(InkDocument.decode(saved)?.images?.count == 1, "…and it is saved in the note")

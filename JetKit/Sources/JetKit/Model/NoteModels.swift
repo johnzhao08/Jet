@@ -326,6 +326,8 @@ public final class InkNoteModel: NoteEditor {
     @ObservationIgnored public private(set) var drawing = PKDrawing()
     /// Pictures on the page. Observed, so the Mac's read-only view redraws when they change.
     public private(set) var images: [InkImage] = []
+    /// The picture being dragged on the Mac, which the page leaves out so it isn't shown twice.
+    var movingImageID: String?
     /// Typed text on the page (Add Text). Observed, so the page redraws when it changes.
     public private(set) var texts: [InkText] = []
     /// The text being typed in an editor right now, which the page leaves out so it isn't shown twice.

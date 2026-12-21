@@ -1,0 +1,215 @@
+import AppKit
+import SwiftUI
+@testable import JetKit
+
+// Moving and resizing pictures on the Mac: real NSEvents through a real off-screen window to the real
+// writing surface (see PanRig in InkHandChecks), then on the pages as SwiftUI draws them, note and PDF.
+// Uses `expect` from main.swift.
+
+@MainActor
+func checkPictureDrag(work: URL) throws {
+    print("Moving and resizing pictures on the Mac")
+    let page = CGRect(x: 0, y: 0, width: 800, height: 2000)
+    let start = CGRect(x: 100, y: 100, width: 200, height: 100)
+    expect(PictureMove.moved(start, dx: -900, dy: -900, on: page).origin == CGPoint(x: -160, y: 0)
+           && PictureMove.moved(start, dx: 5000, dy: 5000, on: page).origin == CGPoint(x: 760, y: 1960),
+           "a picture can't be dragged out of reach")
+    expect(PictureCorner.allCases.allSatisfy { corner in
+        let way = corner.direction
+        let bigger = PictureMove.resized(start, corner: corner, dx: 40 * way.dx, dy: 0, on: page)
+        let fixed = CGPoint(x: way.dx < 0 ? start.maxX : start.minX, y: way.dy < 0 ? start.maxY : start.minY)
+        let still = CGPoint(x: way.dx < 0 ? bigger.maxX : bigger.minX, y: way.dy < 0 ? bigger.maxY : bigger.minY)
+        return bigger.size == CGSize(width: 240, height: 120) && still == fixed
+    }, "each corner resizes in proportion, away from the opposite one")
+    expect(PictureMove.resized(start, corner: .bottomRight, dx: -900, dy: -900, on: page).size == CGSize(width: 40, height: 20),
+           "a picture can't be shrunk to nothing")
+
+    let url = work.appendingPathComponent("Picture drag.ink")
+    let image = InkImage(path: "Attachments/None.png", frame: start)
+    try InkDocument(paper: .lined, drawing: Data(), images: [image]).encoded().write(to: url)
+    let rig = PanRig(url: url, page: page.size, viewport: CGSize(width: 800, height: 600), start: .zero, tool: .hand)
+    let model = rig.model, surface = rig.surface
+    var frame: CGRect? { model.images.first?.frame }
+    func click(_ x: CGFloat, _ y: CGFloat) { rig.drag(.left, from: rig.windowPoint(x, y), via: []) }
+
+    rig.drag(.left, from: rig.windowPoint(200, 150), dx: 0, dy: -60)
+    expect(frame == start && rig.offset.y == 60, "the Hand still moves the page when it starts on a picture")
+    rig.drag(.left, from: rig.windowPoint(200, 90), dx: 0, dy: 60)
+    click(200, 150)
+    rig.drag(.left, from: rig.windowPoint(200, 150), dx: 50, dy: 30)
+    expect(frame == start.offsetBy(dx: 50, dy: 30) && rig.offset.y == 0, "a clicked picture moves with the pointer, not the page")
+    rig.drag(.left, from: rig.windowPoint(350, 230), dx: 100, dy: 50)
+    expect(frame == CGRect(x: 150, y: 130, width: 300, height: 150), "dragging its corner resizes it")
+    surface.undoLast()
+    expect(frame == start.offsetBy(dx: 50, dy: 30), "undo takes back the resize")
+    surface.undoLast()
+    expect(frame == start && !model.canUndo, "…then the move")
+    surface.redoLast(); surface.redoLast()
+    expect(frame == CGRect(x: 150, y: 130, width: 300, height: 150), "…and redo does both again")
+    model.saveNow()
+    let saved = try Data(contentsOf: url)
+    expect(InkDocument.decode(saved)?.images?.first?.frame == frame, "the note keeps where it was put")
+
+    rig.drag(.left, from: rig.windowPoint(600, 500), dx: 0, dy: -40)
+    expect(rig.offset.y == 40, "beside the picture the Hand moves the page")
+    rig.drag(.left, from: rig.windowPoint(600, 460), dx: 0, dy: 40)
+    click(600, 500)
+    rig.drag(.left, from: rig.windowPoint(300, 200), dx: 0, dy: -40)
+    expect(frame?.minY == 130 && rig.offset.y == 40, "a click beside it lets go of it")
+    rig.drag(.left, from: rig.windowPoint(300, 160), dx: 0, dy: 40)
+
+    // With a pen in hand.
+    rig.select(.pen)
+    rig.drag(.left, from: rig.windowPoint(200, 200), dx: 100, dy: 0)
+    expect(model.drawing.strokes.count == 1 && frame?.minX == 150, "the pen writes over a picture")
+    surface.undoLast()
+    func menuItem(_ title: String, _ x: CGFloat, _ y: CGFloat) -> NSMenuItem? {
+        surface.menu(for: rig.event(.rightMouseDown, at: rig.windowPoint(x, y)))?.items.first { $0.title == title }
+    }
+    expect(menuItem("Move or Resize Picture", 600, 500) == nil, "the menu offers nothing to move beside a picture")
+    let item = menuItem("Move or Resize Picture", 300, 200)
+    expect(item != nil, "…and Move or Resize Picture on one")
+    if let item, let action = item.action { NSApp.sendAction(action, to: item.target, from: item) }
+    rig.drag(.left, from: rig.windowPoint(300, 200), dx: 20, dy: 0)
+    expect(model.drawing.strokes.isEmpty && frame?.minX == 170, "then a drag with the pen moves it")
+    click(600, 500)
+    expect(model.drawing.strokes.isEmpty, "a click beside it leaves no dot")
+    rig.drag(.left, from: rig.windowPoint(300, 200), dx: 20, dy: 0)
+    expect(model.drawing.strokes.count == 1 && frame?.minX == 170, "…and the pen writes over it again")
+    surface.undoLast()
+
+    // Letting go, or losing the picture, in the middle of a drag.
+    func press(_ x: CGFloat, _ y: CGFloat, to end: CGPoint) {
+        rig.window.sendEvent(rig.event(.leftMouseDown, at: rig.windowPoint(x, y)))
+        rig.window.sendEvent(rig.event(.leftMouseDragged, at: rig.windowPoint(end.x, end.y)))
+    }
+    func release(_ x: CGFloat, _ y: CGFloat) { rig.window.sendEvent(rig.event(.leftMouseUp, at: rig.windowPoint(x, y))) }
+    let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: rig.window.windowNumber,
+                                  context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
+    rig.select(.hand)
+    click(300, 200)
+    press(300, 200, to: CGPoint(x: 400, y: 300))
+    expect(model.movingImageID == image.id && frame?.minX == 170, "the page leaves out a picture while it is dragged")
+    surface.keyDown(with: escape)
+    release(400, 300)
+    expect(model.movingImageID == nil && frame?.minX == 170 && model.drawing.strokes.isEmpty, "Escape puts it back")
+    model.saveNow()
+    press(300, 200, to: CGPoint(x: 400, y: 300))
+    let reloaded = InkImage(id: image.id, path: image.path, frame: CGRect(x: 10, y: 20, width: 200, height: 100))
+    try InkDocument(paper: .lined, drawing: Data(), images: [reloaded]).encoded().write(to: url)
+    model.reloadIfChangedOnDisk()
+    release(400, 300)
+    expect(model.movingImageID == nil && model.images == [reloaded], "a sync in the middle of a drag wins over it")
+
+    try checkPictureDragOnPages(work: work)
+}
+
+/// The pages as the app draws them: the moved picture is drawn in its new place and gone from the old one.
+@MainActor
+private func checkPictureDragOnPages(work: URL) throws {
+    let vault = work.appendingPathComponent("picture-drag-vault")
+    try FileManager.default.createDirectory(at: vault.appendingPathComponent("Attachments"), withIntermediateDirectories: true)
+    let context = CGContext(data: nil, width: 400, height: 200, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    context.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: 400, height: 200))
+    context.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+    context.fill(CGRect(x: 0, y: 150, width: 400, height: 50))
+    try NSBitmapImageRep(cgImage: context.makeImage()!).representation(using: .png, properties: [:])!
+        .write(to: vault.appendingPathComponent("Attachments/Blue.png"))
+    let session = VaultSession(ref: VaultRef(name: "Drag", location: vault.path))
+
+    let pdfURL = work.appendingPathComponent("Blank.pdf")
+    var box = CGRect(x: 0, y: 0, width: 600, height: 800)
+    let writer = CGContext(pdfURL as CFURL, mediaBox: &box, nil)!
+    writer.beginPDFPage(nil)
+    writer.endPDFPage()
+    writer.closePDF()
+    let pages = PDFPages(url: pdfURL)
+
+    for (name, pdf) in [("a note", nil), ("a PDF", pages)] as [(String, PDFPages?)] {
+        let url = vault.appendingPathComponent(pdf == nil ? "Drag.ink" : "Drag PDF.ink")
+        let first = CGRect(x: 100, y: 100, width: 200, height: 100)
+        try InkDocument(paper: .blank, drawing: Data(), images: [InkImage(path: "Attachments/Blue.png", frame: first)]).encoded().write(to: url)
+        let model = InkNoteModel(url: url)
+        let size = CGSize(width: InkDocument.pageWidth + 32, height: 600)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let host = NSHostingView(rootView: PictureDragHost(model: model, session: session, pdf: pdf).environment(\.colorScheme, .light))
+        window.contentView = host
+        window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+        window.orderFrontRegardless()
+        func settle(_ seconds: TimeInterval = 0.5) {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+        }
+        settle()
+        func surface(in view: NSView) -> InkSurfaceView? {
+            (view as? InkSurfaceView) ?? view.subviews.lazy.compactMap { surface(in: $0) }.first
+        }
+        guard let surface = surface(in: host) else { expect(false, "\(name) shows its writing surface"); continue }
+        let origin = pdf == nil ? CGPoint.zero : CGPoint(x: 0, y: PDFPages.gap)
+        let scale = model.currentZoom
+        /// A page point in the window.
+        func at(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+            surface.convert(CGPoint(x: (x - origin.x) * scale, y: (y - origin.y) * scale), to: nil)
+        }
+        func isBlue(_ x: CGFloat, _ y: CGFloat) -> Bool {
+            guard let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return false }
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            let pixels = CGFloat(bitmap.pixelsWide) / host.bounds.width
+            let point = at(x, y)
+            guard let color = bitmap.colorAt(x: Int(point.x * pixels), y: Int((host.bounds.height - point.y) * pixels))?
+                .usingColorSpace(.sRGB) else { return false }
+            return color.blueComponent > 0.7 && color.redComponent < 0.4
+        }
+        func snapshot(_ label: String) {
+            guard let folder = ProcessInfo.processInfo.environment["JET_SELFTEST_SNAPSHOTS"],
+                  let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            try? bitmap.representation(using: .png, properties: [:])?
+                .write(to: URL(fileURLWithPath: folder).appendingPathComponent("\(url.lastPathComponent)-\(label).png"))
+        }
+        var clock: TimeInterval = 1000
+        func send(_ type: NSEvent.EventType, _ point: NSPoint) {
+            clock += 0.01
+            window.sendEvent(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: clock,
+                                                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1,
+                                                pressure: type == .leftMouseUp ? 0 : 1)!)
+        }
+        expect(isBlue(200, 170), "\(name) shows its picture")
+        send(.leftMouseDown, at(200, 150)); send(.leftMouseUp, at(200, 150))
+        settle(0.1)
+        snapshot("selected")
+        send(.leftMouseDown, at(200, 150)); send(.leftMouseDragged, at(300, 200)); send(.leftMouseDragged, at(500, 300))
+        settle()
+        snapshot("dragging")
+        expect(isBlue(500, 320) && !isBlue(200, 170), "…only under the pointer while it is dragged")
+        send(.leftMouseUp, at(500, 300))
+        settle()
+        snapshot("moved")
+        expect(isBlue(500, 320) && !isBlue(200, 170), "…and only in its new place once dropped")
+        surface.undoLast()
+        settle()
+        expect(isBlue(200, 170) && !isBlue(500, 320), "…and back where it was after undo")
+    }
+}
+
+private struct PictureDragHost: View {
+    let model: InkNoteModel
+    let session: VaultSession
+    let pdf: PDFPages?
+
+    var body: some View {
+        let _ = model.revision
+        let place: PicturePlacement = { model.addPicture($0, pixelSize: $1, at: $2, within: $3) }
+        if let pdf {
+            PDFPagesView(pages: pdf, drawing: model.drawing, images: model.images, root: session.root,
+                         generation: model.generation, session: session, place: place, writer: model)
+        } else {
+            InkPagesView(drawing: model.drawing, images: model.images, root: session.root, paper: model.paper,
+                         generation: model.generation, session: session, place: place, writer: model)
+        }
+    }
+}
