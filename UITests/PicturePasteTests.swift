@@ -40,10 +40,11 @@ final class PicturePasteTests: XCTestCase {
         XCTAssertTrue(app.scrollViews["ink-page-canvas"].firstMatch.waitForExistence(timeout: 10), app.debugDescription)
     }
 
-    /// Presses Command-V. The simulator loses the first key press after most launches, whatever the key, so
-    /// one that does nothing on the page goes first.
+    /// Presses Command-V. In the simulator the first key pressed with the page (not a text field) focused is
+    /// often lost while its hardware keyboard connects (Command-Z too), so one that does nothing goes first.
     private func pressPaste() {
         app.typeKey(.escape, modifierFlags: [])
+        Thread.sleep(forTimeInterval: 2)
         app.typeKey("v", modifierFlags: .command)
     }
 

@@ -36,12 +36,23 @@ enum PicturePaste {
         let name: String?
     }
 
-    /// Readies a copied picture away from the main thread: a big photo takes a quarter of a second or more
-    /// to scale down, which would hold up writing. `VaultSession.addImage` then keeps the bytes as they are.
-    static func prepare(type: UTType?, name: String?, reading: @escaping @Sendable () -> Data?) async -> Ready? {
+    /// A copied picture that hasn't been readied yet. Reading a file waits until then.
+    struct Copied: Sendable {
+        let type: UTType?
+        let name: String?
+        let reading: @Sendable () -> Data?
+    }
+
+    /// Readies copied pictures away from the main thread, leaving out any that can't be read: a big photo
+    /// takes a quarter of a second or more to scale down, which would hold up writing.
+    /// `VaultSession.addImage` then keeps the bytes as they are.
+    static func prepare(_ copied: [Copied]) async -> [Ready] {
         await Task.detached(priority: .userInitiated) {
-            guard let data = reading(), let ready = ImageFiles.prepareForVault(data, type: type) else { return nil }
-            return Ready(data: ready.data, type: UTType(filenameExtension: ready.ext), name: name)
+            // All read first: a copied file may only be there for a moment.
+            copied.map { ($0, $0.reading()) }.compactMap { picture, data in
+                guard let data, let ready = ImageFiles.prepareForVault(data, type: picture.type) else { return nil }
+                return Ready(data: ready.data, type: UTType(filenameExtension: ready.ext), name: picture.name)
+            }
         }.value
     }
 }
@@ -55,13 +66,6 @@ extension PicturePaste {
         let files = fileURLs(on: pasteboard)
         if !files.isEmpty { return files.contains(where: isPicture) }
         return pictureType(in: pasteboard.types?.map(\.rawValue) ?? []) != nil
-    }
-
-    /// A copied picture that hasn't been readied yet. Reading a file waits until then.
-    struct Copied: Sendable {
-        let type: UTType?
-        let name: String?
-        let reading: @Sendable () -> Data?
     }
 
     @MainActor
@@ -112,7 +116,7 @@ extension PicturePaste {
             _ = provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in continuation.resume(returning: data) }
         }
         guard let data else { return nil }
-        return await prepare(type: UTType(type), name: name) { data }
+        return await prepare([Copied(type: UTType(type), name: name) { data }]).first
     }
 }
 #endif

@@ -15,8 +15,8 @@ import PencilKit
 /// - The Hand tool, or a drag with the right mouse button whatever the tool, moves the page around by
 ///   scrolling that same scroll view, so zoom and scroll limits stay its own and nothing on the page
 ///   changes. A right-click that doesn't move still opens the context menu.
-/// - Paste puts a copied picture on the page: under the pointer, or in the middle of what's on screen
-///   when the pointer is elsewhere (see `pastePictures`).
+/// - Paste puts a copied picture in the middle of what's on screen, as on iPad;
+///   Paste Picture in the right-click menu puts it where the page was clicked (see `pastePictures`).
 /// - With the Add Text tool, a click opens a text editor (an `NSTextView`) on the page at that spot,
 ///   or on the typed text clicked; dragging typed text moves it. Right-clicking typed text with any
 ///   tool offers Edit Text and Delete Text. The page draws committed text; the editor shows the text
@@ -88,6 +88,8 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     var pasteTarget: PicturePasteTarget?
     /// True while pasted pictures are being placed: together they are one undoable change.
     private var isPlacingPaste = false
+    /// The latest paste, which the next one waits for so they land in the order they were made.
+    private var lastPaste: Task<Void, Never>?
     /// True once the page was closed, so a paste still being readied is dropped.
     private var isClosed = false
     private let model: InkNoteModel
@@ -323,25 +325,24 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     }
 
     /// Puts the copied pictures on the page around `point` (page points), as one undoable change, once they
-    /// are readied (nil: there is nothing to paste). Without a point they go under the pointer, or in the
-    /// middle of what's on screen if it's elsewhere.
+    /// are readied (nil: there is nothing to paste). Without a point they go in the middle of what's on screen.
     @discardableResult
     func pastePictures(from pasteboard: NSPasteboard = .general, at point: CGPoint? = nil) -> Task<Void, Never>? {
         guard canPaste(from: pasteboard), let pasteTarget else { return nil }
-        let point = point ?? pastePoint
+        let point = point ?? pagePoint(at: CGPoint(x: visibleRect.midX, y: visibleRect.midY))
         let copied = PicturePaste.copied(on: pasteboard)
-        return Task { [weak self] in
-            var pictures: [PicturePaste.Ready] = []
-            for picture in copied {
-                if let ready = await PicturePaste.prepare(type: picture.type, name: picture.name, reading: picture.reading) {
-                    pictures.append(ready)
-                }
-            }
-            self?.place(pictures, around: point, in: pasteTarget)
+        let earlier = lastPaste
+        let paste = Task { [weak self] in
+            let pictures = await PicturePaste.prepare(copied)
+            await earlier?.value
+            self?.place(pictures, of: copied.count, around: point, in: pasteTarget)
         }
+        lastPaste = paste
+        return paste
     }
 
-    private func place(_ pictures: [PicturePaste.Ready], around point: CGPoint, in target: PicturePasteTarget) {
+    /// Beeps when some of the `copied` pictures couldn't be read or kept.
+    private func place(_ pictures: [PicturePaste.Ready], of copied: Int, around point: CGPoint, in target: PicturePasteTarget) {
         guard !isClosed, model.isEditable else { return }
         var point = point
         let before = model.images
@@ -354,30 +355,18 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
             point.y += 24
         }
         isPlacingPaste = false
-        guard model.images != before else {
-            NSSound.beep()
-            return
-        }
-        picturesAdded(before: before, name: "Paste Picture")
+        if model.images != before { picturesAdded(before: before, name: "Paste Picture") }
+        if model.images.count - before.count < copied { NSSound.beep() }
     }
 
     /// Pictures were pasted or dropped (`before`: the page's pictures without them), so that can be undone.
     /// Undo goes to whatever has focus, which may still be the sidebar, so the page takes it, unless text is
-    /// being typed.
+    /// being typed, on the page or elsewhere (Find).
     func picturesAdded(before: [InkImage], name: String) {
         guard !isPlacingPaste else { return }
         reconcileGeneration(model.generation)
         recordImages(from: before, to: model.images, name: name)
-        if textEditor == nil { window?.makeFirstResponder(self) }
-    }
-
-    private var pastePoint: CGPoint {
-        let visible = visibleRect
-        if let window {
-            let mouse = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-            if visible.contains(mouse) { return pagePoint(at: mouse) }
-        }
-        return pagePoint(at: CGPoint(x: visible.midX, y: visible.midY))
+        if !(window?.firstResponder is NSText) { window?.makeFirstResponder(self) }
     }
 
     /// Edit > Paste while the page has focus.

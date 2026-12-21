@@ -82,6 +82,18 @@ func checkPicturePaste(work: URL) throws {
     expect(paste() && model.images.count == 3, "several copied pictures that aren't files all paste")
     view.undoLast()
 
+    // A big picture takes longer to ready than a small one, but still lands first.
+    let big = CGContext(data: nil, width: 4000, height: 3000, bitsPerComponent: 8, bytesPerRow: 0,
+                        space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    pasteboard.clearContents()
+    pasteboard.setData(NSBitmapImageRep(cgImage: big.makeImage()!).representation(using: .png, properties: [:]), forType: .png)
+    let earlier = view.pastePictures(from: pasteboard, at: spot)
+    pasteboard.clearContents()
+    pasteboard.setData(png, forType: .png)
+    expect(paste() && model.images.count == 3 && model.images.last?.frame.width == 100, "two pastes in a row land in that order")
+    if let earlier { waitFor(earlier) }
+    view.undoLast(); view.undoLast()
+
     // A drop places its picture without the surface, so its undo comes through the model.
     model.addPicture("Attachments/Dropped.png", pixelSize: CGSize(width: 200, height: 100), at: spot, within: page)
     view.undoLast()
@@ -110,9 +122,23 @@ func checkPicturePaste(work: URL) throws {
     expect(try! FileManager.default.contentsOfDirectory(atPath: vault.appendingPathComponent("Attachments").path).count == files
            && model.images.count == 1, "a paste still loading when the note closes is dropped")
 
+    // Command-V, with the page scrolled down.
+    let scrolledURL = vault.appendingPathComponent("Scrolled.ink")
+    try InkDocument(paper: .lined, drawing: Data()).encoded().write(to: scrolledURL)
+    let rig = PanRig(url: scrolledURL, page: CGSize(width: 1000, height: 3000), viewport: CGSize(width: 1000, height: 600),
+                     start: CGPoint(x: 0, y: 1000), tool: .hand)
+    rig.surface.pasteTarget = PicturePasteTarget(session: session, place: { path, pixels, point, bounds in
+        rig.model.addPicture(path, pixelSize: pixels, at: point, within: bounds)
+    }, bounds: { _ in page })
+    if let pasting = rig.surface.pastePictures(from: pasteboard) { waitFor(pasting) }
+    expect(rig.model.images.first.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) } == CGPoint(x: 500, y: 1300),
+           "Command-V pastes in the middle of what's on screen")
+
     let slide = CGRect(x: 0, y: 24, width: 1024, height: 576)
     let tall = InkNoteModel.pictureFrame(pixelSize: CGSize(width: 1000, height: 2000), at: CGPoint(x: 512, y: 590), within: slide)
-    expect(slide.contains(tall), "a tall picture is fitted onto a short PDF page")
+    let strip = InkNoteModel.pictureFrame(pixelSize: CGSize(width: 100, height: 2000), at: CGPoint(x: 512, y: 590), within: slide)
+    expect(slide.contains(tall) && slide.contains(strip) && abs(strip.height / strip.width - 20) < 0.01,
+           "a tall picture is fitted onto a short PDF page")
 
     checkClosedNoteIsFreed(session: session)
 }
