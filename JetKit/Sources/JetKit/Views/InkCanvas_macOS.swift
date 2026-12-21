@@ -336,6 +336,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     private func restoreImages(_ images: [InkImage], then other: [InkImage], name: String) {
         model.imagesChanged(images)
         layoutSelection()
+        refreshCursor()
         history.registerUndo(withTarget: self) { target in
             MainActor.assumeIsolated { target.restoreImages(other, then: images, name: name) }
         }
@@ -423,9 +424,10 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         selectImage(id)
     }
 
-    /// The page area this view covers.
-    private var pageArea: CGRect {
-        CGRect(x: origin.x, y: origin.y, width: bounds.width / scale, height: bounds.height / scale)
+    private var pictureLimits: PictureLimits {
+        var limits = PictureLimits(area: CGRect(x: origin.x, y: origin.y, width: bounds.width / scale, height: bounds.height / scale))
+        if let pasteTarget { limits.page = pasteTarget.bounds }
+        return limits
     }
 
     private func viewRect(_ frame: CGRect) -> CGRect {
@@ -456,7 +458,8 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         return corner != nil || rect.contains(point) ? (image, corner) : nil
     }
 
-    private func continuePictureDrag(_ event: NSEvent) {
+    /// Moves or resizes the pressed picture to where `event` is.
+    private func dragPicture(_ event: NSEvent) {
         guard var drag = pictureDrag, let image = selectedImage else { return }
         if !drag.moved {
             guard movedSincePress(event, from: drag.press) else { return }
@@ -468,13 +471,13 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
             }
             model.movingImageID = image.id
         }
-        autoscroll(with: event)
+        if event.type == .leftMouseDragged { autoscroll(with: event) }
         let point = pagePoint(at: convert(event.locationInWindow, from: nil))
         let dx = point.x - drag.start.x, dy = point.y - drag.start.y
         drag.frame = if let corner = drag.corner {
-            PictureMove.resized(drag.before, corner: corner, dx: dx, dy: dy, on: pageArea)
+            pictureLimits.resizing(drag.before, corner: corner, dx: dx, dy: dy)
         } else {
-            PictureMove.moved(drag.before, dx: dx, dy: dy, on: pageArea)
+            pictureLimits.keeping(drag.before.offsetBy(dx: dx, dy: dy))
         }
         pictureDrag = drag
         layoutSelection()
@@ -525,6 +528,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         selectionView.picture = nil
         if model.movingImageID != nil { model.movingImageID = nil }
         layoutSelection()
+        refreshCursor()
     }
 
     // MARK: Paste commands
@@ -708,15 +712,18 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
             (drag.corner?.cursor ?? .closedHand).set()
         } else if pan == nil, let grip = grip(at: mouse) {
             (grip.corner?.cursor ?? .openHand).set()
-        } else if (pan == nil || pressedLink != nil), canFollowLink(modifiers), pdfLinks?.link(at: pagePoint(at: mouse)) != nil {
+        } else if (pan == nil || pressedLink != nil), canFollowLink(modifiers, at: pagePoint(at: mouse)),
+                  pdfLinks?.link(at: pagePoint(at: mouse)) != nil {
             NSCursor.pointingHand.set()
         } else {
             cursor.set()
         }
     }
 
-    private func canFollowLink(_ modifiers: NSEvent.ModifierFlags) -> Bool {
-        effectiveTool == .hand || !model.isEditable || modifiers.contains(.command)
+    /// Whether a click at a page point follows a link there. A Hand click on a picture selects the picture.
+    private func canFollowLink(_ modifiers: NSEvent.ModifierFlags, at point: CGPoint) -> Bool {
+        if !model.isEditable || modifiers.contains(.command) { return true }
+        return effectiveTool == .hand && image(at: point) == nil
     }
 
     private func follow(_ target: PDFLink.Target) {
@@ -997,6 +1004,14 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
     // MARK: Writing
 
     override func mouseDown(with event: NSEvent) {
+        if case .primary = gestureOwner {
+            // The last press never ended (its release went elsewhere, to an alert say): drop what it was doing.
+            gestureOwner = nil
+            cancelPictureDrag()
+            endPan()
+            pressedLink = nil
+            textDrag = nil
+        }
         guard gestureOwner == nil else { return }
         gestureOwner = .primary
         reconcileGeneration(model.generation)
@@ -1007,7 +1022,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
             refreshCursor()
             return
         }
-        if canFollowLink(event.modifierFlags), let pdfLinks {
+        if canFollowLink(event.modifierFlags, at: pagePoint(at: local)), let pdfLinks {
             let point = pagePoint(at: local)
             let link = pdfLinks.link(at: point)
             // A click while the page is loading starts a pan, keeping PDFKit off the event path.
@@ -1070,7 +1085,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         guard case .primary = gestureOwner else { return }
         reconcileGeneration(model.generation)
         if pictureDrag != nil {
-            continuePictureDrag(event)
+            dragPicture(event)
             return
         }
         if let pan {
@@ -1096,6 +1111,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
             return
         }
         guard let activeTool else { return }
+        if let press = releasingPress, movedSincePress(event, from: press) { releasingPress = nil }
         let point = sample(from: event)
         if activeTool == .eraser {
             erase(to: point.location)
@@ -1131,6 +1147,7 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
         }
         reconcileGeneration(model.generation)
         if pictureDrag != nil {
+            dragPicture(event)  // the last drag event can be short of where it was let go
             finishPictureDrag()
             return
         }
@@ -1196,32 +1213,25 @@ final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidatio
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = sample(from: event).location
-        guard model.isEditable, textEditor == nil, let text = model.text(at: point) else {
-            var items: [NSMenuItem] = []
-            if model.isEditable, let image = image(at: point), image.id != selectedImageID {
-                let select = NSMenuItem(title: "Move or Resize Picture", action: #selector(selectPictureFromMenu(_:)), keyEquivalent: "")
-                select.representedObject = image.id
-                items.append(select)
-            }
-            if canPaste() {
-                let paste = NSMenuItem(title: "Paste Picture", action: #selector(pasteFromMenu(_:)), keyEquivalent: "")
-                paste.representedObject = NSValue(point: point)
-                items.append(paste)
-            }
-            guard !items.isEmpty else { return super.menu(for: event) }
-            items.forEach { $0.target = self }
-            let menu = NSMenu()
-            menu.items = items
-            return menu
+        var items: [NSMenuItem] = []
+        func add(_ title: String, _ action: Selector, _ object: Any) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.representedObject = object
+            item.target = self
+            items.append(item)
         }
+        let text = model.isEditable && textEditor == nil ? model.text(at: point) : nil
+        if let text {
+            add("Edit Text", #selector(editTextFromMenu(_:)), text.id)
+            add("Delete Text", #selector(deleteTextFromMenu(_:)), text.id)
+        }
+        if model.isEditable, let image = image(at: point), image.id != selectedImageID {
+            add("Move or Resize Picture", #selector(selectPictureFromMenu(_:)), image.id)
+        }
+        if text == nil, canPaste() { add("Paste Picture", #selector(pasteFromMenu(_:)), NSValue(point: point)) }
+        guard !items.isEmpty else { return super.menu(for: event) }
         let menu = NSMenu()
-        let edit = NSMenuItem(title: "Edit Text", action: #selector(editTextFromMenu(_:)), keyEquivalent: "")
-        edit.representedObject = text.id
-        edit.target = self
-        let delete = NSMenuItem(title: "Delete Text", action: #selector(deleteTextFromMenu(_:)), keyEquivalent: "")
-        delete.representedObject = text.id
-        delete.target = self
-        menu.items = [edit, delete]
+        menu.items = items
         return menu
     }
 

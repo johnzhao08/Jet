@@ -31,28 +31,47 @@ enum PictureCorner: CaseIterable {
     }
 }
 
-/// Where a dragged picture goes, in page points. The limits match the iPad's.
-enum PictureMove {
-    /// How much of a picture always stays on the page, so it can be reached again.
+/// Where a dragged picture may go, in page points.
+struct PictureLimits {
+    /// How much of a picture always stays on a page, so it can be seen and reached again.
     private static let reachable: CGFloat = 40
 
-    static func moved(_ frame: CGRect, dx: CGFloat, dy: CGFloat, on page: CGRect) -> CGRect {
-        var frame = frame.offsetBy(dx: dx, dy: dy)
-        frame.origin.x = min(max(frame.minX, page.minX - frame.width + reachable), page.maxX - reachable)
-        frame.origin.y = max(min(frame.minY, page.maxY - reachable), page.minY)
-        return frame
+    /// The whole page, or on a PDF everything from its first page to its last.
+    let area: CGRect
+    /// The page at, or nearest to, a point: on a PDF nothing in the gaps between pages is drawn.
+    var page: (CGPoint) -> CGRect = { _ in .infinite }
+
+    /// `frame`, moved no further than it takes to be somewhere it may go.
+    func keeping(_ frame: CGRect) -> CGRect {
+        let page = page(CGPoint(x: frame.midX, y: frame.midY)).intersection(area)
+        let high = min(Self.reachable, frame.height)
+        var kept = frame
+        kept.origin.x = min(max(frame.minX, page.minX - frame.width + Self.reachable), page.maxX - Self.reachable)
+        kept.origin.y = max(min(max(frame.minY, page.minY - frame.height + high), page.maxY - high), area.minY)
+        return kept
     }
 
-    /// Keeps the picture's proportions; the corner opposite the dragged one stays put.
-    static func resized(_ frame: CGRect, corner: PictureCorner, dx: CGFloat, dy: CGFloat, on page: CGRect) -> CGRect {
-        let aspect = frame.height / max(frame.width, 1)
+    /// `frame` with `corner` dragged by (`dx`, `dy`). It keeps its proportions, following the drag along its
+    /// diagonal, and the opposite corner stays put, so it stops growing or shrinking at the limits.
+    func resizing(_ frame: CGRect, corner: PictureCorner, dx: CGFloat, dy: CGFloat) -> CGRect {
         let way = corner.direction
-        let width = min(max(frame.width + max(dx * way.dx, dy * way.dy / max(aspect, 0.01)), min(40, frame.width)), InkDocument.pageWidth * 1.5)
-        let size = CGSize(width: width, height: width * aspect)
-        let resized = CGRect(x: way.dx < 0 ? frame.maxX - size.width : frame.minX,
-                             y: way.dy < 0 ? frame.maxY - size.height : frame.minY,
-                             width: size.width, height: size.height)
-        return moved(resized, dx: 0, dy: 0, on: page)
+        let aspect = frame.height / max(frame.width, 1)
+        func sized(_ width: CGFloat) -> CGRect {
+            let height = width * aspect
+            return CGRect(x: way.dx < 0 ? frame.maxX - width : frame.minX, y: way.dy < 0 ? frame.maxY - height : frame.minY,
+                          width: width, height: height)
+        }
+        func fits(_ width: CGFloat) -> Bool { keeping(sized(width)) == sized(width) }
+        let along = (dx * way.dx + dy * way.dy * aspect) / (1 + aspect * aspect)
+        let wanted = min(max(frame.width + along, min(40, frame.width)), max(InkDocument.pageWidth * 1.5, frame.width))
+        guard !fits(wanted) else { return sized(wanted) }
+        // The size nearest to it that fits, found by halving.
+        var good = frame.width, bad = wanted
+        for _ in 0..<20 {
+            let middle = (good + bad) / 2
+            if fits(middle) { good = middle } else { bad = middle }
+        }
+        return sized(good)
     }
 }
 

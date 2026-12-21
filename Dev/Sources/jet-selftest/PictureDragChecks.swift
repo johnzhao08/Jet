@@ -11,21 +11,34 @@ func checkPictureDrag(work: URL) throws {
     print("Moving and resizing pictures on the Mac")
     let page = CGRect(x: 0, y: 0, width: 800, height: 2000)
     let start = CGRect(x: 100, y: 100, width: 200, height: 100)
-    expect(PictureMove.moved(start, dx: -900, dy: -900, on: page).origin == CGPoint(x: -160, y: 0)
-           && PictureMove.moved(start, dx: 5000, dy: 5000, on: page).origin == CGPoint(x: 760, y: 1960),
+    let limits = PictureLimits(area: page)
+    expect(limits.keeping(start.offsetBy(dx: -900, dy: -900)).origin == CGPoint(x: -160, y: 0)
+           && limits.keeping(start.offsetBy(dx: 5000, dy: 5000)).origin == CGPoint(x: 760, y: 1960),
            "a picture can't be dragged out of reach")
+    func opposite(_ corner: PictureCorner, of frame: CGRect) -> CGPoint {
+        CGPoint(x: corner.direction.dx < 0 ? frame.maxX : frame.minX, y: corner.direction.dy < 0 ? frame.maxY : frame.minY)
+    }
     expect(PictureCorner.allCases.allSatisfy { corner in
         let way = corner.direction
-        let bigger = PictureMove.resized(start, corner: corner, dx: 40 * way.dx, dy: 0, on: page)
-        let fixed = CGPoint(x: way.dx < 0 ? start.maxX : start.minX, y: way.dy < 0 ? start.maxY : start.minY)
-        let still = CGPoint(x: way.dx < 0 ? bigger.maxX : bigger.minX, y: way.dy < 0 ? bigger.maxY : bigger.minY)
-        return bigger.size == CGSize(width: 240, height: 120) && still == fixed
+        let bigger = limits.resizing(start, corner: corner, dx: 40 * way.dx, dy: 20 * way.dy)
+        return bigger.size == CGSize(width: 240, height: 120) && opposite(corner, of: bigger) == opposite(corner, of: start)
     }, "each corner resizes in proportion, away from the opposite one")
-    expect(PictureMove.resized(start, corner: .bottomRight, dx: -900, dy: -900, on: page).size == CGSize(width: 40, height: 20),
+    expect(limits.resizing(start, corner: .bottomRight, dx: -40, dy: 0).width < 190
+           && limits.resizing(start, corner: .bottomRight, dx: 0, dy: -40).width < 190, "dragging straight in or straight up shrinks it too")
+    expect(limits.resizing(start, corner: .bottomRight, dx: -900, dy: -900).size == CGSize(width: 40, height: 20),
            "a picture can't be shrunk to nothing")
     let narrow = CGRect(x: 100, y: 100, width: 27, height: 540)
-    expect(PictureMove.resized(narrow, corner: .bottomRight, dx: -5, dy: -5, on: page).size == narrow.size,
+    expect(limits.resizing(narrow, corner: .bottomRight, dx: -5, dy: -5).size == narrow.size,
            "…and one that starts narrower doesn't jump wider")
+    let high = limits.resizing(CGRect(x: 100, y: 10, width: 200, height: 100), corner: .topLeft, dx: -100, dy: -50)
+    expect(abs(high.minY) < 0.01 && abs(high.height - 110) < 0.01 && abs(high.maxX - 300) < 0.01 && abs(high.maxY - 110) < 0.01,
+           "at the top of the page it stops growing, and the opposite corner stays put")
+    let first = CGRect(x: 0, y: 24, width: 800, height: 500), second = CGRect(x: 0, y: 548, width: 800, height: 500)
+    let pdf = PictureLimits(area: CGRect(x: 0, y: 24, width: 800, height: 1024), page: { $0.y < 536 ? first : second })
+    expect((500...560).allSatisfy { y in
+        let kept = pdf.keeping(CGRect(x: 100, y: CGFloat(y), width: 40, height: 20))
+        return first.contains(kept) || second.contains(kept)
+    }, "a small picture can't be lost between two PDF pages")
 
     let url = work.appendingPathComponent("Picture drag.ink")
     let image = InkImage(path: "Attachments/None.png", frame: start)
@@ -34,6 +47,11 @@ func checkPictureDrag(work: URL) throws {
     let model = rig.model, surface = rig.surface
     var frame: CGRect? { model.images.first?.frame }
     func click(_ x: CGFloat, _ y: CGFloat) { rig.drag(.left, from: rig.windowPoint(x, y), via: []) }
+    func press(_ x: CGFloat, _ y: CGFloat, to end: CGPoint) {
+        rig.window.sendEvent(rig.event(.leftMouseDown, at: rig.windowPoint(x, y)))
+        rig.window.sendEvent(rig.event(.leftMouseDragged, at: rig.windowPoint(end.x, end.y)))
+    }
+    func release(_ x: CGFloat, _ y: CGFloat) { rig.window.sendEvent(rig.event(.leftMouseUp, at: rig.windowPoint(x, y))) }
 
     rig.drag(.left, from: rig.windowPoint(200, 150), dx: 0, dy: -60)
     expect(frame == start && rig.offset.y == 60, "the Hand still moves the page when it starts on a picture")
@@ -72,21 +90,24 @@ func checkPictureDrag(work: URL) throws {
     expect(menuItem("Move or Resize Picture", 600, 500) == nil, "the menu offers nothing to move beside a picture")
     let item = menuItem("Move or Resize Picture", 300, 200)
     expect(item != nil, "…and Move or Resize Picture on one")
+    model.addText("On top", at: CGPoint(x: 200, y: 180))
+    let menu = surface.menu(for: rig.event(.rightMouseDown, at: rig.windowPoint(210, 190)))?.items.map(\.title)
+    expect(menu == ["Edit Text", "Delete Text", "Move or Resize Picture"], "…also where typed text covers it (\(menu ?? []))")
+    if let text = model.texts.first { model.removeText(text.id) }
     if let item, let action = item.action { NSApp.sendAction(action, to: item.target, from: item) }
     rig.drag(.left, from: rig.windowPoint(300, 200), dx: 20, dy: 0)
     expect(model.drawing.strokes.isEmpty && frame?.minX == 170, "then a drag with the pen moves it")
     click(600, 500)
     expect(model.drawing.strokes.isEmpty, "a click beside it leaves no dot")
+    if let item, let action = item.action { NSApp.sendAction(action, to: item.target, from: item) }
+    rig.drag(.left, from: rig.windowPoint(600, 400), via: [(650, 450), (600, 500), (550, 450), (600, 400)].map { rig.windowPoint($0.0, $0.1) })
+    expect(model.drawing.strokes.count == 1, "…but a loop drawn back to where it began is kept")
+    surface.undoLast()
     rig.drag(.left, from: rig.windowPoint(300, 200), dx: 20, dy: 0)
     expect(model.drawing.strokes.count == 1 && frame?.minX == 170, "…and the pen writes over it again")
     surface.undoLast()
 
     // Letting go, or losing the picture, in the middle of a drag.
-    func press(_ x: CGFloat, _ y: CGFloat, to end: CGPoint) {
-        rig.window.sendEvent(rig.event(.leftMouseDown, at: rig.windowPoint(x, y)))
-        rig.window.sendEvent(rig.event(.leftMouseDragged, at: rig.windowPoint(end.x, end.y)))
-    }
-    func release(_ x: CGFloat, _ y: CGFloat) { rig.window.sendEvent(rig.event(.leftMouseUp, at: rig.windowPoint(x, y))) }
     func key(_ character: String, _ code: UInt16, _ modifiers: NSEvent.ModifierFlags = []) -> NSEvent {
         NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: rig.window.windowNumber,
                          context: nil, characters: character, charactersIgnoringModifiers: character, isARepeat: false, keyCode: code)!
@@ -99,6 +120,15 @@ func checkPictureDrag(work: URL) throws {
     surface.keyDown(with: escape)
     release(400, 300)
     expect(model.movingImageID == nil && frame?.minX == 170 && model.drawing.strokes.isEmpty, "Escape puts it back")
+    press(300, 200, to: CGPoint(x: 310, y: 200))
+    release(330, 220)
+    expect(frame?.origin == CGPoint(x: 200, y: 150), "it lands where it was let go, past the last drag event")
+    surface.undoLast()
+    press(300, 200, to: CGPoint(x: 400, y: 300))
+    press(300, 200, to: CGPoint(x: 340, y: 200))
+    release(340, 200)
+    expect(model.movingImageID == nil && frame?.origin == CGPoint(x: 210, y: 130), "a press that never ended doesn't block the next one")
+    surface.undoLast()
     surface.keyDown(with: key("\u{7f}", 51, .command))
     expect(model.images.count == 1, "Command-Delete leaves it alone")
     press(300, 200, to: CGPoint(x: 400, y: 300))
@@ -140,6 +170,9 @@ private func checkPictureDragOnPages(work: URL) throws {
     var box = CGRect(x: 0, y: 0, width: 600, height: 800)
     let writer = CGContext(pdfURL as CFURL, mediaBox: &box, nil)!
     writer.beginPDFPage(nil)
+    // A link across the top of the page, under the picture, to further down.
+    writer.addDestination("below" as CFString, at: CGPoint(x: 0, y: 500))
+    writer.setDestination("below" as CFString, for: CGRect(x: 0, y: 600, width: 600, height: 200))
     writer.endPDFPage()
     writer.closePDF()
     let pages = PDFPages(url: pdfURL)
@@ -196,8 +229,16 @@ private func checkPictureDragOnPages(work: URL) throws {
                                                 pressure: type == .leftMouseUp ? 0 : 1)!)
         }
         expect(isBlue(200, 170), "\(name) shows its picture")
+        func scrolled() -> CGFloat { surface.enclosingScrollView?.contentView.bounds.minY ?? 0 }
+        if pdf != nil {
+            send(.leftMouseDown, at(600, 150)); send(.leftMouseUp, at(600, 150))
+            expect(scrolled() > 100, "…over a link, which a click beside the picture follows")
+            surface.enclosingScrollView?.contentView.scroll(to: .zero)
+            settle(0.1)
+        }
         send(.leftMouseDown, at(200, 150)); send(.leftMouseUp, at(200, 150))
         settle(0.1)
+        expect(scrolled() == 0 && (surface.accessibilityValue() as? String)?.contains("picture selected") == true, "…and a click on it selects it")
         snapshot("selected")
         send(.leftMouseDown, at(200, 150)); send(.leftMouseDragged, at(300, 200)); send(.leftMouseDragged, at(500, 300))
         settle()
