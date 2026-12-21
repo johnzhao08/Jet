@@ -15,6 +15,8 @@ import PencilKit
 /// - The Hand tool, or a drag with the right mouse button whatever the tool, moves the page around by
 ///   scrolling that same scroll view, so zoom and scroll limits stay its own and nothing on the page
 ///   changes. A right-click that doesn't move still opens the context menu.
+/// - Paste puts a copied picture on the page: under the pointer, or in the middle of what's on screen
+///   when the pointer is elsewhere (see `pastePictures`).
 /// - With the Add Text tool, a click opens a text editor (an `NSTextView`) on the page at that spot,
 ///   or on the typed text clicked; dragging typed text moves it. Right-clicking typed text with any
 ///   tool offers Edit Text and Delete Text. The page draws committed text; the editor shows the text
@@ -37,10 +39,13 @@ struct InkSurface: NSViewRepresentable {
     let findRect: CGRect?
     let findRequest: Int
     let closeFind: (() -> Void)?
+    let paste: PicturePasteTarget?
 
     /// Reads the toolbar's choices from the model, so the page redraws the surface when they change.
     init(writer model: InkNoteModel, scale: CGFloat, origin: CGPoint, dark: Bool, pdfPages: PDFPages? = nil,
-         findRect: CGRect? = nil, findRequest: Int = 0, closeFind: (() -> Void)? = nil) {
+         findRect: CGRect? = nil, findRequest: Int = 0, closeFind: (() -> Void)? = nil,
+         paste: PicturePasteTarget? = nil) {
+        self.paste = paste
         self.model = model
         self.scale = scale
         self.origin = origin
@@ -71,12 +76,15 @@ struct InkSurface: NSViewRepresentable {
     func updateNSView(_ view: InkSurfaceView, context: Context) {
         view.configure(scale: scale, origin: origin, tool: tool, swatch: swatch, thickness: thickness,
                        dark: dark, generation: generation, editable: editable)
+        view.pasteTarget = paste
         view.updateFindClose(closeFind)
         view.revealFindRect(findRect, request: findRequest)
     }
 }
 
-final class InkSurfaceView: NSView, NSTextViewDelegate {
+final class InkSurfaceView: NSView, NSTextViewDelegate, NSUserInterfaceValidations {
+    /// Where pasted pictures go (nil: nothing can be pasted).
+    var pasteTarget: PicturePasteTarget?
     private let model: InkNoteModel
     private let history = UndoManager()
     private var observers: [NSObjectProtocol] = []
@@ -285,7 +293,86 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
         history.setActionName(name)
     }
 
+    /// Registers a change to the page's pictures so it can be undone.
+    private func recordImages(from old: [InkImage], to new: [InkImage], name: String) {
+        history.beginUndoGrouping()
+        history.registerUndo(withTarget: self) { target in
+            MainActor.assumeIsolated { target.restoreImages(old, then: new, name: name) }
+        }
+        history.setActionName(name)
+        history.endUndoGrouping()
+    }
+
+    private func restoreImages(_ images: [InkImage], then other: [InkImage], name: String) {
+        model.imagesChanged(images)
+        history.registerUndo(withTarget: self) { target in
+            MainActor.assumeIsolated { target.restoreImages(other, then: images, name: name) }
+        }
+        history.setActionName(name)
+    }
+
+    // MARK: Pasting pictures
+
+    private func canPaste(from pasteboard: NSPasteboard = .general) -> Bool {
+        model.isEditable && pasteTarget != nil && PicturePaste.carriesPicture(pasteboard)
+    }
+
+    /// Puts the copied pictures on the page around `point` (page points), as one undoable change.
+    /// Without a point they go under the pointer, or in the middle of what's on screen if it's elsewhere.
+    @discardableResult
+    func pastePictures(from pasteboard: NSPasteboard = .general, at point: CGPoint? = nil) -> Bool {
+        guard canPaste(from: pasteboard), let pasteTarget else { return false }
+        reconcileGeneration(model.generation)
+        var point = point ?? pastePoint
+        let before = model.images
+        for picture in PicturePaste.save(from: pasteboard, in: pasteTarget.session) {
+            pasteTarget.place(picture.path, picture.pixels, point, pasteTarget.bounds(point))
+            point.x += 24
+            point.y += 24
+        }
+        guard model.images != before else {
+            NSSound.beep()
+            return false
+        }
+        recordImages(from: before, to: model.images, name: "Paste Picture")
+        return true
+    }
+
+    private var pastePoint: CGPoint {
+        let visible = visibleRect
+        if let window {
+            let mouse = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            if visible.contains(mouse) { return pagePoint(at: mouse) }
+        }
+        return pagePoint(at: CGPoint(x: visible.midX, y: visible.midY))
+    }
+
+    /// Edit > Paste while the page has focus.
+    @objc func paste(_ sender: Any?) { pastePictures() }
+
+    @objc private func pasteFromMenu(_ item: NSMenuItem) {
+        pastePictures(at: (item.representedObject as? NSValue)?.pointValue)
+    }
+
+    func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        item.action == #selector(paste(_:)) ? canPaste() : true
+    }
+
+    /// Whether Command-V is the page's to take: always, unless something is being typed in. Opening a note
+    /// leaves focus in the sidebar, and pasting should work without clicking (and marking) the page first.
+    /// Text being typed on the page takes copied text, and leaves a picture to the page.
+    private var takesPasteKey: Bool {
+        guard let typing = window?.firstResponder as? NSText else { return true }
+        return typing === textEditor && NSPasteboard.general.availableType(from: [.string]) == nil
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown, event.charactersIgnoringModifiers?.lowercased() == "v",
+           event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+           takesPasteKey, canPaste() {
+            pastePictures()
+            return true
+        }
         // Command-Z and Shift-Command-Z while the page has focus (the Edit menu does the same through `undoManager`).
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         guard event.type == .keyDown, window?.firstResponder === self, flags.contains(.command),
@@ -888,7 +975,15 @@ final class InkSurfaceView: NSView, NSTextViewDelegate {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         let point = sample(from: event).location
-        guard model.isEditable, textEditor == nil, let text = model.text(at: point) else { return super.menu(for: event) }
+        guard model.isEditable, textEditor == nil, let text = model.text(at: point) else {
+            guard canPaste() else { return super.menu(for: event) }
+            let paste = NSMenuItem(title: "Paste Picture", action: #selector(pasteFromMenu(_:)), keyEquivalent: "")
+            paste.representedObject = NSValue(point: point)
+            paste.target = self
+            let menu = NSMenu()
+            menu.items = [paste]
+            return menu
+        }
         let menu = NSMenu()
         let edit = NSMenuItem(title: "Edit Text", action: #selector(editTextFromMenu(_:)), keyEquivalent: "")
         edit.representedObject = text.id

@@ -342,6 +342,8 @@ public final class InkNoteModel: NoteEditor {
     @ObservationIgnored public var undo: () -> Void = {}
     /// Places a picture (a vault-relative path) in view on the page. Set by the canvas.
     @ObservationIgnored public var insertImage: (_ path: String, _ pixelSize: CGSize) -> Void = { _, _ in }
+    /// Pastes the copied pictures onto the page. Set by the note's view, which saves them in the vault.
+    @ObservationIgnored var pastePictures: () -> Void = {}
     @ObservationIgnored public var redo: () -> Void = {}
     /// Turns lasso or insert space on (or back off to the previous tool). Set by the canvas.
     @ObservationIgnored public var toggleTool: (InkMode) -> Void = { _ in }

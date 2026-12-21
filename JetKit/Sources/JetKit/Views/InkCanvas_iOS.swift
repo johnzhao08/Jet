@@ -204,6 +204,10 @@ final class InkCanvasController: UIViewController, PKCanvasViewDelegate, UIPenci
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
         canvas.delegate = self
+        canvas.canPastePictures = { [weak self] in
+            self?.model.isEditable == true && PicturePaste.carriesPicture(.general)
+        }
+        canvas.pastePictures = { [weak self] in self?.model.pastePictures() }
         canvas.drawingPolicy = .default
         canvas.alwaysBounceVertical = true
         canvas.showsHorizontalScrollIndicator = false
@@ -2513,6 +2517,19 @@ private final class InkPageCanvas: PKCanvasView {
     /// Jet's three-finger double tap redoes, and both firing at once undid and redid together. Always
     /// off: since iPadOS 16 the system reads this only when focus changes, so it must not depend on focus.
     override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
+
+    /// Paste (Command-V, or the system's edit menu) takes copied pictures; copied ink stays PencilKit's.
+    var canPastePictures: () -> Bool = { false }
+    var pastePictures: () -> Void = {}
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(paste(_:)), canPastePictures() { return true }
+        return super.canPerformAction(action, withSender: sender)
+    }
+
+    override func paste(_ sender: Any?) {
+        if canPastePictures() { pastePictures() } else { super.paste(sender) }
+    }
 }
 
 /// The editor for typed text on the page: plain multiline text laid out like `InkTextLayout` draws

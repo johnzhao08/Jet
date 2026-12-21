@@ -16,6 +16,7 @@ struct InkNoteView: View {
     @State private var showTools = false
     @State private var imageSource: ImageSource?
     @State private var annotationsNotice: String?
+    @State private var pasteNotice: String?
     @AppStorage(InkPickerTool.storageKey) private var storedTools = InkPickerTool.encode(InkPickerTool.defaults)
 
     init(session: VaultSession, path: String, pdf: PDFPages? = nil) {
@@ -69,6 +70,8 @@ struct InkNoteView: View {
                     }
                     Menu {
                         ImageSourceButtons(source: $imageSource)
+                        // The system's own button: reading the clipboard from any other asks for permission first.
+                        PasteButton(supportedContentTypes: [.image]) { pastePictures($0) }
                     } label: {
                         Label("Insert picture", systemImage: "photo.badge.plus")
                     }
@@ -132,6 +135,9 @@ struct InkNoteView: View {
             }
             .onAppear {
                 model.onWrite = { session.didWriteFile() }
+                #if os(iOS)
+                model.pastePictures = { pastePictures(UIPasteboard.general.itemProviders) }
+                #endif
                 editorID = session.editorAppeared(model)
             }
             .onDisappear {
@@ -145,8 +151,37 @@ struct InkNoteView: View {
             #if os(iOS)
             .sheet(isPresented: $showTools) { InkToolsView() }
             .imageInsertion($imageSource, session: session) { path, pixels in model.insertImage(path, pixels) }
+            .alert("Couldn’t paste a picture", isPresented: Binding(get: { pasteNotice != nil },
+                                                                    set: { if !$0 { pasteNotice = nil } })) {
+                Button("OK") { pasteNotice = nil }
+            } message: { Text(pasteNotice ?? "") }
             #endif
     }
+
+    #if os(iOS)
+    /// Saves the copied pictures in `Attachments/` and puts them on the page.
+    private func pastePictures(_ copied: [NSItemProvider]) {
+        guard model.isEditable else { return }
+        let providers = copied.filter {
+            !PicturePaste.carriesInk($0.registeredTypeIdentifiers)
+                && PicturePaste.pictureType(in: $0.registeredTypeIdentifiers) != nil
+        }
+        guard !providers.isEmpty else {
+            pasteNotice = "Copy a picture first, then paste it here."
+            return
+        }
+        Task { @MainActor in
+            for provider in providers {
+                guard let picture = await PicturePaste.load(provider), model.isEditable,
+                      let path = session.addImage(picture.data, type: picture.type, named: picture.name) else {
+                    pasteNotice = "Jet couldn’t read what was copied as a picture."
+                    continue
+                }
+                model.insertImage(path, ImageFiles.pixelSize(of: session.url(for: path)) ?? CGSize(width: 800, height: 600))
+            }
+        }
+    }
+    #endif
 
     @ViewBuilder
     private var content: some View {
@@ -196,6 +231,21 @@ extension InkNoteView {
 /// Where a picture dropped on a page goes: the picture's path and pixel size, the page point it was
 /// dropped on, and the page area it has to stay inside.
 typealias PicturePlacement = (_ path: String, _ pixelSize: CGSize, _ at: CGPoint, _ within: CGRect) -> Void
+
+/// What the writing surface needs to paste a picture: where to save it, how to place it, and the page
+/// area a picture at a page point has to stay inside.
+struct PicturePasteTarget {
+    let session: VaultSession
+    let place: PicturePlacement
+    let bounds: (CGPoint) -> CGRect
+
+    init?(session: VaultSession?, place: PicturePlacement?, bounds: @escaping (CGPoint) -> CGRect) {
+        guard let session, let place else { return nil }
+        self.session = session
+        self.place = place
+        self.bounds = bounds
+    }
+}
 #endif
 
 // MARK: - Rendering (shared)
@@ -504,7 +554,10 @@ struct InkPagesView: View {
                     }
                     #if os(macOS)
                     if let writer {
-                        InkSurface(writer: writer, scale: scale, origin: .zero, dark: colorScheme == .dark)
+                        InkSurface(writer: writer, scale: scale, origin: .zero, dark: colorScheme == .dark,
+                                   paste: PicturePasteTarget(session: session, place: place, bounds: { _ in
+                                       CGRect(x: 0, y: 0, width: pageWidth, height: .infinity)
+                                   }))
                             .frame(width: width, height: CGFloat(count) * tile * scale)
                     }
                     #endif
@@ -652,17 +705,15 @@ struct PDFPagesView: View {
                         InkSurface(writer: writer, scale: scale, origin: CGPoint(x: 0, y: PDFPages.gap),
                                    dark: false, pdfPages: pages,
                                    findRect: search.results.current, findRequest: search.revealRequest,
-                                   closeFind: finding ? closeFind : nil)
+                                   closeFind: finding ? closeFind : nil,
+                                   paste: PicturePasteTarget(session: session, place: place, bounds: pageFrame))
                             .frame(width: InkDocument.pageWidth * scale, height: (pages.height - 2 * PDFPages.gap) * scale)
                     }
                     #endif
                 }
                 #if os(macOS)
                 .modifier(PictureDropTarget(session: session, place: place, origin: CGPoint(x: 0, y: PDFPages.gap),
-                                            scale: scale, bounds: { point in
-                    pages.frames.min { verticalDistance(from: point.y, to: $0) < verticalDistance(from: point.y, to: $1) }
-                        ?? CGRect(x: 0, y: 0, width: InkDocument.pageWidth, height: pages.height)
-                }))
+                                            scale: scale, bounds: pageFrame))
                 #endif
                 #if os(macOS)
                 .background { if let scrollMemory { PDFScrollRestorer(memory: scrollMemory, scale: scale, contentHeight: pages.height * scale) } }
@@ -683,6 +734,12 @@ struct PDFPagesView: View {
     }
 
     #if os(macOS)
+    /// The PDF page at, or nearest to, a page point.
+    private func pageFrame(at point: CGPoint) -> CGRect {
+        pages.frames.min { verticalDistance(from: point.y, to: $0) < verticalDistance(from: point.y, to: $1) }
+            ?? CGRect(x: 0, y: 0, width: InkDocument.pageWidth, height: pages.height)
+    }
+
     private func updateSearch() {
         if finding { search.start(query, in: pages) }
     }
