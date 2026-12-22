@@ -13,7 +13,7 @@ private final class FlippedPage: NSView {
     override var isFlipped: Bool { true }
 }
 
-private enum MouseButton {
+enum MouseButton {
     case left, right
 
     var down: NSEvent.EventType { self == .left ? .leftMouseDown : .rightMouseDown }
@@ -21,8 +21,9 @@ private enum MouseButton {
     var up: NSEvent.EventType { self == .left ? .leftMouseUp : .rightMouseUp }
 }
 
+/// Also used by the picture checks.
 @MainActor
-private final class PanRig {
+final class PanRig {
     let viewport: CGSize
     let window: NSWindow
     let scroll: NSScrollView

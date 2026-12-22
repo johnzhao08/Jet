@@ -16,6 +16,9 @@ struct InkNoteView: View {
     @State private var showTools = false
     @State private var imageSource: ImageSource?
     @State private var annotationsNotice: String?
+    @State private var pasteNotice: String?
+    /// False once the note was closed, so a paste still loading is dropped.
+    @State private var isOpen = false
     @AppStorage(InkPickerTool.storageKey) private var storedTools = InkPickerTool.encode(InkPickerTool.defaults)
 
     init(session: VaultSession, path: String, pdf: PDFPages? = nil) {
@@ -69,6 +72,8 @@ struct InkNoteView: View {
                     }
                     Menu {
                         ImageSourceButtons(source: $imageSource)
+                        // The system's own button: reading the clipboard from any other asks for permission first.
+                        PasteButton(supportedContentTypes: [.image]) { pastePictures($0) }
                     } label: {
                         Label("Insert picture", systemImage: "photo.badge.plus")
                     }
@@ -131,10 +136,18 @@ struct InkNoteView: View {
                 }
             }
             .onAppear {
-                model.onWrite = { session.didWriteFile() }
+                model.onWrite = { [session] in session.didWriteFile() }
+                #if os(iOS)
+                isOpen = true
+                model.pastePictures = { pastePictures(UIPasteboard.general.itemProviders) }
+                #endif
                 editorID = session.editorAppeared(model)
             }
             .onDisappear {
+                #if os(iOS)
+                isOpen = false
+                model.pastePictures = {}  // it holds this view, and so the model
+                #endif
                 session.editorClosed(editorID)
             }
             .onChange(of: session.contentVersion) { model.reloadIfChangedOnDisk() }
@@ -145,8 +158,39 @@ struct InkNoteView: View {
             #if os(iOS)
             .sheet(isPresented: $showTools) { InkToolsView() }
             .imageInsertion($imageSource, session: session) { path, pixels in model.insertImage(path, pixels) }
+            .alert("Couldn’t paste a picture", isPresented: Binding(get: { pasteNotice != nil },
+                                                                    set: { if !$0 { pasteNotice = nil } })) {
+                Button("OK") { pasteNotice = nil }
+            } message: { Text(pasteNotice ?? "") }
             #endif
     }
+
+    #if os(iOS)
+    /// Saves the copied pictures in `Attachments/` and puts them on the page.
+    private func pastePictures(_ copied: [NSItemProvider]) {
+        guard model.isEditable else { return }
+        let providers = copied.filter {
+            !PicturePaste.carriesInk($0.registeredTypeIdentifiers)
+                && PicturePaste.pictureType(in: $0.registeredTypeIdentifiers) != nil
+        }
+        guard !providers.isEmpty else {
+            pasteNotice = "Copy a picture first, then paste it here."
+            return
+        }
+        Task { @MainActor in
+            for provider in providers {
+                let picture = await PicturePaste.load(provider)
+                guard isOpen else { return }
+                guard let picture, model.isEditable,
+                      let path = session.addImage(picture.data, type: picture.type, named: picture.name) else {
+                    pasteNotice = "Jet couldn’t read what was copied as a picture."
+                    continue
+                }
+                model.insertImage(path, ImageFiles.pixelSize(of: session.url(for: path)) ?? CGSize(width: 800, height: 600))
+            }
+        }
+    }
+    #endif
 
     @ViewBuilder
     private var content: some View {
@@ -196,6 +240,21 @@ extension InkNoteView {
 /// Where a picture dropped on a page goes: the picture's path and pixel size, the page point it was
 /// dropped on, and the page area it has to stay inside.
 typealias PicturePlacement = (_ path: String, _ pixelSize: CGSize, _ at: CGPoint, _ within: CGRect) -> Void
+
+/// What the writing surface needs to paste a picture: where to save it, how to place it, and the page
+/// area a picture at a page point has to stay inside.
+struct PicturePasteTarget {
+    let session: VaultSession
+    let place: PicturePlacement
+    let bounds: (CGPoint) -> CGRect
+
+    init?(session: VaultSession?, place: PicturePlacement?, bounds: @escaping (CGPoint) -> CGRect) {
+        guard let session, let place else { return nil }
+        self.session = session
+        self.place = place
+        self.bounds = bounds
+    }
+}
 #endif
 
 // MARK: - Rendering (shared)
@@ -377,6 +436,20 @@ enum InkRenderer {
         return hasher.finalize()
     }
 
+    /// A number that changes when the pictures touching `rect` change (one added, moved, resized or removed).
+    static func signature(of images: [InkImage], in rect: CGRect) -> Int {
+        var hasher = Hasher()
+        for image in images where image.frame.intersects(rect) {
+            hasher.combine(image.id)
+            hasher.combine(image.path)
+            hasher.combine(image.x)
+            hasher.combine(image.y)
+            hasher.combine(image.width)
+            hasher.combine(image.height)
+        }
+        return hasher.finalize()
+    }
+
     static func cgImage(_ image: PlatformImage) -> CGImage? {
         #if os(macOS)
         var proposed = CGRect(origin: .zero, size: image.size)
@@ -473,6 +546,11 @@ struct InkPagesView: View {
             let columns = min(wanted, Self.maxColumns)
             let pageWidth = wanted > columns ? CGFloat(columns) * tile : (contentColumns == nil ? visibleWidth : contentWidth)
             let width = pageWidth * scale
+            #if os(macOS)
+            let shown = images.filter { $0.id != writer?.movingImageID }
+            #else
+            let shown = images
+            #endif
             ScrollView(width > geometry.size.width + 0.5 ? [.vertical, .horizontal] : .vertical) {
                 ZStack(alignment: .topLeading) {
                     // Square tiles of a fixed size on the page, so zooming or a wider window only adds
@@ -485,7 +563,7 @@ struct InkPagesView: View {
                                                       width: tile, height: tile)
                                     InkTile(
                                         drawing: drawing,
-                                        images: images,
+                                        images: shown,
                                         texts: texts,
                                         root: root,
                                         rect: rect,
@@ -504,7 +582,10 @@ struct InkPagesView: View {
                     }
                     #if os(macOS)
                     if let writer {
-                        InkSurface(writer: writer, scale: scale, origin: .zero, dark: colorScheme == .dark)
+                        InkSurface(writer: writer, scale: scale, origin: .zero, dark: colorScheme == .dark,
+                                   paste: PicturePasteTarget(session: session, place: place, bounds: { _ in
+                                       CGRect(x: 0, y: 0, width: pageWidth, height: .infinity)
+                                   }))
                             .frame(width: width, height: CGFloat(count) * tile * scale)
                     }
                     #endif
@@ -546,7 +627,7 @@ private struct InkTile: View {
                 Color.clear
             }
         }
-        .task(id: "\(rect.debugDescription)-\(generation)-\(dark)-\(inkKey)-\(textKey)-\(images.map(\.frame.debugDescription).joined())") {
+        .task(id: "\(rect.debugDescription)-\(generation)-\(dark)-\(inkKey)-\(textKey)-\(InkRenderer.signature(of: images, in: rect))") {
             let hasImages = images.contains { $0.frame.intersects(rect) } || texts.contains { $0.frame.intersects(rect) }
             if hasImages {
                 image = InkRenderer.compose(drawing, images: images, texts: texts, root: root, rect: rect, scale: 2, dark: dark)
@@ -627,11 +708,16 @@ struct PDFPagesView: View {
             let fit = max((geometry.size.width - 32) / InkDocument.pageWidth, 0.01)
             let scale = zoomModel?.zoom(fitting: fit) ?? fit
             let wide = InkDocument.pageWidth * scale + 32 > geometry.size.width + 0.5
+            #if os(macOS)
+            let shown = images.filter { $0.id != writer?.movingImageID }
+            #else
+            let shown = images
+            #endif
             ScrollView(wide ? [.vertical, .horizontal] : .vertical) {
                 ZStack(alignment: .topLeading) {
                     LazyVStack(spacing: PDFPages.gap * scale) {
                         ForEach(pages.frames.indices, id: \.self) { index in
-                            PDFPageTile(pages: pages, index: index, drawing: drawing, images: images, root: root,
+                            PDFPageTile(pages: pages, index: index, drawing: drawing, images: shown, root: root,
                                         generation: generation,
                                         inkKey: InkRenderer.signature(of: drawing, in: pages.frames[index]))
                                 .id(pages.frames[index].debugDescription)
@@ -652,17 +738,15 @@ struct PDFPagesView: View {
                         InkSurface(writer: writer, scale: scale, origin: CGPoint(x: 0, y: PDFPages.gap),
                                    dark: false, pdfPages: pages,
                                    findRect: search.results.current, findRequest: search.revealRequest,
-                                   closeFind: finding ? closeFind : nil)
+                                   closeFind: finding ? closeFind : nil,
+                                   paste: PicturePasteTarget(session: session, place: place, bounds: pageFrame))
                             .frame(width: InkDocument.pageWidth * scale, height: (pages.height - 2 * PDFPages.gap) * scale)
                     }
                     #endif
                 }
                 #if os(macOS)
                 .modifier(PictureDropTarget(session: session, place: place, origin: CGPoint(x: 0, y: PDFPages.gap),
-                                            scale: scale, bounds: { point in
-                    pages.frames.min { verticalDistance(from: point.y, to: $0) < verticalDistance(from: point.y, to: $1) }
-                        ?? CGRect(x: 0, y: 0, width: InkDocument.pageWidth, height: pages.height)
-                }))
+                                            scale: scale, bounds: pageFrame))
                 #endif
                 #if os(macOS)
                 .background { if let scrollMemory { PDFScrollRestorer(memory: scrollMemory, scale: scale, contentHeight: pages.height * scale) } }
@@ -683,6 +767,11 @@ struct PDFPagesView: View {
     }
 
     #if os(macOS)
+    /// The PDF page at, or nearest to, a page point.
+    private func pageFrame(at point: CGPoint) -> CGRect {
+        pages.frame(nearest: point.y) ?? CGRect(x: 0, y: 0, width: InkDocument.pageWidth, height: pages.height)
+    }
+
     private func updateSearch() {
         if finding { search.start(query, in: pages) }
     }
@@ -864,7 +953,7 @@ private struct PDFPageTile: View {
                     }
                 }
                 .clipped()
-                .task(id: "\(generation)-\(pixels)-\(images.count)-\(inkKey)") {
+                .task(id: "\(generation)-\(pixels)-\(InkRenderer.signature(of: images, in: pages.frames[index]))-\(inkKey)") {
                     guard pixels > 0 else { return }
                     image = pages.render(index, drawing: drawing, images: images, root: root, scale: pixels / pages.frames[index].width)
                 }
@@ -873,11 +962,6 @@ private struct PDFPageTile: View {
 }
 
 #if os(macOS)
-/// Distance from page height `y` to the vertical span of `frame` (0 inside it).
-private func verticalDistance(from y: CGFloat, to frame: CGRect) -> CGFloat {
-    y < frame.minY ? frame.minY - y : (y > frame.maxY ? y - frame.maxY : 0)
-}
-
 /// Makes the page take dropped pictures, turning the drop point into page points.
 private struct PictureDropTarget: ViewModifier {
     let session: VaultSession?

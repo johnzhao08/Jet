@@ -326,6 +326,8 @@ public final class InkNoteModel: NoteEditor {
     @ObservationIgnored public private(set) var drawing = PKDrawing()
     /// Pictures on the page. Observed, so the Mac's read-only view redraws when they change.
     public private(set) var images: [InkImage] = []
+    /// The picture being dragged on the Mac, which the page leaves out so it isn't shown twice.
+    var movingImageID: String?
     /// Typed text on the page (Add Text). Observed, so the page redraws when it changes.
     public private(set) var texts: [InkText] = []
     /// The text being typed in an editor right now, which the page leaves out so it isn't shown twice.
@@ -342,6 +344,8 @@ public final class InkNoteModel: NoteEditor {
     @ObservationIgnored public var undo: () -> Void = {}
     /// Places a picture (a vault-relative path) in view on the page. Set by the canvas.
     @ObservationIgnored public var insertImage: (_ path: String, _ pixelSize: CGSize) -> Void = { _, _ in }
+    /// Pastes the copied pictures onto the page. Set by the note's view, which saves them in the vault.
+    @ObservationIgnored var pastePictures: () -> Void = {}
     @ObservationIgnored public var redo: () -> Void = {}
     /// Turns lasso or insert space on (or back off to the previous tool). Set by the canvas.
     @ObservationIgnored public var toggleTool: (InkMode) -> Void = { _ in }
@@ -350,6 +354,9 @@ public final class InkNoteModel: NoteEditor {
     /// Told after each text change made through `addText`, `updateText`, `moveText` or `removeText`,
     /// with the texts as they were before, so the canvas can make it undoable and redraw.
     @ObservationIgnored public var textsEdited: (_ before: [InkText], _ actionName: String) -> Void = { _, _ in }
+    /// Called after `addPicture` put a picture on the page, with the pictures before, so it can be undone.
+    /// Set by the canvas.
+    @ObservationIgnored var pictureAdded: (_ before: [InkImage]) -> Void = { _ in }
     /// Told, synchronously, when a reload from disk replaced the open editor's draft (see
     /// `reconcileTextDraft()`): with the new draft, or nil when the text was deleted on another device,
     /// so the editor shows it (or closes without putting it back) before anything else can save or close it.
@@ -650,16 +657,22 @@ public final class InkNoteModel: NoteEditor {
     }
 
     /// Adds a picture (a vault-relative path) centred on `point`, kept inside `bounds` (the page, or
-    /// one PDF page), at about half its pixel size and never wider than most of the page.
+    /// one PDF page), at about half its pixel size and never bigger than most of the page.
     public func addPicture(_ path: String, pixelSize: CGSize, at point: CGPoint, within bounds: CGRect) {
         let frame = Self.pictureFrame(pixelSize: pixelSize, at: point, within: bounds)
+        let before = images
         imagesChanged(images + [InkImage(path: path, frame: frame)])
+        if images != before { pictureAdded(before) }
     }
 
-    public nonisolated static func pictureFrame(pixelSize: CGSize, at point: CGPoint, within bounds: CGRect) -> CGRect {
+    public nonisolated static func pictureFrame(pixelSize: CGSize, at point: CGPoint, within bounds: CGRect,
+                                                maxHeight: CGFloat = 600) -> CGRect {
         let natural = CGSize(width: max(pixelSize.width, 1) / 2, height: max(pixelSize.height, 1) / 2)
-        let fit = min(1, 560 / natural.width, 600 / natural.height, (bounds.width - 80) / natural.width)
-        let size = CGSize(width: max(natural.width * fit, 40), height: max(natural.height * fit, 40 * natural.height / natural.width))
+        let fit = min(1, 560 / natural.width, maxHeight / natural.height, (bounds.width - 80) / natural.width)
+        var size = CGSize(width: max(natural.width * fit, 40), height: max(natural.height * fit, 40 * natural.height / natural.width))
+        // Staying whole on a short page matters more than not being narrow.
+        let shrink = min(1, max(bounds.height - 32, 1) / size.height)
+        size = CGSize(width: size.width * shrink, height: size.height * shrink)
         var origin = CGPoint(x: point.x - size.width / 2, y: point.y - size.height / 2)
         origin.x = min(max(origin.x, bounds.minX + 16), max(bounds.minX + 16, bounds.maxX - 16 - size.width))
         origin.y = max(origin.y, bounds.minY + 16)

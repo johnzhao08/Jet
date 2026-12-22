@@ -10,6 +10,7 @@
 		037C32B41683BBF9B2EBD84A /* PDFZoomTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2704CA1ED3901CA14C207939 /* PDFZoomTests.swift */; };
 		14026EE32AE34D8E84CA72A0 /* UITestVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B3A14408502C81A0F4031F0 /* UITestVault.swift */; };
 		1BF87EFFB605B78D5DE0EEF6 /* RecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 923EAABB6887440AE16CC11D /* RecoveryTests.swift */; };
+		20F6665208885003D34970BE /* PicturePasteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9BE6F826D97BAAE954C3802 /* PicturePasteTests.swift */; };
 		216C1A8B3444B4C372F02C5D /* InkTextTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E23DAF41B6A33E13FE56B095 /* InkTextTests.swift */; };
 		22F114A515FD767836D9BB80 /* ShareView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EBE45C7296FD107B8366D411 /* ShareView.swift */; };
 		2A4CFC9BDCE323A9E7BB6AA0 /* ShareModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D432C806E7C11D54F3A255EC /* ShareModel.swift */; };
@@ -29,6 +30,7 @@
 		8DEC6D707AF3B90D704463EE /* JetCapture in Frameworks */ = {isa = PBXBuildFile; productRef = E0613344A26DBC381AD0BC5C /* JetCapture */; };
 		93845D18BDA811CB6B50F0A1 /* InkHandTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45D09BF0404C6E0FA6769554 /* InkHandTests.swift */; };
 		945D12D25DECAB1B9E5A67D1 /* DragTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81303E498371A80D216F4BF6 /* DragTests.swift */; };
+		999463154A315112493372A2 /* PicturePasteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9BE6F826D97BAAE954C3802 /* PicturePasteTests.swift */; };
 		A3098150BFD89B70FAEFDBB9 /* JetCapture in Frameworks */ = {isa = PBXBuildFile; productRef = 3710D065C63046187DC03BE0 /* JetCapture */; };
 		AAD6EFC9D2B131373FCE155D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 9EC6B2C8D6C2F6A9B5AD76BB /* Assets.xcassets */; };
 		B756051661EF0E4E285D9C64 /* JetIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C88BD04D412EB44877D6CAB /* JetIntents.swift */; };
@@ -122,6 +124,7 @@
 		C2F8A820F8E50A38C1B6A196 /* JetWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = JetWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		D432C806E7C11D54F3A255EC /* ShareModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareModel.swift; sourceTree = "<group>"; };
 		E23DAF41B6A33E13FE56B095 /* InkTextTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InkTextTests.swift; sourceTree = "<group>"; };
+		E9BE6F826D97BAAE954C3802 /* PicturePasteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PicturePasteTests.swift; sourceTree = "<group>"; };
 		EBE45C7296FD107B8366D411 /* ShareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareView.swift; sourceTree = "<group>"; };
 		F0078B1FD2C342C290A3927D /* JetShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JetShortcuts.swift; sourceTree = "<group>"; };
 		F945FAF6164789F041AA17CA /* JetMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = JetMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -181,6 +184,7 @@
 				7C52B26AE09DD7B7159034BD /* MarkdownFindTests.swift */,
 				53F7337183BAD0D8C63391CE /* PDFFindTests.swift */,
 				2704CA1ED3901CA14C207939 /* PDFZoomTests.swift */,
+				E9BE6F826D97BAAE954C3802 /* PicturePasteTests.swift */,
 				923EAABB6887440AE16CC11D /* RecoveryTests.swift */,
 				1B3A14408502C81A0F4031F0 /* UITestVault.swift */,
 			);
@@ -581,6 +585,7 @@
 				8C15F240BB45BF16F40159B0 /* MarkdownFindTests.swift in Sources */,
 				65F61A96B9B68E9134F64B15 /* PDFFindTests.swift in Sources */,
 				C7A36EC5C97C58A7962F9A5D /* PDFZoomTests.swift in Sources */,
+				999463154A315112493372A2 /* PicturePasteTests.swift in Sources */,
 				FFD952D9244504325BA58BF6 /* RecoveryTests.swift in Sources */,
 				14026EE32AE34D8E84CA72A0 /* UITestVault.swift in Sources */,
 			);
@@ -621,6 +626,7 @@
 				364254D26E0AE556DF2D9C45 /* MarkdownFindTests.swift in Sources */,
 				FF36D2DBFB94FCAB810C9D1A /* PDFFindTests.swift in Sources */,
 				037C32B41683BBF9B2EBD84A /* PDFZoomTests.swift in Sources */,
+				20F6665208885003D34970BE /* PicturePasteTests.swift in Sources */,
 				1BF87EFFB605B78D5DE0EEF6 /* RecoveryTests.swift in Sources */,
 				830C09B279017055D002796A /* UITestVault.swift in Sources */,
 			);

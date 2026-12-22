@@ -180,6 +180,12 @@ public final class PDFPages: @unchecked Sendable {
         return context.makeImage()
     }
 
+    /// The page at, or nearest to, page height `y`.
+    func frame(nearest y: CGFloat) -> CGRect? {
+        func distance(_ frame: CGRect) -> CGFloat { max(frame.minY - y, y - frame.maxY, 0) }
+        return frames.min { distance($0) < distance($1) }
+    }
+
     func hasAnnotations(on index: Int, drawing: PKDrawing, images: [InkImage]) -> Bool {
         let frame = frames[index]
         return drawing.strokes.contains { $0.renderBounds.intersects(frame) } || images.contains { $0.frame.intersects(frame) }

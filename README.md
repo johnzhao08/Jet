@@ -8,9 +8,12 @@ Plain-file notes with git sync, for iPad and Mac.
 - **Mac**: edit Markdown, draw on handwritten notes and annotate PDFs with a mouse, trackpad or pen tablet.
 - **Pens**: choose which tools are in the iPad tool picker, and their order (note's ••• menu →
   Pens & Tools): pen, monoline, fountain pen, highlighter, pencil, watercolor, crayon, eraser, ruler.
-- **Pictures**: insert photos or image files into handwritten notes (under the ink; hold a finger on one
-  to move, resize or delete it) and into Markdown notes (`![[name.png]]` at the cursor). They're saved
-  in `Attachments/`; photos become JPEGs at most 2560 px.
+- **Pictures**: insert photos or image files into handwritten notes and PDFs, or paste a copied picture
+  (Command-V; also Insert picture → Paste on iPad, right-click → Paste Picture on the Mac). They go
+  under the ink. On iPad, hold a finger on one to move, resize or delete it. On the Mac, click one with the
+  Hand tool (or right-click → Move or Resize Picture with any tool), then drag it, drag a corner, or
+  press Delete; Esc or a click elsewhere finishes. Pictures also go into Markdown notes (`![[name.png]]`
+  at the cursor). They're saved in `Attachments/`; photos become JPEGs at most 2560 px.
 - **Typed text**: Add Text (toolbar) puts plain, multiline text on a handwritten page. On iPad, tap
   Add Text, then tap where the text goes and type (Done or Delete above the keyboard); tap typed text
   with a finger to edit it, or hold and drag it to move it. On the Mac, pick the Add Text tool, click
