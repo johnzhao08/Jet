@@ -436,6 +436,20 @@ enum InkRenderer {
         return hasher.finalize()
     }
 
+    /// A number that changes when the pictures touching `rect` change (one added, moved, resized or removed).
+    static func signature(of images: [InkImage], in rect: CGRect) -> Int {
+        var hasher = Hasher()
+        for image in images where image.frame.intersects(rect) {
+            hasher.combine(image.id)
+            hasher.combine(image.path)
+            hasher.combine(image.x)
+            hasher.combine(image.y)
+            hasher.combine(image.width)
+            hasher.combine(image.height)
+        }
+        return hasher.finalize()
+    }
+
     static func cgImage(_ image: PlatformImage) -> CGImage? {
         #if os(macOS)
         var proposed = CGRect(origin: .zero, size: image.size)
@@ -532,6 +546,11 @@ struct InkPagesView: View {
             let columns = min(wanted, Self.maxColumns)
             let pageWidth = wanted > columns ? CGFloat(columns) * tile : (contentColumns == nil ? visibleWidth : contentWidth)
             let width = pageWidth * scale
+            #if os(macOS)
+            let shown = images.filter { $0.id != writer?.movingImageID }
+            #else
+            let shown = images
+            #endif
             ScrollView(width > geometry.size.width + 0.5 ? [.vertical, .horizontal] : .vertical) {
                 ZStack(alignment: .topLeading) {
                     // Square tiles of a fixed size on the page, so zooming or a wider window only adds
@@ -544,7 +563,7 @@ struct InkPagesView: View {
                                                       width: tile, height: tile)
                                     InkTile(
                                         drawing: drawing,
-                                        images: images,
+                                        images: shown,
                                         texts: texts,
                                         root: root,
                                         rect: rect,
@@ -608,7 +627,7 @@ private struct InkTile: View {
                 Color.clear
             }
         }
-        .task(id: "\(rect.debugDescription)-\(generation)-\(dark)-\(inkKey)-\(textKey)-\(images.map(\.frame.debugDescription).joined())") {
+        .task(id: "\(rect.debugDescription)-\(generation)-\(dark)-\(inkKey)-\(textKey)-\(InkRenderer.signature(of: images, in: rect))") {
             let hasImages = images.contains { $0.frame.intersects(rect) } || texts.contains { $0.frame.intersects(rect) }
             if hasImages {
                 image = InkRenderer.compose(drawing, images: images, texts: texts, root: root, rect: rect, scale: 2, dark: dark)
@@ -689,11 +708,16 @@ struct PDFPagesView: View {
             let fit = max((geometry.size.width - 32) / InkDocument.pageWidth, 0.01)
             let scale = zoomModel?.zoom(fitting: fit) ?? fit
             let wide = InkDocument.pageWidth * scale + 32 > geometry.size.width + 0.5
+            #if os(macOS)
+            let shown = images.filter { $0.id != writer?.movingImageID }
+            #else
+            let shown = images
+            #endif
             ScrollView(wide ? [.vertical, .horizontal] : .vertical) {
                 ZStack(alignment: .topLeading) {
                     LazyVStack(spacing: PDFPages.gap * scale) {
                         ForEach(pages.frames.indices, id: \.self) { index in
-                            PDFPageTile(pages: pages, index: index, drawing: drawing, images: images, root: root,
+                            PDFPageTile(pages: pages, index: index, drawing: drawing, images: shown, root: root,
                                         generation: generation,
                                         inkKey: InkRenderer.signature(of: drawing, in: pages.frames[index]))
                                 .id(pages.frames[index].debugDescription)
@@ -929,7 +953,7 @@ private struct PDFPageTile: View {
                     }
                 }
                 .clipped()
-                .task(id: "\(generation)-\(pixels)-\(images.count)-\(inkKey)") {
+                .task(id: "\(generation)-\(pixels)-\(InkRenderer.signature(of: images, in: pages.frames[index]))-\(inkKey)") {
                     guard pixels > 0 else { return }
                     image = pages.render(index, drawing: drawing, images: images, root: root, scale: pixels / pages.frames[index].width)
                 }

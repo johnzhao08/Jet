@@ -623,7 +623,7 @@ do {
 
 checkInkText(work: work, gitHTTP: gitHTTP)
 checkInkHand(work: work)
-try MainActor.assumeIsolated { try checkPicturePaste(work: work) }
+try MainActor.assumeIsolated { try checkPicturePaste(work: work); try checkPictureDrag(work: work) }
 checkEraserGuard()
 MainActor.assumeIsolated { checkPageScrollBar(); checkPageScrollBarEdges() }
 
