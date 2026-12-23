@@ -1,6 +1,5 @@
-Jet 1.0 (25) for iPad
+Jet 1.0 (26) for iPad
 
-- Writing on long notes is smoother. Jet used to read the handwriting of the whole note again after every save, which took seconds on long PDFs. Now it reads again only the parts you changed, in the background.
-- Saving no longer freezes the page while a sync is running, and the automatic sync waits while you're writing.
-- Fixes more eraser stripes: when you switch from pen to eraser right after writing, writing the eraser never touched is now put back too.
-- If a page stops scrolling with a finger, Jet resets its touch handling after one swipe instead of leaving it stuck until you open another note. The scroll log in Files › Jet › Jet Logs notes each time this happens.
+- Paste copied pictures onto handwritten notes and PDFs: press Command-V, or choose Insert picture › Paste. The picture lands in the middle of what you're looking at.
+- Inserted pictures now land in view when you're zoomed in, and stay whole on one PDF page.
+- Pictures on extra-wide pages no longer jump sideways when you drag them, and narrow pictures resize smoothly.
